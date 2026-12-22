@@ -39,7 +39,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 ## Notes
 
 - `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
-- Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
+- Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`/native/`BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free except `.S` `asm_sources` (`clang -E`, musl headers on system disks).
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) link only `--emit staticlib` (`--emit ir` also works).
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.
 - WebAssembly objects and linking (`--emit exe`, `cdylib`; not `ir`) need Clang with `wasm32` and `wasm-ld`; on macOS, Apple CLT lacks `wasm32`, so install Homebrew LLVM/LLD (`brew install llvm lld`) or set `BLOOD_CC` and `BLOOD_WASM_LD`.

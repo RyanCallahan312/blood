@@ -591,6 +591,8 @@ test "discovery cache: malformed evidence is a miss and is replaced" {
         assert dc_ext_rejects(ProbeEvidence { version: 22, ..decoded.clone() })
         // 23 predates purpose-invariant `PkgMeta.test_deps`.
         assert dc_ext_rejects(ProbeEvidence { version: 23, ..decoded.clone() })
+        // 24 predates rejecting `.S`/`.s`/`.asm` in `c_sources` and ASCII case-fold collisions.
+        assert dc_ext_rejects(ProbeEvidence { version: 24, ..decoded.clone() })
         // Unmarked, non-workspace, escaping, unsorted, absent (.None), or non-regular-file
         // `nested_manifests` entries are rejected.
         assert dc_ext_rejects(ProbeEvidence { nested_manifests: ["vendor/workspace.blood"], ..decoded.clone() })

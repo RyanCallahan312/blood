@@ -332,6 +332,7 @@ priv struct CloseTypeCtx {
     priv src: view blood.Types
     priv source: CloseSlotSource
     priv type_args: CloseTypeArgs
+    priv depth_stop: LinkStop = .BadInstance
 }
 
 priv fn close_type_list(mut k: CanonInstKey, ctx: CloseTypeCtx, ids: Vec<blood.TyId>, depth: u32, mut ix: blood.check.TypeInterner, mut memo: CloseTypeMemo, mut ht: u32) -> Vec<blood.TyId> fails { blood.Unsupported } {
@@ -404,14 +405,15 @@ priv fn close_type_expand(mut k: CanonInstKey, ctx: CloseTypeCtx, idx: u64, dept
 
 priv fn close_type_memo(mut k: CanonInstKey, ctx: CloseTypeCtx, id: blood.TyId, depth: u32, mut ix: blood.check.TypeInterner, mut memo: CloseTypeMemo, cache: bool) -> (blood.TyId, u32) fails { blood.Unsupported } {
     let idx = blood.Ordinal.index(id)
-    if depth > CLOSE_TYPE_MAX_DEPTH || idx >= ctx.src.nodes.len() { fail link_stop(LinkStop.BadInstance) }
+    if idx >= ctx.src.nodes.len() { fail link_stop(.BadInstance) }
+    if depth > CLOSE_TYPE_MAX_DEPTH { fail link_stop(ctx.depth_stop) }
     match close_memo_lookup(memo, idx) {
-        Option.Some(CloseMemoEntry.Done { ty, height }) => {
-            if depth + height > CLOSE_TYPE_MAX_DEPTH { fail link_stop(LinkStop.BadInstance) }
+        .Some(.Done { ty, height }) => {
+            if depth + height > CLOSE_TYPE_MAX_DEPTH { fail link_stop(ctx.depth_stop) }
             return (ty, height)
         }
-        Option.Some(CloseMemoEntry.Visiting) => fail link_stop(LinkStop.BadInstance)
-        Option.None => {}
+        .Some(.Visiting) => fail link_stop(.BadInstance)
+        .None => {}
     }
     memo.steps += 1
     // Must stay in sync with every `close_type_expand` arm that recurses back into `src` (`Param`
@@ -495,16 +497,36 @@ pub fn close_types(mut k: CanonInstKey, src: blood.Types, ids: Vec<blood.TyId>, 
     close_types_slots(mut k, src, ids, env.slot, env, depth)?
 }
 
-pub fn close_types_slots(mut k: CanonInstKey, src: blood.Types, ids: Vec<blood.TyId>, slots: Vec<u32>, env: blood.Sigs, depth: u32) -> Vec<blood.TyId> fails { blood.Unsupported } {
+priv fn close_types_slots_stop(
+    mut k: CanonInstKey,
+    src: blood.Types,
+    ids: Vec<blood.TyId>,
+    slots: Vec<u32>,
+    env: blood.Sigs,
+    depth: u32,
+    depth_stop: LinkStop,
+) -> Vec<blood.TyId> fails { blood.Unsupported } {
     let ix = blood.check.type_interner_new()
     let memo = CloseTypeMemo {}
-    let share: MemoCache = if ids.len() > 1 { .Store } else { .Bypass }
+    let cache = ids.len() > 1
+    let ctx = CloseTypeCtx { src, source: .Env { slots, env }, type_args: .None, depth_stop }
     let out: Vec<blood.TyId> = Vec.with_capacity(ids.len())
     for id in ids {
-        let (ty, _) = close_type_slots_memo(mut k, src, id, slots, env, depth, mut ix, mut memo, share)?
+        let (ty, _) = close_type_memo(mut k, ctx, id, depth, mut ix, mut memo, cache)?
         out.push(ty)
     }
     out
+}
+
+pub fn close_types_slots(
+    mut k: CanonInstKey,
+    src: blood.Types,
+    ids: Vec<blood.TyId>,
+    slots: Vec<u32>,
+    env: blood.Sigs,
+    depth: u32,
+) -> Vec<blood.TyId> fails { blood.Unsupported } {
+    close_types_slots_stop(mut k, src, ids, slots, env, depth, .BadInstance)?
 }
 
 pub fn close_trees(mut k: CanonInstKey, ts: Vec<blood.TyTree>, slots: Vec<u32>, env: blood.Sigs) -> Vec<blood.TyId> fails { blood.Unsupported } {

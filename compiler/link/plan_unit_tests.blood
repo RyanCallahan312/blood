@@ -1,4 +1,4 @@
-/// Regression tests for `plan_detach_one` / `plan_copy_ty_params` structural deduplication.
+/// Regression tests for `plan_detach_one` / `plan_copy_ty_params_stop` structural deduplication.
 namespace blood.link
 
 fn plan_test_linear_copy(pool: blood.Types, mut out: blood.Types, id: blood.TyId, prefix: blood.SlotPath, params: Vec<blood.TyTree>, depth: u32) -> blood.TyId fails { blood.Unsupported } {

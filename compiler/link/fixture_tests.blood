@@ -8,6 +8,25 @@ pub struct CfgFixture {
     args: Vec<blood.TyTree> = []
 }
 
+priv fn nominal_layout_from_sig_with_cbs(
+    row: u64,
+    env: blood.Sigs,
+    linear: LinearPolicy,
+    named_ids: Map<(u64, u64), blood.Hash>,
+) -> (NominalLayout, Vec<NominalLayout>) fails { blood.Unsupported } {
+    nominal_layout_from_sig_with_cbs_at(row, env, linear, named_ids, std.u64.MAX)?
+}
+
+priv fn complete_nominals(
+    all: blood.Sigs,
+    rows: Map<blood.Hash, u32>,
+    linear: LinearPolicy,
+    mut m: compiler.BirModule,
+    mut hashes: HashTable,
+) fails { blood.Unsupported } {
+    complete_nominals_from(all, rows, linear, std.u64.MAX, mut m, mut hashes)?
+}
+
 /// Lower a nominal signature row with no pre-resolved callback-result ids (shared by link tests).
 priv fn nominal_layout_from_sig(row: u64, env: blood.Sigs, linear: LinearPolicy) -> NominalLayout fails { blood.Unsupported } {
     let empty = Map.new<(u64, u64), blood.Hash>()

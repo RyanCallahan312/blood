@@ -1,0 +1,626 @@
+/// End-to-end and BIR/ownership regression tests for `for` loops over `view Vec<T>`, `view [T]`,
+/// and `view [T; N]` (#415). All `for ... in <view>` loops live inside string fixtures so this
+/// test file builds cleanly with the pinned bootstrap seed.
+namespace blood.check
+
+priv const VIEW_FOR_STD_EXTRA: str = """
+namespace std
+pub trait Eq { fn eq(a: Self, b: Self) -> bool }
+impl Eq for u64 { fn eq(a: Self, b: Self) -> bool { a == b } }
+impl Eq for str { fn eq(a: Self, b: Self) -> bool { std.rt.str_equal(a, b) } }
+pub fn std.text.len(s: str) -> u64 = @intrinsic("str_len")
+pub fn std.text.concat(a: str, b: str) -> str = @intrinsic("str_concat")
+pub fn std.text.push(mut s: str, x: str) = @intrinsic("str_push")
+pub fn std.Vec.view_of<T>(v: std.Vec<T>) -> [T] from { v } { std.buf_slice<T>(v.items, 0, v.len()) }
+"""
+
+priv const VIEW_FOR_RT_EXTRA: str = """
+namespace std.rt
+pub fn str_push_bytes(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+pub fn str_push_slow_place(place: u64, q: u64, n: u64, site: u64) -> str { "" }
+pub fn str_join(a: str, b: str, site: u64) -> str { "" }
+"""
+
+priv fn view_for_std() -> str { "${FSP_STD}\n${VIEW_FOR_STD_EXTRA}" }
+
+priv fn view_for_rt() -> str { "${FSP_RT}\n${VIEW_FOR_RT_EXTRA}" }
+
+priv fn view_for_run(body: str) -> u64
+    fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.Rejected, blood.eval.Gap, blood.eval.Trap }
+{
+    check_k2_run([("vec.blood", view_for_std()), ("rt.blood", view_for_rt())], "namespace fv\n$body", "fv.entry", 600000)?
+}
+
+priv fn view_for_probe(body: str, want: str) -> blood.own.ProbeBody
+    fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported }
+{
+    blood.own.compile_probe_closed("${view_for_std()}\nnamespace fv\n$body", want)?
+}
+
+priv fn view_for_verdict(body: str, want: str) -> str
+    fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported }
+{
+    view_for_probe(body, want)?.verdict
+}
+
+priv fn view_for_diag_word(diags: Vec<blood.Diag>) -> str {
+    if diags.len() == 0 { return "" }
+    for a in diags[0].args {
+        if a is .Word(text) { break text.clone() }
+    } else { "" }
+}
+
+priv fn view_for_diag_ty_is_view(diags: Vec<blood.Diag>) -> bool {
+    if diags.len() == 0 { return false }
+    for a in diags[0].args {
+        if a is .Ty(tree) {
+            let root = blood.Ordinal.index(tree.root)
+            break root < tree.types.nodes.len() && tree.types.nodes[root] is .View
+        }
+    } else { false }
+}
+
+/// Count owning (`BirSlotOwn.Ordinary`) `DropSlot`s on heap-bearing types (`Struct`, `Buf`,
+/// `Array`, `Str`). A read-only `for` over a `view` container must never schedule an owning drop
+/// on either the borrowed container or a borrowed element binder.
+priv fn owning_heap_drops(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is .DropSlot(slot) {
+                let s = f.slots[slot.to_u64()]
+                if !(s.ownership is .Ordinary) { continue }
+                if types[s.ty.to_u64()] is .Struct | .Buf | .Array | .Str {
+                    n += 1
+                }
+            }
+        }
+    }
+    n
+}
+
+test "for over view Vec, view slice, and view array covers all #415 sources and generic/nested walks" {
+    let src = """
+@derive(Copy)
+pub struct Pt { x: u64, y: u64 }
+pub struct Holder { items: view Vec<u64> }
+pub struct Words { list: view [u8] }
+pub struct Entry { key: u64, vals: Vec<u64> }
+pub struct MiniMap { rows: Vec<Entry> }
+pub struct Sib { xs: Vec<u64>, total: u64 }
+
+pub fn MiniMap.get_view(m: MiniMap, k: u64) -> Option<view Vec<u64>> from { m } {
+    let i: u64 = 0
+    while i < m.rows.len() {
+        if m.rows[i].key == k { return .Some(m.rows[i].vals) }
+        i += 1
+    }
+    .None
+}
+
+pub fn sum_owned_param(v: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for x in v { n += x }
+    n
+}
+
+pub fn sum_view_param(w: view Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for x in w { n += x }
+    n
+}
+
+pub fn sum_view_local(v: Vec<u64>) -> u64 {
+    let w: view Vec<u64> = v
+    let n: u64 = 0
+    for x in w { n += x }
+    n
+}
+
+pub fn sum_view_field(h: Holder) -> u64 {
+    let n: u64 = 0
+    for x in h.items { n += x }
+    n
+}
+
+pub fn sum_view_holder(h: view Holder) -> u64 {
+    let n: u64 = 0
+    for x in h.items { n += x }
+    n
+}
+
+pub fn lend_vec(v: Vec<u64>, mut calls: u64) -> view Vec<u64> from { v } {
+    calls += 1
+    v
+}
+
+pub fn sum_nested_view(ww: view (view Vec<u64>)) -> u64 {
+    let n: u64 = 0
+    for x in ww { n += x }
+    n
+}
+
+pub fn sum_nested_arr(aa: view (view [u64; 2])) -> u64 {
+    let n: u64 = 0
+    for x in aa { n += x }
+    n
+}
+
+pub fn sum_nested_slice(ss: view (view [u64])) -> u64 {
+    let n: u64 = 0
+    for x in ss { n += x }
+    n
+}
+
+pub fn sum_words(w: Words) -> u8 {
+    let n: u8 = 0
+    for x in w.list { n += x }
+    n
+}
+
+pub fn sum_pts(w: view Vec<Pt>) -> u64 {
+    let n: u64 = 0
+    for p in w { n += p.x * 10 + p.y }
+    n
+}
+
+pub fn sum_matrix(vv: view Vec<Vec<u64>>) -> u64 {
+    let n: u64 = 0
+    for row in vv {
+        for x in row { n += x }
+    }
+    n
+}
+
+pub fn count_generic<T>(w: view Vec<T>) -> u64 {
+    let n: u64 = 0
+    for _ in w { n += 1 }
+    n
+}
+
+pub fn take_u64(move x: u64) -> u64 { x }
+
+pub fn pick_zero(mut calls: u64) -> u64 {
+    calls += 1
+    0
+}
+
+pub fn sum_comp(w: view Vec<u64>) -> u64 {
+    let doubled: Vec<u64> = [x * 2 for x in w if x > 1]
+    sum_owned_param(doubled)
+}
+
+pub fn entry() -> u64 {
+    // Exact #415 shape: Map.get_view payload walked by `for x in w`.
+    let v5: Vec<u64> = Vec.new()
+    v5.push(5)
+    let m = MiniMap { rows: [Entry { key: 1, vals: move v5 }] }
+    let repro: u64 = 0
+    if m.get_view(1) is .Some(w) {
+        for x in w { repro += x }
+    }
+    if repro != 5 { return 1000 + repro }
+
+    let xs: Vec<u64> = [1, 2, 4]
+    let r_owned = sum_owned_param(xs)
+    let r_param = sum_view_param(xs)
+    let r_local = sum_view_local(xs)
+    let h = Holder { items: xs }
+    let r_field = sum_view_field(h)
+    let vh: view Holder = h
+    let r_vfield = sum_view_holder(vh)
+    let calls: u64 = 0
+    let r_ret: u64 = 0
+    for x in lend_vec(xs, mut calls) { r_ret += x }
+    if calls != 1 { return 2000 + calls }
+
+    let w1: view Vec<u64> = xs
+    let r_nested = sum_nested_view(w1)
+    let r_comp = sum_comp(w1)
+
+    // Typed binder + moving a plain-bits element out of a view loop.
+    let r_typed: u64 = 0
+    for x: u64 in w1 { r_typed += take_u64(move x) }
+
+    // Manual index parity (`for i in 0..w1.len() { w1[i] }`) and empty walk.
+    let r_idx: u64 = 0
+    for i in 0..w1.len() { r_idx += w1[i] }
+    let empty: Vec<u64> = []
+    let w_empty: view Vec<u64> = empty
+    let r_empty = sum_view_param(w_empty)
+
+    if r_owned != 7 || r_param != 7 || r_local != 7 || r_field != 7 || r_vfield != 7
+        || r_ret != 7 || r_nested != 7 || r_typed != 7 || r_idx != 7 || r_empty != 0 {
+        return 3000
+    }
+    if r_comp != 12 { return 4000 + r_comp }
+
+    // #415 comment shape: `struct Words { list: view [u8] }`.
+    let bytes: [u8; 3] = [1, 2, 4]
+    if sum_words(Words { list: bytes[..] }) != 7 { return 5000 }
+
+    // Direct local `view [u64]` and `view [u64; 2]`, plus double-view slice and array params.
+    let a2: [u64; 2] = [6, 9]
+    let wa2: view [u64; 2] = a2
+    let r_la: u64 = 0
+    for x in wa2 { r_la += x }
+    let sl2: [u64] = a2[0..2]
+    let wsl2: view [u64] = sl2
+    let r_ls: u64 = 0
+    for x in wsl2 { r_ls += x }
+    if r_la != 15 || r_ls != 15 || sum_nested_arr(wa2) != 15 || sum_nested_slice(wsl2) != 15 {
+        return 6000
+    }
+
+    // Plain-bits Copy struct, nested `view Vec<Vec<u64>>`, generic `view Vec<T>`, sibling field write.
+    let pts: Vec<Pt> = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    if sum_pts(pts) != 46 { return 7000 }
+    let mat: Vec<Vec<u64>> = [[1, 2], [3, 5]]
+    let wmat: view Vec<Vec<u64>> = mat
+    if sum_matrix(wmat) != 11 || count_generic(wmat) != 2 { return 8000 }
+    let sib = Sib { xs: [2, 3, 4], total: 0 }
+    let wsib: view Vec<u64> = sib.xs
+    for x in wsib { sib.total += x }
+    if sib.total != 9 { return 9000 }
+
+    // Indexed view holder evaluates its index expression once.
+    let idx_arr: [view Vec<u64>; 1] = [w1]
+    let idx_calls: u64 = 0
+    let idx_sum: u64 = 0
+    for x in idx_arr[pick_zero(mut idx_calls)] { idx_sum += x }
+    if idx_calls != 1 || idx_sum != 7 { return 9500 + idx_calls }
+
+    // Parenthesized `(move w)` and `(move h.items)` over plain-bits `view Vec<u64>` keep
+    // read-only loop access and fall back cleanly to `for_save` instead of dropping the source.
+    let mv_w: view Vec<u64> = xs
+    let mv_sum: u64 = 0
+    for x in (move mv_w) { mv_sum += x }
+    let mv_h = Holder { items: xs }
+    let mv_fsum: u64 = 0
+    for x in (move mv_h.items) { mv_fsum += x }
+    if mv_sum != 7 || mv_fsum != 7 { return 9600 }
+
+    repro
+}
+"""
+    assert view_for_run(src)? == 5
+}
+
+test "for over non-Copy view Vec<str>, affine Vec elems, linear elems, view [T; N], view [T], and tuple/struct binders" {
+    let src = """
+pub enum Doc { Text(str), List(Vec<str>) }
+pub struct Tag { id: u64, label: str }
+pub linear struct Token { id: u64 }
+pub struct ArrBox { pair: [str; 2] }
+
+priv fn items(d: Doc) -> Option<view Vec<str>> from { d } {
+    match d { .List(all) => .Some(all), _ => .None }
+}
+
+priv fn opt_arr(b: ArrBox) -> Option<view [str; 2]> from { b } {
+    .Some(b.pair)
+}
+
+pub fn clone_from_view(w: view Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in w { out.push(s.clone()) }
+    out
+}
+
+pub fn sum_view_arr_u64(a: view [u64; 3]) -> u64 {
+    let n: u64 = 0
+    for x in a { n += x }
+    n
+}
+
+pub fn sum_view_arr_str(a: view [str; 2]) -> u64 {
+    let n: u64 = 0
+    for s in a { n += s.len() }
+    n
+}
+
+pub fn sum_view_slice_u64(s: view [u64]) -> u64 {
+    let n: u64 = 0
+    for x in s { n += x }
+    n
+}
+
+pub fn sum_view_slice_str(s: view [str]) -> u64 {
+    let n: u64 = 0
+    for item in s { n += item.len() }
+    n
+}
+
+pub fn sum_view_arr_vec(a: view [Vec<u64>; 2]) -> u64 {
+    let n: u64 = 0
+    for v in a {
+        for x in v { n += x }
+    }
+    n
+}
+
+pub fn sum_view_slice_vec(s: view [Vec<u64>]) -> u64 {
+    let n: u64 = 0
+    for v in s {
+        for x in v { n += x }
+    }
+    n
+}
+
+pub fn sum_tokens_vec(w: view Vec<Token>) -> u64 {
+    let n: u64 = 0
+    for t in w { n += t.id }
+    n
+}
+
+pub fn close_token(move t: Token) -> u64 {
+    let Token { id } = move t
+    id
+}
+
+pub fn sum_indexed_pairs(w: view Vec<(u64, str)>) -> u64 {
+    let total: u64 = 0
+    for (idx, word) in w { total += idx * 10 + word.len() }
+    total
+}
+
+pub fn sum_tags(w: view Vec<Tag>) -> u64 {
+    let total: u64 = 0
+    for Tag { id, label } in w { total += id * 100 + label.len() }
+    total
+}
+
+pub fn entry() -> u64 {
+    // `Option<view Vec<str>>` payload walked with `out.push(s)`.
+    let d: Doc = .List(["a", "bb", "ccc"])
+    let out: str = ""
+    if items(d) is .Some(all) {
+        for s in all { out.push(s) }
+    }
+    if out.len() != 6 { return 100 + out.len() }
+
+    // `Option<view [str; 2]>` payload from a struct field.
+    let ab = ArrBox { pair: ["hi", "there"] }
+    let ab_len: u64 = 0
+    if opt_arr(ab) is .Some(p) {
+        for s in p { ab_len += s.len() }
+    }
+    if ab_len != 7 { return 120 + ab_len }
+
+    // Heap-backed (>23-byte non-SSO) strings inside `view Vec<str>` and `view [str; 2]`:
+    // lender heap buffers and string payloads must remain intact after the `for` walk finishes.
+    let h1: str = std.text.concat("0123456789abcdef0123456789", "_heap_alpha")
+    let h2: str = std.text.concat("fedcba9876543210fedcba9876", "_heap_beta!")
+    let heap_owner: Vec<str> = [h1.clone(), h2.clone()]
+    let hw: view Vec<str> = heap_owner
+    let hlen: u64 = 0
+    for s in hw { hlen += s.len() }
+    let mv_hw: view Vec<str> = heap_owner
+    let mv_hlen: u64 = 0
+    for s in (move mv_hw) { mv_hlen += s.len() }
+    if hlen != 74 || mv_hlen != 74 || heap_owner[0] != h1 || heap_owner[1] != h2 { return 150 }
+
+    let heap_arr: [str; 2] = [move h1, move h2]
+    let haw: view [str; 2] = heap_arr
+    if sum_view_arr_str(haw) != 74 || heap_arr[0].len() != 37 || heap_arr[1].len() != 37 { return 160 }
+
+    // Cloning out of `view Vec<str>` produces independent owned strings that outlive the lender.
+    let cloned: Vec<str> = {
+        let tmp: Vec<str> = [std.text.concat("0123456789abcdef01234567", "_owned"), "world"]
+        let w: view Vec<str> = tmp
+        clone_from_view(w)
+    }
+    if cloned.len() != 2 || cloned[0].len() != 30 || cloned[1].len() != 5 { return 200 }
+
+    // `view [u64; 3]`, `view [str; 2]`, `view [u64]`, `view [str]`.
+    let arr_u: [u64; 3] = [10, 20, 30]
+    let w_au: view [u64; 3] = arr_u
+    if sum_view_arr_u64(w_au) != 60 { return 300 }
+
+    let arr_s: [str; 2] = ["abcd", "ef"]
+    let w_as: view [str; 2] = arr_s
+    if sum_view_arr_str(w_as) != 6 { return 400 }
+
+    let sl_u: [u64] = arr_u[0..3]
+    let w_su: view [u64] = sl_u
+    if sum_view_slice_u64(w_su) != 60 { return 500 }
+
+    let sl_s: [str] = cloned.view_of()
+    let w_ss: view [str] = sl_s
+    if sum_view_slice_str(w_ss) != 35 { return 600 }
+
+    // Affine `Vec` elements inside `view [Vec<u64>; 2]` and `view [Vec<u64>]`.
+    let arr_v: [Vec<u64>; 2] = [[1, 2], [4, 5]]
+    let w_av: view [Vec<u64>; 2] = arr_v
+    let sl_v: [Vec<u64>] = arr_v[0..2]
+    let w_sv: view [Vec<u64>] = sl_v
+    if sum_view_arr_vec(w_av) != 12 || sum_view_slice_vec(w_sv) != 12 { return 650 }
+
+    // Linear elements inside `view Vec<Token>`: read-only walk borrows without consuming.
+    let toks: Vec<Token> = [Token { id: 3 }, Token { id: 7 }]
+    let w_tv: view Vec<Token> = toks
+    let t_vec = sum_tokens_vec(w_tv)
+    let consumed_v: u64 = 0
+    for t in move toks { consumed_v += close_token(move t) }
+    if t_vec != 10 || consumed_v != 10 { return 680 }
+
+    // Tuple and struct pattern binders over `view Vec<...>`.
+    let pairs: Vec<(u64, str)> = [(1, "ab"), (3, "cdef")]
+    let wp: view Vec<(u64, str)> = pairs
+    if sum_indexed_pairs(wp) != (12 + 34) { return 700 }
+
+    let tags: Vec<Tag> = [Tag { id: 2, label: "xy" }, Tag { id: 4, label: "z" }]
+    let wt: view Vec<Tag> = tags
+    if sum_tags(wt) != (202 + 401) { return 800 }
+
+    // Break / continue / else on `view Vec<u64>`.
+    let nums: Vec<u64> = [2, 5, 8]
+    let wn: view Vec<u64> = nums
+    let found: u64 = for x in wn {
+        if x < 4 { continue }
+        if x == 5 { break x * 9 }
+    } else { 0 }
+    if found != 45 { return 900 }
+
+    42
+}
+"""
+    assert view_for_run(src)? == 42
+}
+
+test "for over view Vec hoists BufSlice, proves slice indexing, and never schedules DropSlot on borrowed containers" {
+    let plain_cases: Vec<(str, str)> = [
+        ("fn f(w: view std.Vec<u64>) -> u64 { let a: u64 = 0; for x in w { a += x }; a }", ".f"),
+        ("struct H { items: view std.Vec<u64> }\nfn f(h: H) -> u64 { let a: u64 = 0; for x in h.items { a += x }; a }", ".f"),
+        ("fn lend(v: std.Vec<u64>) -> view std.Vec<u64> from { v } { v }\nfn f(v: std.Vec<u64>) -> u64 { let a: u64 = 0; for x in lend(v) { a += x }; a }", ".f"),
+        ("fn f(ww: view (view std.Vec<u64>)) -> u64 { let a: u64 = 0; for x in ww { a += x }; a }", ".f"),
+        ("@derive(Copy)\nstruct Pt { x: u64, y: u64 }\nfn f(w: view std.Vec<Pt>) -> u64 { let a: u64 = 0; for p in w { a += p.x + p.y }; a }", ".f"),
+    ]
+    for (src, want) in plain_cases {
+        let (types, f) = fsh_plan(src, want)?
+        let c = fsh_counts(types, f)
+        assert c.buf_slices == 1
+        assert c.buf_gets == 0
+        assert c.slice_idx_checked == 0 && c.slice_idx_proved >= 1
+        assert !fsh_buf_header_in_loop(f)
+        assert owning_heap_drops(types, f) == 0
+    }
+
+    // `view [u64]` collapses to a local `[u64]` slice with proved indexing and no `BufSlice`.
+    let (sl_types, sl_f) = fsh_plan("fn f(s: view [u64]) -> u64 { let a: u64 = 0; for x in s { a += x }; a }", ".f")?
+    let sl_c = fsh_counts(sl_types, sl_f)
+    assert sl_c.buf_slices == 0
+    assert sl_c.slice_idx_checked == 0 && sl_c.slice_idx_proved >= 1
+    assert owning_heap_drops(sl_types, sl_f) == 0
+
+    // Non-plain-bits `view Vec<str>` stays off the `BufSlice` path and schedules zero owning drops.
+    let str_vec_cases: Vec<(str, str)> = [
+        ("fn f(w: view std.Vec<str>) -> u64 { let a: u64 = 0; for s in w { a += touch_str(s) }; a }", ".f"),
+        ("fn lend(v: std.Vec<str>) -> view std.Vec<str> from { v } { v }\nfn f(v: std.Vec<str>) -> u64 { let a: u64 = 0; for s in lend(v) { a += touch_str(s) }; a }", ".f"),
+        ("fn f(ww: view (view std.Vec<str>)) -> u64 { let a: u64 = 0; for s in ww { a += touch_str(s) }; a }", ".f"),
+    ]
+    for (src, want) in str_vec_cases {
+        let (types, f) = fsh_plan(src, want)?
+        let c = fsh_counts(types, f)
+        assert c.buf_slices == 0
+        assert owning_heap_drops(types, f) == 0
+    }
+
+    let seq_cases: Vec<(str, str)> = [
+        ("fn f(a: view [str; 2]) -> u64 { let n: u64 = 0; for s in a { n += touch_str(s) }; n }", ".f"),
+        ("fn f(s: view [str]) -> u64 { let n: u64 = 0; for x in s { n += touch_str(x) }; n }", ".f"),
+        ("linear struct Tok { id: u64 }\nfn f(w: view std.Vec<Tok>) -> u64 { let n: u64 = 0; for t in w { n += t.id }; n }", ".f"),
+        ("linear struct Tok { id: u64 }\nfn f(a: view [Tok; 2]) -> u64 { let n: u64 = 0; for t in a { n += t.id }; n }", ".f"),
+        ("linear struct Tok { id: u64 }\nfn f(s: view [Tok]) -> u64 { let n: u64 = 0; for t in s { n += t.id }; n }", ".f"),
+    ]
+    for (src, want) in seq_cases {
+        let (types, f) = fsh_plan(src, want)?
+        assert owning_heap_drops(types, f) == 0
+    }
+}
+
+test "for over view containers enforces negative soundness and exact diagnostics" {
+    // 1. `for x in mut w` on any walkable `view` container is rejected with `cannot_mutate_immutable_borrow`.
+    assert view_for_verdict("fn bad(w: view Vec<u64>) { for x in mut w { x += 1 } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+    assert view_for_verdict("fn bad(v: Vec<u64>) { let w: view Vec<u64> = v; for x in mut w { x += 1 } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+    assert view_for_verdict("struct H { items: view Vec<u64> }\nfn bad(mut h: H) { for x in mut h.items { x += 1 } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+    assert view_for_verdict("fn opt(v: Vec<u64>) -> Option<view Vec<u64>> from { v } { .Some(v) }\nfn bad(v: Vec<u64>) { if opt(v) is .Some(w) { for x in mut w { x += 1 } } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+    assert view_for_verdict("fn bad(v: [u64; 2]) { let w: view [u64; 2] = v; for x in mut w { x += 1 } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+    assert view_for_verdict("fn bad(v: [u64]) { let w: view [u64] = v; for x in mut w { x += 1 } }", ".bad")? == "check:cannot_mutate_immutable_borrow"
+
+    // Non-walkable `view` locals in `for x in mut` report `type_mismatch`, not `cannot_mutate_immutable_borrow`.
+    let iter_hdr = "struct Count { i: u64 }\nimpl std.Iter<u64> for Count { fn next(mut s: Count) -> Option<u64> { if s.i == 0 { return .None }; s.i -= 1; .Some(s.i) } }\n"
+    assert view_for_verdict("fn bad(s: str) { let w: view str = s; for _ in mut w {} }", ".bad")? == "check:type_mismatch"
+    assert view_for_verdict("${iter_hdr}fn bad() { let c = Count { i: 2 }; let it: view Count = c; for _ in mut it {} }", ".bad")? == "check:type_mismatch"
+
+    // 2. `for x in move w` on a walkable `view` container (param or local) is rejected with `type_mismatch`,
+    // reports the raw `view` type, and gives the drop-`move` hint.
+    let drop_move_hint = "`for x in move xs` takes ownership of `xs`, and a `view` only borrows it: drop `move` to borrow each element"
+    let plain_seq_hint = "a `for` walks an array, a slice, a `Vec` or an `Iter`"
+
+    let mv_param = view_for_probe("fn bad(w: view Vec<u64>) -> u64 { let n: u64 = 0; for x in move w { n += x }; n }", ".bad")?
+    assert mv_param.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(mv_param.diags)
+    assert view_for_diag_word(mv_param.diags) == drop_move_hint
+
+    let mv_local = view_for_probe("fn bad(v: Vec<str>) -> u64 { let w: view Vec<str> = v; let n: u64 = 0; for s in move w { n += s.len() }; n }", ".bad")?
+    assert mv_local.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(mv_local.diags)
+    assert view_for_diag_word(mv_local.diags) == drop_move_hint
+
+    assert view_for_verdict("fn bad(v: Vec<u64>) -> u64 { let w: view Vec<u64> = v; let n: u64 = 0; for x in move w { n += x }; n }", ".bad")? == "check:type_mismatch"
+    assert view_for_verdict("fn bad(a: [str; 2]) -> u64 { let w: view [str; 2] = a; let n: u64 = 0; for s in move w { n += s.len() }; n }", ".bad")? == "check:type_mismatch"
+
+    // `for x in move w` on non-walkable views (`view u64`, `view str`, `view Count`) must NOT
+    // suggest dropping `move` (since the read-only loop is also invalid).
+    let mv_u64 = view_for_probe("fn bad(x: view u64) { for _ in move x {} }", ".bad")?
+    assert mv_u64.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(mv_u64.diags)
+    assert view_for_diag_word(mv_u64.diags) == plain_seq_hint
+
+    let mv_str = view_for_probe("fn bad(s: view str) { for _ in move s {} }", ".bad")?
+    assert mv_str.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(mv_str.diags)
+    assert view_for_diag_word(mv_str.diags) == plain_seq_hint
+
+    let mv_iter = view_for_probe("${iter_hdr}fn bad(it: view Count) { for _ in move it {} }", ".bad")?
+    assert mv_iter.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(mv_iter.diags)
+    assert view_for_diag_word(mv_iter.diags) == plain_seq_hint
+
+    // 3. Mutating the underlying lender or reassigning a view holder (including peeled slice and
+    // nested-view holders) while iterating is rejected; break-edge writes stand.
+    assert view_for_verdict("fn bad() { let v: Vec<u64> = [1, 2]; let w: view Vec<u64> = v; for x in w { v.push(x) } }", ".bad")? == "live_view"
+    assert view_for_verdict("fn bad() { let v: Vec<str> = [\"a\"]; let w: view Vec<str> = v; for _ in w { v.push(\"b\") } }", ".bad")? == "live_view"
+    assert view_for_verdict("fn opt(v: Vec<u64>) -> Option<view Vec<u64>> from { v } { .Some(v) }\nfn bad() { let v: Vec<u64> = [1]; if opt(v) is .Some(w) { for x in w { v.push(x) } } }", ".bad")? == "live_view"
+    assert view_for_verdict("fn bad() { let a: [u64; 2] = [1, 2]; let s: [u64] = a[0..2]; let w: view [u64] = s; for x in w { a[0] = x } }", ".bad")? == "live_view"
+    assert view_for_verdict("fn bad() { let a: [u64; 2] = [1, 2]; let w: view [u64; 2] = a; for x in w { a[0] = x } }", ".bad")? == "live_view"
+    assert view_for_verdict("struct H { items: view Vec<str> }\nfn bad(a: Vec<str>, b: Vec<str>) { let h = H { items: a }; for _ in h.items { h = H { items: b } } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("struct H { items: view [u64] }\nfn bad(a: view [u64], b: view [u64]) { let h = H { items: a }; for _ in h.items { h = H { items: b } } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("struct H { items: view [u64] }\nfn ok(a: view [u64], b: view [u64]) { let h = H { items: a }; for _ in h.items { h = H { items: b }; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("struct H { items: view (view Vec<u64>) }\nfn bad(a: view (view Vec<u64>), b: view (view Vec<u64>)) { let h = H { items: a }; for _ in h.items { h = H { items: b } } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("struct H { items: view (view Vec<u64>) }\nfn ok(a: view (view Vec<u64>), b: view (view Vec<u64>)) { let h = H { items: a }; for _ in h.items { h = H { items: b }; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("struct H { items: view (view Vec<str>) }\nfn bad(a: view (view Vec<str>), b: view (view Vec<str>)) { let h = H { items: a }; for _ in h.items { h = H { items: b } } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("struct H { items: view (view Vec<str>) }\nfn ok(a: view (view Vec<str>), b: view (view Vec<str>)) { let h = H { items: a }; for _ in h.items { h = H { items: b }; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("fn bad(a: view [u64], b: view [u64]) { let hs: [view [u64]; 1] = [a]; for _ in hs[0] { hs = [b] } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("fn ok(a: view [u64], b: view [u64]) { let hs: [view [u64]; 1] = [a]; for _ in hs[0] { hs = [b]; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("fn bad(a: view Vec<u64>, b: view Vec<u64>) { let hs: [view Vec<u64>; 1] = [a]; for _ in hs[0] { hs = [b] } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("fn ok(a: view Vec<u64>, b: view Vec<u64>) { let hs: [view Vec<u64>; 1] = [a]; for _ in hs[0] { hs = [b]; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("fn bad(a: view Vec<u64>, b: view Vec<u64>) { let vs: Vec<view Vec<u64>> = [a]; for _ in vs[0] { vs = [b] } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("fn ok(a: view Vec<u64>, b: view Vec<u64>) { let vs: Vec<view Vec<u64>> = [a]; for _ in vs[0] { vs = [b]; break } }", ".ok")? == "accepted"
+    assert view_for_verdict("fn bad(a: view Vec<str>, b: view Vec<str>) { let hs: [view Vec<str>; 1] = [a]; for _ in hs[0] { hs = [b] } }", ".bad")? == "aliased_loop_source"
+    assert view_for_verdict("fn ok() { let v: Vec<u64> = [1, 2]; let w: view Vec<u64> = v; for x in w { v.push(x); break } }", ".ok")? == "accepted"
+
+    // 4. Moving a non-Copy or linear element out of a `view` container (or escaping a view of it) is rejected.
+    assert view_for_verdict("fn bad(w: view Vec<str>) -> str { for s in w { return move s }; \"\" }", ".bad")? == "view_escapes"
+    assert view_for_verdict("fn bad(w: view Vec<str>) -> Vec<str> { let out: Vec<str> = []; for s in w { out.push(move s) }; out }", ".bad")? == "view_escapes"
+    assert view_for_verdict("fn bad(a: view [str; 2]) -> str { for s in a { return move s }; \"\" }", ".bad")? == "view_escapes"
+    assert view_for_verdict("fn bad(s: view [str]) -> str { for x in s { return move x }; \"\" }", ".bad")? == "view_escapes"
+    assert view_for_verdict("fn bad() -> view str { let v: Vec<str> = [\"hi\"]; let w: view Vec<str> = v; for s in w { return s }; \"\" }", ".bad")? == "view_escapes"
+    assert view_for_verdict("linear struct Tok { id: u64 }\nfn bad(w: view Vec<Tok>) -> Tok { for t in w { return move t }; Tok { id: 0 } }", ".bad")? == "view_escapes"
+    assert view_for_verdict("linear struct Tok { id: u64 }\nfn bad(a: view [Tok; 2]) -> Tok { for t in a { return move t }; Tok { id: 0 } }", ".bad")? == "view_escapes"
+    assert view_for_verdict("linear struct Tok { id: u64 }\nfn bad(s: view [Tok]) -> Tok { for t in s { return move t }; Tok { id: 0 } }", ".bad")? == "view_escapes"
+    assert view_for_verdict("fn ok(w: view Vec<str>) -> Vec<str> { let out: Vec<str> = []; for s in w { out.push(s.clone()) }; out }", ".ok")? == "accepted"
+
+    // 5. Typed binder mismatch, `?` failure propagation, linear array/slice views, and generic `view T`.
+    assert view_for_verdict("fn bad(w: view Vec<u64>) { for x: str in w { let _ = x } }", ".bad")? == "check:type_mismatch"
+    assert view_for_verdict("struct Boom {}\nfn step(x: u64) -> u64 fails { Boom } { if x == 0 { fail Boom {} }; x }\nfn ok(w: view Vec<u64>) -> u64 fails { Boom } { let n: u64 = 0; for x in w { n += step(x)? }; n }", ".ok")? == "accepted"
+    assert view_for_verdict("linear struct Tok { id: u64 }\nfn ok(a: view [Tok; 2]) -> u64 { let n: u64 = 0; for t in a { n += t.id }; n }", ".ok")? == "accepted"
+    assert view_for_verdict("linear struct Tok { id: u64 }\nfn ok(s: view [Tok]) -> u64 { let n: u64 = 0; for t in s { n += t.id }; n }", ".ok")? == "accepted"
+    assert (try { let _ = view_for_probe("fn bad<T>(x: view T) { for _ in x {} }", ".bad")?; false } catch {
+        blood.Unsupported { feature, .. } => feature is .TraitCall
+        _ => ?
+    })
+
+    // 6. `view MyIter` (where `Iter.next` takes `mut Self`), `view str`, and `view u64` remain rejected
+    // and report the unpeeled `view` type in the diagnostic.
+    let bad_iter_p = view_for_probe("${iter_hdr}fn bad(it: view Count) -> u64 { let n: u64 = 0; for x in it { n += x }; n }", ".bad")?
+    assert bad_iter_p.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(bad_iter_p.diags)
+    assert view_for_verdict("${iter_hdr}fn bad() -> u64 { let c = Count { i: 2 }; let it: view Count = c; let n: u64 = 0; for x in it { n += x }; n }", ".bad")? == "check:type_mismatch"
+
+    let bad_str = view_for_probe("fn bad(s: view str) { for _ in s {} }", ".bad")?
+    assert bad_str.verdict == "check:type_mismatch"
+    assert view_for_diag_ty_is_view(bad_str.diags)
+    assert view_for_verdict("fn bad(x: view u64) { for _ in x {} }", ".bad")? == "check:type_mismatch"
+}

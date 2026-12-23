@@ -340,7 +340,7 @@ test "plan type graph and refs reject zero hashes while unused sealed slots stay
     ps.params = [SealParam { bounds: [blood.zero_hash()], used: false, linear: false }]
     let pd = blood.codec.empty_def()
     let pv: u64 = 0
-    let pb_what = try { let _ = plan_type_params(ps, mut pd, mut pv)?; "" } catch { Gap { what } => what }
+    let pb_what = try { let _ = plan_type_params(empty_world(), ps, mut pd, mut pv)?; "" } catch { Gap { what } => what }
     assert pb_what == "type parameter bound hash is zero in seal"
 }
 
@@ -1105,18 +1105,18 @@ test "plan type parameters charge the shared visit budget" {
     ]
     let d = blood.codec.empty_def()
     let visits: u64 = 0
-    let _ = plan_type_params(ps, mut d, mut visits)?
+    let _ = plan_type_params(empty_world(), ps, mut d, mut visits)?
     assert visits == 6 && d.slots.len() == 3 && d.refs.len() == 3
 
     let p2 = plan_draft_seal()
     p2.params = [SealParam { bounds: [pt_hash(94)], used: true, linear: false }]
     let d_ok = blood.codec.empty_def()
     let v_ok: u64 = EVAL_PLAN_VISIT_LIMIT - 3
-    let _ = plan_type_params(p2, mut d_ok, mut v_ok)?
+    let _ = plan_type_params(empty_world(), p2, mut d_ok, mut v_ok)?
     assert v_ok == EVAL_PLAN_VISIT_LIMIT && d_ok.slots.len() == 1
     let d_fail = blood.codec.empty_def()
     let v_fail: u64 = EVAL_PLAN_VISIT_LIMIT - 2
-    let what = try { let _ = plan_type_params(p2, mut d_fail, mut v_fail)?; "" } catch { Gap { what } => what }
+    let what = try { let _ = plan_type_params(empty_world(), p2, mut d_fail, mut v_fail)?; "" } catch { Gap { what } => what }
     assert what == "plan wired visit limit"
     assert v_fail == EVAL_PLAN_VISIT_LIMIT && d_fail.slots.len() == 0
 }
@@ -1417,4 +1417,148 @@ test "plan type graph bounds ClosureFrom Repeat nesting like Fn" {
     let bm = plan_ty_memo_new()
     let bwhat = try { let _ = plan_check_ty_graph(bad, 1u64, 1024u64, mut bm)?; "" } catch { Gap { what } => what }
     assert bwhat.contains("from clause nesting exceeds 32")
+}
+
+test "plan_type_params relaxes Discard on phantom struct/enum params unless a declared bound implies Discard (#453)" {
+    let (w, s) = pt_items_fixture([])
+    let discard_h = pt_hash(201)
+    let copy_h = pt_hash(202)
+    let clone_h = pt_hash(203)
+    let storable_h = pt_hash(204)
+    let custom_h = pt_hash(205)
+    let missing_h = pt_hash(206)
+
+    let discard_def = blood.codec.empty_def()
+    discard_def.kind = .Trait { origin: blood.resolve.origin("std", "Discard", 0), type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    w.defs.insert(discard_h, discard_def)
+
+    let copy_def = blood.codec.empty_def()
+    copy_def.kind = .Trait { origin: blood.resolve.origin("std", "Copy", 0), type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    w.defs.insert(copy_h, copy_def)
+
+    let clone_def = blood.codec.empty_def()
+    clone_def.kind = .Trait { origin: blood.resolve.origin("std", "Clone", 0), type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    w.defs.insert(clone_h, clone_def)
+
+    let storable_def = blood.codec.empty_def()
+    storable_def.kind = .Trait { origin: blood.resolve.origin("std", "Storable", 0), type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    w.defs.insert(storable_h, storable_def)
+
+    let custom_def = blood.codec.empty_def()
+    custom_def.kind = .Trait { origin: [9; 16], type_params: [], ops: [], deriver_fn: .None, attrs: .None, uses: [] }
+    w.defs.insert(custom_h, custom_def)
+
+    s.params = [
+        SealParam { bounds: [], used: true, linear: false },
+        SealParam { bounds: [], used: false, linear: false },
+        SealParam { bounds: [discard_h], used: false, linear: false },
+        SealParam { bounds: [copy_h], used: false, linear: false },
+        SealParam { bounds: [clone_h], used: false, linear: false },
+        SealParam { bounds: [storable_h, custom_h], used: false, linear: false },
+        SealParam { bounds: [missing_h], used: false, linear: false },
+        SealParam { bounds: [], used: true, linear: true },
+    ]
+    let tdef_eight = blood.codec.empty_def()
+    tdef_eight.kind = .Struct {
+        origin: [0; 16],
+        type_params: [blood.TypeParam { bounds: [] } for _ in 0..8],
+        ownership: .Affine,
+        fields: [],
+    }
+    w.defs.insert(s.target, tdef_eight)
+    let d = blood.codec.empty_def()
+    let visits: u64 = 0
+    let got = plan_type_params(w, s, mut d, mut visits)?
+    assert got.len() == 8
+    // Used parameter: gets derived trait bound, keeps default Discard (linear == false).
+    assert !got[0].linear && got[0].bounds.len() == 1
+    // Unbounded phantom parameter: no derived trait bound, relaxes Discard (linear == true).
+    assert got[1].linear && got[1].bounds.len() == 0
+    // Phantom parameters bounded by Discard, Copy, or Clone keep linear == false.
+    assert !got[2].linear && got[2].bounds.len() == 1
+    assert !got[3].linear && got[3].bounds.len() == 1
+    assert !got[4].linear && got[4].bounds.len() == 1
+    // Phantom parameter bounded by non-Discard traits (Storable + custom): relaxes Discard.
+    assert got[5].linear && got[5].bounds.len() == 2
+    // Unverified bound (absent from world) fails closed so ?Discard is never emitted beside it.
+    assert !got[6].linear && got[6].bounds.len() == 1
+    // Declared linear == true on a used parameter is preserved alongside the derived trait bound.
+    assert got[7].linear && got[7].bounds.len() == 1
+
+    // Companion data items (plan_declared_type_params) preserve declared linear flags without adding ?Discard.
+    let cd = blood.codec.empty_def()
+    let cvisits: u64 = 0
+    let companion = plan_declared_type_params(s, mut cd, mut cvisits)?
+    assert companion.len() == 8
+    assert !companion[0].linear && !companion[1].linear && !companion[2].linear && !companion[5].linear && companion[7].linear
+
+    // Emitted companion code items (fn / companion impl via plan_type_params_with(..., add_trait: false))
+    // omit the derived trait bound on used params while still relaxing phantom params to ?Discard so
+    // the primary derived impl can call them with its own relaxed rigid parameters.
+    let fn_d = blood.codec.empty_def()
+    let fn_visits: u64 = 0
+    let companion_code = plan_type_params_with(w, s, false, mut fn_d, mut fn_visits)?
+    assert companion_code.len() == 8
+    assert !companion_code[0].linear && companion_code[0].bounds.len() == 0
+    assert companion_code[1].linear && companion_code[1].bounds.len() == 0
+    assert !companion_code[2].linear && !companion_code[3].linear && !companion_code[4].linear
+    assert companion_code[5].linear && companion_code[5].bounds.len() == 2
+    assert !companion_code[6].linear && companion_code[7].linear && companion_code[7].bounds.len() == 0
+
+    // Missing target def in world fails closed (no schema-only relaxation).
+    let empty_d = blood.codec.empty_def()
+    let evisits: u64 = 0
+    let absent_got = plan_type_params(empty_world(), s, mut empty_d, mut evisits)?
+    assert !absent_got[1].linear && absent_got[7].linear
+
+    // Mismatched target/seal arity (e.g. detached stub omitting a defaulted trailing target param)
+    // fails closed so Expand matches Contract's arity guard.
+    let tdef_two = blood.codec.empty_def()
+    tdef_two.kind = .Struct {
+        origin: [0; 16],
+        type_params: [blood.TypeParam { bounds: [] }, blood.TypeParam { bounds: [] }],
+        ownership: .Affine,
+        fields: [],
+    }
+    w.defs.insert(s.target, tdef_two)
+    s.params = [SealParam { bounds: [], used: false, linear: false }]
+    let md = blood.codec.empty_def()
+    let mvisits: u64 = 0
+    let mismatch_got = plan_type_params(w, s, mut md, mut mvisits)?
+    assert mismatch_got.len() == 1 && !mismatch_got[0].linear
+
+    // Detached `@derive impl<T>` omitting the target struct's own `T: std.Discard` bound still
+    // keeps `linear == false` and charges the target bound scan to `visits`.
+    let tdef_bounded = blood.codec.empty_def()
+    tdef_bounded.slots = [blood.Slot { target: discard_h, iface: true, body: false, calls: false }]
+    tdef_bounded.refs = [.External(0)]
+    tdef_bounded.kind = .Struct {
+        origin: [0; 16],
+        type_params: [blood.TypeParam { bounds: [blood.TypeBound { target: std.meta.Def { id: 0 }, args: [] }] }],
+        ownership: .Affine,
+        fields: [],
+    }
+    w.defs.insert(s.target, tdef_bounded)
+    let td = blood.codec.empty_def()
+    let tvisits: u64 = 0
+    let detached_got = plan_type_params(w, s, mut td, mut tvisits)?
+    assert detached_got.len() == 1 && !detached_got[0].linear && detached_got[0].bounds.len() == 0
+    assert tvisits == 2
+
+    // Detached `@derive impl<T>` on a target enum with `T: std.Copy` also keeps `linear == false`.
+    let edef_bounded = blood.codec.empty_def()
+    edef_bounded.slots = [blood.Slot { target: copy_h, iface: true, body: false, calls: false }]
+    edef_bounded.refs = [.External(0)]
+    edef_bounded.kind = .Enum {
+        origin: [1; 16],
+        type_params: [blood.TypeParam { bounds: [blood.TypeBound { target: std.meta.Def { id: 0 }, args: [] }] }],
+        ownership: .Affine,
+        variants: [],
+    }
+    w.defs.insert(s.target, edef_bounded)
+    let ed = blood.codec.empty_def()
+    let enum_visits: u64 = 0
+    let enum_got = plan_type_params(w, s, mut ed, mut enum_visits)?
+    assert enum_got.len() == 1 && !enum_got[0].linear && enum_got[0].bounds.len() == 0
+    assert enum_visits == 2
 }

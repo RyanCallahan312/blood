@@ -8,6 +8,17 @@ namespace blood;
 @derive(Eq, std.Hash, bind.Pack, Copy)
 pub struct NominalOrigin { a: u64, b: u64 }
 
+/// Decode sixteen little-endian origin bytes into a `NominalOrigin`.
+pub fn NominalOrigin.from_bytes(bytes: [u8; 16]) -> NominalOrigin {
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..8 {
+        a = a | (bytes[i].to_u64() << (8 * i))
+        b = b | (bytes[i + 8].to_u64() << (8 * i))
+    }
+    NominalOrigin { a, b }
+}
+
 /// std.Vec's nominal origin: the one fact every stage that treats a Vec as its `items`
 /// buffer (check's Vec reads, lower's list literals) keys on.
 pub const STD_VEC_ORIGIN: NominalOrigin = NominalOrigin { a: 0x1385ec30c1fe20da, b: 0xd78912f75dd9e141 }

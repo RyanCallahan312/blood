@@ -573,6 +573,16 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         .Impl { derive_site: .Some(site), .. } => blood.ingest.parse_primary_derive_site(site)
         _ => .None
     }
+    let stub_bound_deps: Vec<blood_core.DefId> = []
+    if self_def.kind is .Impl { type_params, .. } {
+        for tp in type_params {
+            for b in tp.bounds {
+                if expand_ref_id(self_def, b.target, stub.targets) is .Some(dep) && dep != id {
+                    stub_bound_deps.push(dep)
+                }
+            }
+        }
+    }
     let self_row = try { reflect_declaration(stub, move self_def)? }
         catch { blood.eval.Gap { what } => return expand_refuse(stub.name.label, what) }
     reflect_into(mut world, stub_h, move self_row)?
@@ -609,24 +619,22 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         for link in row.edges { if link is .Some(lin) { todo.push(as_id(lin)) } }
     }
     let trait_outputs: Vec<blood.DeriveOutSpec> = []
-    let trait_deps: Vec<blood_core.DefId> = []
+    let direct_deps = stub_bound_deps
     if world.defs.get_view(sig_identity(trait_id)) is .Some(td) && td.kind is blood.DefKind.Trait { outputs: outs, uses, .. } {
         trait_outputs = outs.clone()
         for spec in outs {
             if spec is blood.DeriveOutSpec.Named { trait_def: .Some(tr_ref), .. } {
-                if method_ref(td, tr_ref) is .Some(lin) { trait_deps.push(as_id(lin)) }
+                if method_ref(td, tr_ref) is .Some(lin) { direct_deps.push(as_id(lin)) }
             }
         }
         if outs.len() > 0 {
             for u_ref in uses {
-                if method_ref(td, u_ref) is .Some(lin) { trait_deps.push(as_id(lin)) }
+                if method_ref(td, u_ref) is .Some(lin) { direct_deps.push(as_id(lin)) }
             }
         }
     }
-    for dep in trait_deps {
-        if !world.defs.contains(sig_identity(dep)) {
-            try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
-        }
+    for dep in direct_deps {
+        try { reflect_member_cached(mut ctx, mut world, dep)? } catch { fault => record_need(mut ctx, mut waiting, fault)? }
     }
     if waiting is .Some(fault) { fail fault }
     let _ = heads.insert(ImplHead.Wildcard)

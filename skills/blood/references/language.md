@@ -137,16 +137,15 @@ bytes inline. Heap storage has one owner; a deep clone makes independent storage
   so expose public constructors and consuming functions for other callers.
 - Copy only when there are two owners; a local's last use moves it for free. Never copy a
   read-only view "just in case".
-- Plain `<T>` on `fn`, `impl`, and `trait` requires `Discard`, rejecting linear arguments
-  (`type_argument`) and redundant bare `T: Discard` (except on `@derive` impls). Write
-  `fn pass<T: ?Discard>(move x: T) -> T { x }` to accept linear values; the body must consume or
-  return each owned `T` (`linear_not_consumed`), and generic `impl` blocks need their own
-  `impl<T: ?Discard>` relaxation. Data headers (`struct`, `enum`, and refined `type` signatures;
-  only `struct` and `enum` take `<T>` in source) carry no implicit `Discard`, so plain `<T>` already
-  allows linear arguments (such as `Option<std.os.Fd>`) and `?Discard` is rejected
-  (`type_argument`); write `<T: Discard>` to opt in, and do not pair `?Discard` with `Discard`,
-  `Clone`, or `Copy`. Failure types (`fails { E }`) must satisfy `Discard` (`invalid_error_type`)
-  because unwinding can drop them.
+- Plain `<T>` on `fn`, `impl`, and `trait` requires `Discard`, rejecting linear args
+  (`type_argument`) and redundant `T: Discard` (except `@derive` impls). Write
+  `fn pass<T: ?Discard>(move x: T) -> T { x }` to accept linear values (the body must consume or
+  return owned `T`, `linear_not_consumed`); handwritten generic `impl`s need `impl<T: ?Discard>`,
+  while full-arity `@derive` impls relax phantom params unless bounded by `Discard`/`Clone`/`Copy`.
+  Data headers (`struct`, `enum`, `type`; only `struct`/`enum` take `<T>` in source) carry no
+  implicit `Discard`, so plain `<T>` allows linear args (e.g. `Option<std.os.Fd>`) and `?Discard`
+  is rejected (`type_argument`); write `<T: Discard>` to opt in, never pairing `?Discard` with
+  `Discard`, `Clone`, or `Copy`. Failure types (`fails { E }`) need `Discard` (`invalid_error_type`).
 - `@interior_mut` (one bare marker on a non-`Copy` struct) is restricted to the `std` and
   compiler realms (`nominal_attrs` in `compiler/resolve/items.blood`); application code uses `std.sync` types
   instead.

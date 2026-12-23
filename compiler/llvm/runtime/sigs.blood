@@ -1001,7 +1001,7 @@ pub fn push_c_decls(mut set: Vec<EmitRow>, syms: Vec<str>) {
 }
 
 /// Target pointer-width variant of [[push_c_decls]].
-pub fn push_c_decls_for(mut set: Vec<EmitRow>, syms: Vec<str>, ptr: PtrWidth) {
+pub fn push_c_decls_for(mut set: Vec<EmitRow>, syms: [str], ptr: PtrWidth) {
     for sym in syms { if runtime_declaration_for(sym, ptr) is Option.Some(value) { set.push(c_decl(sym, value)) } }
 }
 

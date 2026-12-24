@@ -861,8 +861,7 @@ priv fn pass2_row_cmp_target(q: Query, e: ExprId) -> Option<(u8, u64)> {
     let cur: ExprId = e
     let steps: u32 = 0
     while steps < MAX_EXPR_DEPTH && cur.raw.to_u64() < q.exprs.len() {
-        if (q.exprs[cur.raw].hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
-            find_sub_by_target(q, cur) is .Some {
+        if expr_is_sub_target(q, cur) {
             return .None
         }
         match q.exprs[cur.raw].kind {
@@ -1068,11 +1067,7 @@ priv fn eval_row_cmp_const_parts(q: Query, t: TableRef, op: u8, set_id: u64, sql
         let ae = q.args[base + j]
         let be = q.args[base + w + j]
         if ae.raw.to_u64() >= q.facts.len() || be.raw.to_u64() >= q.facts.len() { continue }
-        if expr_has_src_ge(q, t, ae, 0, 0) || expr_has_src_ge(q, t, be, 0, 0) { continue }
-        if expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0) ||
-            expr_has_param_or_sub_mode(q, ae, true, 0) || expr_has_param_or_sub_mode(q, be, true, 0) {
-            continue
-        }
+        if !expr_is_const_guard(q, t, ae) || !expr_is_const_guard(q, t, be) { continue }
         tmp.clear()
         let res = cmp_row_exprs(q, row, op, 1, base + j, base + w + j, mut tmp)?
         if !(res is .Int(1)) { return false }
@@ -1206,36 +1201,147 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
 @derive(Copy, Eq)
 priv enum WhereConstGuard { Pass, EmptyRange, Rejected }
 
-priv fn is_plain_guard_alias(q: Query, e: ExprId, node: ExprNode) -> bool {
-    (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) == 0 &&
-        find_sub_by_target(q, e) is .None
+@derive(Copy, Eq)
+priv enum GuardClause { Where, Having }
+
+/// True when `e` is a subquery target or carries a lifted-subquery hint.
+priv fn expr_is_sub_target(q: Query, e: ExprId) -> bool {
+    (q.exprs[e.raw].hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
+        find_sub_by_target(q, e) is .Some
 }
 
-/// Pass 1: evaluate 0-column deterministic top-level `AND` conjuncts of `e` in
-/// forward order before scanning any row, unwrapping non-subquery `.Alias`
-/// nodes without allocating a scratch `Vec`. Returns `false` once a constant
-/// conjunct evaluates to false or NULL, and sets `saw_row_cmp` when a top-level
-/// `=`/`IS` `RowListCmp` term (even one referencing columns in other
-/// components) is deferred to Pass 2.
-priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+/// The `WHERE` expression inspected by pre-scan constant guards, falling back
+/// to `q.defer_filter` for a decorrelated child whose fallible `WHERE` was
+/// moved out of `q.filter`.
+priv fn const_guard_filter(q: Query) -> Option<ExprId> {
+    if q.filter is .Some { q.filter } else { q.defer_filter }
+}
+
+/// True when `e` is a 0-column, subquery-free, statement-constant expression
+/// eligible for pre-scan hoisting (sharing `scalar_is_nonconst` via
+/// `CallVolatility.NonConst`).
+priv fn expr_is_const_guard(q: Query, t: TableRef, e: ExprId) -> bool {
+    !expr_has_src_ge(q, t, e, 0, 0) &&
+        !expr_has_param_or_sub_mode(q, e, true, 0) &&
+        !expr_has_volatile_call(q, e, .NonConst, 0)
+}
+
+priv fn is_bound_operand(q: Query, e: ExprId) -> bool {
+    if q.parameter is .Some(pe) && pe.raw == e.raw { return true }
+    for op in q.operands {
+        if op.node.raw == e.raw { return true }
+    }
+    false
+}
+
+/// True when `e` is a parse-time non-NULL literal (or a parse-time
+/// `sqlite3ExprInt32` fold) under unary `+`/`-` without `COLLATE`, matching
+/// SQLite 3.55.0's `sqlite3PExprIsNull`. Bound `?` sites stay `false` because
+/// they are `TK_VARIABLE` at parse time.
+priv fn expr_is_parse_nonnull_lit(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
     let node = q.exprs[e.raw]
+    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) || is_bound_operand(q, e) {
+        return false
+    }
     match node.kind {
-        .And(a, b) => {
-            if !eval_const_guards_in(q, t, a, sql, depth + 1, mut saw_row_cmp, mut tmp)? { return false }
-            return eval_const_guards_in(q, t, b, sql, depth + 1, mut saw_row_cmp, mut tmp)?
+        .Lit(v) => !(v is .Null),
+        .Positive(inner) | .Neg(inner) => expr_is_parse_nonnull_lit(q, inner, depth + 1),
+        .IsNull | .InList | .SetTest | .And => expr_parse_folded_bool(q, e, depth + 1) is .Some,
+        _ => false,
+    }
+}
+
+/// Returns `.Some(false)` when SQLite 3.55.0's parser folds `e` to
+/// `sqlite3ExprInt32(0)` (setting `EP_IsFalse` before name resolution), and
+/// `.Some(true)` when it folds `e` to `sqlite3ExprInt32(1)`. Unlike `FALSE`
+/// and `SELECT` aliases (resolved after parsing), a parse-time `.Some(false)`
+/// also folds an enclosing `AND` in `sqlite3ExprAnd` when neither side has
+/// `EP_HasFunc`.
+priv fn expr_parse_folded_bool(q: Query, e: ExprId, depth: u32) -> Option<bool> {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
+    let node = q.exprs[e.raw]
+    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) { return .None }
+    if plain_const_class(q, e) is .Some(c) {
+        return match c {
+            .LitZero => .Some(false),
+            .ConstTrue if node.kind is .Lit => .Some(true),
+            _ => .None,
         }
-        .Alias(inner) if is_plain_guard_alias(q, e, node) => {
-            return eval_const_guards_in(q, t, inner, sql, depth + 1, mut saw_row_cmp, mut tmp)?
+    }
+    let next = depth + 1
+    match node.kind {
+        .IsNull(x) => if expr_is_parse_nonnull_lit(q, x.operand, next) { .Some(x.negated) } else { .None },
+        .InList(x) if x.count == 0 => if !empty_in_has_ep_func(q, e) { .Some(x.negated) } else { .None },
+        .SetTest(x) => match x.kind {
+            .RowListIn(neg, 0) if !empty_in_has_ep_func(q, e) => .Some(neg),
+            _ => .None,
+        }
+        .And(a, b) => {
+            let fa = expr_parse_folded_bool(q, a, next) is .Some(false)
+            let fb = expr_parse_folded_bool(q, b, next) is .Some(false)
+            if (fa || fb) && !expr_has_ep_func(q, a, 0) && !expr_has_ep_func(q, b, 0) {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
+/// True when SQLite 3.55.0's `havingToWhere` skips `e` because
+/// `ExprAlwaysFalse(e)` holds (a parse-time `sqlite3ExprInt32(0)` fold or an
+/// uncollated `FALSE` literal).
+priv fn having_is_always_false(q: Query, e: ExprId) -> bool {
+    expr_parse_folded_bool(q, e, 0) is .Some(false) || plain_const_class(q, e) is .Some(.ConstFalse)
+}
+
+/// For an uncollated `expr IN ()` whose operand carries `EP_HasFunc`, SQLite
+/// parses `0 AND expr`; `havingToWhere` skips `0` and considers `expr` alone.
+priv fn having_empty_in_operand(q: Query, e: ExprId) -> Option<ExprId> {
+    let node = q.exprs[e.raw]
+    if node.collate is .None && node.kind is .InList(x) && x.count == 0 && !x.negated &&
+        expr_has_ep_func(q, x.operand, 0) {
+        .Some(x.operand)
+    } else {
+        .None
+    }
+}
+
+/// Pass 1: evaluate 0-column statement-constant top-level `AND` conjuncts of
+/// `e` in forward order before scanning any row, unwrapping non-subquery
+/// `.Alias` nodes without allocating a scratch `Vec`. Returns `false` once a
+/// constant conjunct evaluates to false or NULL, and sets `saw_row_cmp` when an
+/// eligible top-level `=`/`IS` `RowListCmp` term is deferred to Pass 2.
+/// Under `.Having`, applies SQLite's `havingToWhere` eligibility: skips
+/// `ExprAlwaysFalse` terms (including parse-time `sqlite3ExprAnd` folds), does
+/// not split `COLLATE`-wrapped `AND`/`.Alias` nodes, and requires a whole
+/// `RowListCmp` conjunct to be constant (SQLite never pushes a `TK_VECTOR`
+/// containing a `GROUP BY` column).
+priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, clause: GuardClause, sql: SqlState, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    if clause is .Having && having_is_always_false(q, e) { return true }
+    let node = q.exprs[e.raw]
+    let can_split = clause is .Where || node.collate is .None
+    match node.kind {
+        .And(a, b) if can_split => {
+            if !eval_const_guards_in(q, t, a, clause, sql, depth + 1, mut saw_row_cmp, mut tmp)? { return false }
+            return eval_const_guards_in(q, t, b, clause, sql, depth + 1, mut saw_row_cmp, mut tmp)?
+        }
+        .Alias(inner) if can_split && !expr_is_sub_target(q, e) => {
+            return eval_const_guards_in(q, t, inner, clause, sql, depth + 1, mut saw_row_cmp, mut tmp)?
         }
         _ => (),
     }
+    if clause is .Having && having_empty_in_operand(q, e) is .Some(inner) {
+        return eval_const_guards_in(q, t, inner, .Having, sql, depth + 1, mut saw_row_cmp, mut tmp)?
+    }
     if pass2_row_cmp_target(q, e) is .Some {
-        saw_row_cmp = true
+        if clause is .Where || expr_is_const_guard(q, t, e) { saw_row_cmp = true }
         return true
     }
-    if expr_has_src_ge(q, t, e, 0, 0) { return true }
-    if expr_has_param_or_sub_mode(q, e, true, 0) || expr_has_nondet(q, e, 0) { return true }
+    if !expr_is_const_guard(q, t, e) { return true }
     tmp.clear()
     let empty = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql }
     predicate(q, empty, e, mut tmp)? is .True
@@ -1243,59 +1349,96 @@ priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, de
 
 /// Pass 2: visit top-level `AND` conjuncts of `e` in reverse order (unwrapping
 /// non-subquery `.Alias` nodes without allocating a scratch `Vec`) and evaluate
-/// each eligible 0-column deterministic component pair of `=`/`IS` `RowListCmp`
-/// terms in forward order via `eval_row_cmp_const_parts`.
-priv fn eval_const_row_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, depth: u32, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+/// each eligible 0-column statement-constant component pair of `=`/`IS`
+/// `RowListCmp` terms in forward order via `eval_row_cmp_const_parts`.
+priv fn eval_const_row_guards_in(q: Query, t: TableRef, e: ExprId, clause: GuardClause, sql: SqlState, depth: u32, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    if clause is .Having && having_is_always_false(q, e) { return true }
     let node = q.exprs[e.raw]
+    let can_split = clause is .Where || node.collate is .None
     match node.kind {
-        .And(a, b) => {
-            if !eval_const_row_guards_in(q, t, b, sql, depth + 1, mut tmp)? { return false }
-            return eval_const_row_guards_in(q, t, a, sql, depth + 1, mut tmp)?
+        .And(a, b) if can_split => {
+            if !eval_const_row_guards_in(q, t, b, clause, sql, depth + 1, mut tmp)? { return false }
+            return eval_const_row_guards_in(q, t, a, clause, sql, depth + 1, mut tmp)?
         }
-        .Alias(inner) if is_plain_guard_alias(q, e, node) => {
-            return eval_const_row_guards_in(q, t, inner, sql, depth + 1, mut tmp)?
+        .Alias(inner) if can_split && !expr_is_sub_target(q, e) => {
+            return eval_const_row_guards_in(q, t, inner, clause, sql, depth + 1, mut tmp)?
         }
         _ => (),
     }
+    if clause is .Having && having_empty_in_operand(q, e) is .Some(inner) {
+        return eval_const_row_guards_in(q, t, inner, .Having, sql, depth + 1, mut tmp)?
+    }
     if pass2_row_cmp_target(q, e) is .Some((op, sid)) {
+        if clause is .Having && !expr_is_const_guard(q, t, e) { return true }
         return eval_row_cmp_const_parts(q, t, op, sid, sql, mut tmp)?
     }
     true
 }
 
-/// Evaluate statement-constant `WHERE` (or grouped `HAVING`) conjuncts in
-/// SQLite `where.c` order (Pass 1 scalar terms forward, then Pass 2 `=`/`IS`
-/// `RowListCmp` 0-column components with conjuncts reversed and components
-/// forward) when the caller has already verified any rowid range is non-empty.
-priv fn eval_where_const_guards(q: Query, t: TableRef, e: ExprId, sql: SqlState) -> bool fails { Error } {
+/// Single ordered driver for pre-scan statement-constant guards across `WHERE`
+/// (or `q.defer_filter`), `INNER JOIN ON` (never `LEFT JOIN ON`), and eligible
+/// grouped `HAVING` terms, matching SQLite 3.55.0's `where.c` order after
+/// `INNER JOIN ON` and `havingToWhere` merge into `pWhere`:
+/// - Pass 1 (forward): `WHERE`, `INNER JOIN ON` `0..n`, grouped `HAVING`.
+/// - Pass 2 (reverse): grouped `HAVING`, `INNER JOIN ON` `n..0`, `WHERE`, with
+///   conjuncts reversed and `RowListCmp` components forward.
+/// Callers that already checked a single-table rowid range (such as
+/// `open_scan`) or have no single rowid table (`start_join`) call this directly.
+priv fn eval_query_const_guards(q: Query, t: TableRef, sql: SqlState) -> bool fails { Error } {
+    if q.arms.len() > 0 || (t.root == 0 && q.sources.len() == 0) { return true }
+    let filter = const_guard_filter(q)
+    let having: Option<ExprId> = if q.group_by.len() > 0 { q.having } else { .None }
     let tmp = std.bytes.Bytes.new()
     let saw_row_cmp = false
-    if !eval_const_guards_in(q, t, e, sql, 0, mut saw_row_cmp, mut tmp)? { return false }
+    if filter is .Some(fe) && !eval_const_guards_in(q, t, fe, .Where, sql, 0, mut saw_row_cmp, mut tmp)? {
+        return false
+    }
+    for src in q.sources {
+        if src.join is .Inner && src.on is .Some(oe) &&
+            !eval_const_guards_in(q, t, oe, .Where, sql, 0, mut saw_row_cmp, mut tmp)? {
+            return false
+        }
+    }
+    if having is .Some(he) && !eval_const_guards_in(q, t, he, .Having, sql, 0, mut saw_row_cmp, mut tmp)? {
+        return false
+    }
     if !saw_row_cmp { return true }
-    eval_const_row_guards_in(q, t, e, sql, 0, mut tmp)?
+    if having is .Some(he) && !eval_const_row_guards_in(q, t, he, .Having, sql, 0, mut tmp)? {
+        return false
+    }
+    let ri = q.sources.len()
+    while ri > 0 {
+        ri -= 1
+        if q.sources[ri].join is .Inner && q.sources[ri].on is .Some(oe) &&
+            !eval_const_row_guards_in(q, t, oe, .Where, sql, 0, mut tmp)? {
+            return false
+        }
+    }
+    if filter is .Some(fe) && !eval_const_row_guards_in(q, t, fe, .Where, sql, 0, mut tmp)? {
+        return false
+    }
+    true
 }
 
-/// Evaluate statement-constant `WHERE` conjuncts (including `q.defer_filter`
-/// for a decorrelated child whose fallible `WHERE` was moved out of `q.filter`).
-/// Returns `.EmptyRange` without evaluating constants when `narrow_bound` proves
-/// the rowid range empty. For leading equality contradictions such as
+/// Check any single-table rowid range via `narrow_bound` and then run
+/// `eval_query_const_guards`. Returns `.EmptyRange` without evaluating
+/// constants (including grouped `HAVING`) when `narrow_bound` proves the rowid
+/// range empty. For leading equality contradictions such as
 /// `rowid = 1 AND rowid = 2 AND ...` this matches SQLite; `narrow_bound` also
 /// folds range contradictions such as `rowid > 5 AND rowid < 3`, where SQLite
 /// still evaluates constant conjuncts (pre-existing).
-priv fn check_where_const_guards(q: Query, t: TableRef, sql: SqlState) -> WhereConstGuard fails { Error } {
-    let filter = if q.filter is .Some { q.filter } else { q.defer_filter }
-    let .Some(fe) = filter else { return .Pass }
-    if !t.without_rowid {
+priv fn check_query_const_guards(q: Query, t: TableRef, sql: SqlState) -> WhereConstGuard fails { Error } {
+    if t.root != 0 && !t.without_rowid && const_guard_filter(q) is .Some(fe) {
         let range = RowRange {}
         narrow_bound(q, t, fe, [], mut range)
         if range.lo > range.hi { return .EmptyRange }
     }
-    if eval_where_const_guards(q, t, fe, sql)? { .Pass } else { .Rejected }
+    if eval_query_const_guards(q, t, sql)? { .Pass } else { .Rejected }
 }
 
 priv fn eval_tvf_row_guards(mut q: Query, t: TableRef, lvl: u64, pass2: bool, e: ExprId, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
-    if pass2 { return eval_const_row_guards_in(q, t, e, tuple.sql, 0, mut tmp)? }
+    if pass2 { return eval_const_row_guards_in(q, t, e, .Where, tuple.sql, 0, mut tmp)? }
     let raw: Vec<ExprId> = []
     flatten_and(q, e, mut raw)
     let i: u64 = raw.len()

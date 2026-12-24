@@ -1293,6 +1293,16 @@ priv fn expr_can_return_subtype(q: Query, e: ExprId, depth: u32) -> bool {
 /// Whether `q`'s `ORDER BY` crosses a subtype-stripping sorter in SQLite 3.55.0.
 /// Single-table `ORDER BY rowid [ASC|DESC]` is already moved into `q.row_order` by
 /// `bind_query`; a single JSON TVF source emits rows naturally in ascending `rowid` order.
+@derive(Copy, Eq)
+priv enum CallVolatility { RandomOnly, NonConst }
+
+/// True for scalar calls that are not statement-constant in SQLite 3.55.0, so
+/// they cannot be dropped from `ORDER BY` or hoisted as pre-scan constant
+/// guards. Date/time calls and `sqlite_version()` stay constant per statement.
+priv fn scalar_is_nonconst(func: Scalar) -> bool {
+    func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid)
+}
+
 /// True when a trailing `ORDER BY` term is a deterministic, column-free, subquery-free constant
 /// that SQLite drops before deciding whether a single-TVF ascending `rowid` scan avoids a sorter.
 priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
@@ -1326,7 +1336,7 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
             true
         }
         .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid) {
+            if scalar_is_nonconst(c.func) {
                 return false
             }
             if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return false }
@@ -1626,42 +1636,54 @@ priv fn validate_per_row_subs(mut p: Pager, mut q: Query, t: TableRef, s: Schema
     if res is .Err(e) { fail e }
     if keep_res is .Err(e) { fail e }
 }
-priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
+/// True when `e` contains a call matching `mode` (failing closed on depth cap
+/// or out-of-bounds indices). `.RandomOnly` guards random-value pinning;
+/// `.NonConst` shares `scalar_is_nonconst` with `order_term_is_const`.
+priv fn expr_has_volatile_call(q: Query, e: ExprId, mode: CallVolatility, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let next = depth + 1
     match q.exprs[e.raw].kind {
-        .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => expr_has_nondet(q, a, depth + 1),
-        .Bin(bn) => expr_has_nondet(q, bn.lhs, depth + 1) || expr_has_nondet(q, bn.rhs, depth + 1),
-        .And(a, b) | .Or(a, b) => expr_has_nondet(q, a, depth + 1) || expr_has_nondet(q, b, depth + 1),
-        .IsNull(ba) => expr_has_nondet(q, ba.operand, depth + 1),
-        .Between(bt) => expr_has_nondet(q, bt.operand, depth + 1) || expr_has_nondet(q, bt.lo, depth + 1) || expr_has_nondet(q, bt.hi, depth + 1),
-        .Like(lk) => expr_has_nondet(q, lk.operand, depth + 1) || expr_has_nondet(q, lk.pattern, depth + 1) ||
-            (lk.escape is .Some(es) && expr_has_nondet(q, es, depth + 1)),
+        .Alias(a) | .Neg(a) | .Not(a) | .Positive(a) => expr_has_volatile_call(q, a, mode, next),
+        .Bin(bn) => expr_has_volatile_call(q, bn.lhs, mode, next) || expr_has_volatile_call(q, bn.rhs, mode, next),
+        .And(a, b) | .Or(a, b) => expr_has_volatile_call(q, a, mode, next) || expr_has_volatile_call(q, b, mode, next),
+        .IsNull(ba) => expr_has_volatile_call(q, ba.operand, mode, next),
+        .Between(bt) => expr_has_volatile_call(q, bt.operand, mode, next) || expr_has_volatile_call(q, bt.lo, mode, next) || expr_has_volatile_call(q, bt.hi, mode, next),
+        .Like(lk) => expr_has_volatile_call(q, lk.operand, mode, next) || expr_has_volatile_call(q, lk.pattern, mode, next) ||
+            (lk.escape is .Some(es) && expr_has_volatile_call(q, es, mode, next)),
         .InList(il) => {
             if il.count == 0 { return false }
             if !expr_args_in_bounds(q.args.len(), il.first.to_u64(), il.count.to_u64()) { return true }
-            if expr_has_nondet(q, il.operand, depth + 1) { return true }
-            for k in 0..il.count.to_u64() { if expr_has_nondet(q, q.args[il.first.to_u64() + k], depth + 1) { return true } }
+            if expr_has_volatile_call(q, il.operand, mode, next) { return true }
+            for k in 0..il.count.to_u64() { if expr_has_volatile_call(q, q.args[il.first.to_u64() + k], mode, next) { return true } }
             false
         }
         .Call(c) => {
-            if c.func is .Core(.Random | .RandomBlob) { return true }
+            let hit = match mode {
+                .RandomOnly => c.func is .Core(.Random | .RandomBlob),
+                .NonConst => scalar_is_nonconst(c.func),
+            }
+            if hit { return true }
             if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return true }
-            for k in 0..c.count.to_u64() { if expr_has_nondet(q, q.args[c.first.to_u64() + k], depth + 1) { return true } }
+            for k in 0..c.count.to_u64() { if expr_has_volatile_call(q, q.args[c.first.to_u64() + k], mode, next) { return true } }
             false
         }
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) { return false }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
-                return if x.id == std.u32.MAX { expr_has_nondet(q, x.probe, depth + 1) } else { true }
+                return if x.id == std.u32.MAX { expr_has_volatile_call(q, x.probe, mode, next) } else { true }
             }
-            if visit_probe && expr_has_nondet(q, x.probe, depth + 1) { return true }
+            if visit_probe && expr_has_volatile_call(q, x.probe, mode, next) { return true }
             for k in 0..n {
-                if expr_has_nondet(q, q.args[base + k], depth + 1) { return true }
+                if expr_has_volatile_call(q, q.args[base + k], mode, next) { return true }
             }
             false
         }
         _ => false,
     }
+}
+
+priv fn expr_has_nondet(q: Query, e: ExprId, depth: u32) -> bool {
+    expr_has_volatile_call(q, e, .RandomOnly, depth)
 }
 
 priv fn pin_guard_val(mut q: Query, row: RowView, e: ExprId, v: Val, tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) fails { Error } {
@@ -2142,6 +2164,46 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
     if is_sub_target && !has_coll { .HasSub } else { res }
 }
 
+@derive(Copy, Eq)
+priv enum BoolOp { And, Or }
+
+/// Shared SQLite `exprEvalRhsFirst` operand-order rule for `.And` and `.Or`:
+/// evaluate the right operand first when the left carries a subquery and the
+/// right either does not or is the absorbing syntactic constant.
+priv fn bool_class_rhs_first(ca: ExprEvalClass, cb: ExprEvalClass, op: BoolOp) -> bool {
+    let absorbs = match op { .And => is_const_false(cb), .Or => is_const_true(cb) }
+    is_sub_bearing(ca) && (absorbs || !is_sub_bearing(cb))
+}
+
+priv fn bool_rhs_class(q: Query, b: ExprId, cb_nc: ExprEvalClass) -> ExprEvalClass {
+    if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
+}
+
+@cold
+priv fn eval_bool_rhs_first_sub(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> bool {
+    let has_deferred = for sub in q.subqueries {
+        if sub.target.raw.to_u64() < q.exprs.len() &&
+            q.exprs[sub.target.raw].kind is .SetTest(st) &&
+            st.kind is .DeferredErr &&
+            expr_reaches(q, a, sub.target, 0) {
+            break true
+        }
+    } else { false }
+    if !has_deferred { return false }
+    let ca = expr_eval_class(q, a, false, true, 0)
+    let cb_nc = expr_eval_class(q, b, false, true, 0)
+    bool_class_rhs_first(ca, bool_rhs_class(q, b, cb_nc), op)
+}
+
+/// True when `eval_expr` should evaluate `b` before `a` because `a` reaches a
+/// `TestKind.DeferredErr` subquery and `bool_class_rhs_first` picks `b` first.
+/// Already-folded uncorrelated subqueries stay in source order so top-level
+/// `WHERE (SELECT 0) AND abs(v) > 0` still short-circuits before `abs(v)`.
+@inline
+priv fn eval_bool_rhs_first(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> bool {
+    q.subqueries.len() != 0 && eval_bool_rhs_first_sub(q, a, b, op)
+}
+
 priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: ExprId, mode: BetweenMode, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>, depth: u32) -> SubNeed fails { Error } {
     if depth >= MAX_EXPR_DEPTH { return .Need }
     if e.raw == target.raw { return .Need }
@@ -2156,8 +2218,8 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                 pin_expr_val(mut q, e, Val.Int(0), mut pinned)
                 return .Skip
             }
-            let cb = if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
-            let swap: bool = is_sub_bearing(ca) && (is_const_false(cb) || !is_sub_bearing(cb))
+            let cb = bool_rhs_class(q, b, cb_nc)
+            let swap = bool_class_rhs_first(ca, cb, .And)
             let in_a: bool = expr_reaches(q, a, target, 0)
             let in_b: bool = expr_reaches(q, b, target, 0)
             if swap && in_a && !in_b {
@@ -2208,8 +2270,8 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                 pin_expr_val(mut q, e, Val.Int(1), mut pinned)
                 return .Skip
             }
-            let cb = if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
-            let swap: bool = is_sub_bearing(ca) && (is_const_true(cb) || !is_sub_bearing(cb))
+            let cb = bool_rhs_class(q, b, cb_nc)
+            let swap = bool_class_rhs_first(ca, cb, .Or)
             let in_a: bool = expr_reaches(q, a, target, 0)
             let in_b: bool = expr_reaches(q, b, target, 0)
             if swap && in_a && !in_b {

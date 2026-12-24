@@ -252,16 +252,18 @@ priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -
         }
         .Bin(x) => eval_bin(q, row, x, mut tmp)?,
         .And(x, y) => {
-            let a: Tri = predicate(q, row, x, mut tmp)?
+            let (first, second) = if eval_bool_rhs_first(q, x, y, .And) { (y, x) } else { (x, y) }
+            let a = predicate(q, row, first, mut tmp)?
             if a is .False { return Val.Int(0) }
             if a is .Unknown && (node_hint & EXPR_HINT_BET_TRUE) != 0 { return .Null }
-            tri_value(and_tri(a, predicate(q, row, y, mut tmp)?))
+            tri_value(and_tri(a, predicate(q, row, second, mut tmp)?))
         }
         .Or(x, y) => {
-            let a: Tri = predicate(q, row, x, mut tmp)?
+            let (first, second) = if eval_bool_rhs_first(q, x, y, .Or) { (y, x) } else { (x, y) }
+            let a = predicate(q, row, first, mut tmp)?
             if a is .True { return Val.Int(1) }
             if a is .Unknown && (node_hint & EXPR_HINT_BET_FALSE) != 0 { return .Null }
-            tri_value(or_tri(a, predicate(q, row, y, mut tmp)?))
+            tri_value(or_tri(a, predicate(q, row, second, mut tmp)?))
         }
         .IsNull(x) => {
             let v: Val = eval_expr(q, row, x.operand, mut tmp)?

@@ -1029,46 +1029,7 @@ priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
     (need_j, need_r)
 }
 
-/// Hoist Pass 1 and Pass 2 statement-constant guards for a materialized
-/// relation query (joins, CTEs, derived tables, and TVFs) after `bind_query`
-/// has bound names and indexed sets. Returns `false` when a constant guard
-/// proves the query emits no rows, leaving shared source tables untouched so
-/// the caller can substitute empty scratch tables.
-priv fn hoist_relation_const_guards(q: Query, t: TableRef) -> bool fails { Error } {
-    if q.arms.len() > 0 || q.sources.len() == 0 { return true }
-    let filter = if q.filter is .Some { q.filter } else { q.defer_filter }
-    let tmp = std.bytes.Bytes.new()
-    let saw_row_cmp = false
-    // Pass 1: hoist 0-column pure scalar + Pass-1 row-list constants (WHERE then INNER JOIN ON
-    // in forward order, never LEFT JOIN ON) before scanning any prefix.
-    if filter is .Some(fe) && !eval_const_guards_in(q, t, fe, q.sql, 0, mut saw_row_cmp, mut tmp)? {
-        return false
-    }
-    for src in q.sources {
-        if src.join is .Inner && src.on is .Some(oe) && !eval_const_guards_in(q, t, oe, q.sql, 0, mut saw_row_cmp, mut tmp)? {
-            return false
-        }
-    }
-    if !saw_row_cmp { return true }
-    // Pass 2: top-level `=`/`IS` RowListCmp 0-column components (INNER JOIN ON in reverse
-    // source order, then WHERE; conjuncts reverse, components forward; never LEFT JOIN ON).
-    // Like Pass 1, SQLite `where.c` hoists deterministic 0-column components independently of
-    // skipped nondeterministic, parameter, or subquery terms.
-    let ri = q.sources.len()
-    while ri > 0 {
-        ri -= 1
-        if q.sources[ri].join is .Inner && q.sources[ri].on is .Some(oe) &&
-            !eval_const_row_guards_in(q, t, oe, q.sql, 0, mut tmp)? {
-            return false
-        }
-    }
-    if filter is .Some(fe) && !eval_const_row_guards_in(q, t, fe, q.sql, 0, mut tmp)? {
-        return false
-    }
-    true
-}
-
-/// Evaluates the leading (`sources[0]`) TVF source once `hoist_relation_const_guards`
+/// Evaluates the leading (`sources[0]`) TVF source once `check_query_const_guards`
 /// passes. Later (`i >= 1`) TVF sources open lazily on first visit in `join_next`
 /// (caching non-lateral results in `Acc.tvf_cache`) so empty prefixes or falsy
 /// outer/ON guards never invoke them.

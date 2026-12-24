@@ -412,29 +412,6 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     q.stepped = env.pass is .Execute
     if q.limit == .Some(0) { return Outcome { rows: 0, plan: Plan.LimitZero, peak_rows: 0 } }
     if env.describe_only { return ss_none() }
-    let defer_const_err = mode.destination is .Typed && q.defer_key_err
-    let empty_ids: Vec<u64> = []
-    if ids.len > 0 {
-        let hoist_ok = match try hoist_relation_const_guards(q, t) {
-            .Ok(ok) => ok,
-            .Err(err) if defer_const_err && is_deferrable_sub_err(err) => {
-                rel.const_err = .Some(err)
-                return ss_none()
-            }
-            .Err(err) => fail err,
-        }
-        if !hoist_ok {
-            empty_ids.reserve(ids.len)
-            for id in ids {
-                let er: Relation = relation()
-                er.cols = env.tables[id].cols.clone()
-                empty_ids.push(store_table(mut env, move er)?)
-            }
-        } else {
-            eval_leading_tvf(q, t, mut env, ids)?
-        }
-    }
-    let run_ids: [u64] = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
     if can_pull {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
         rel.pull = .Some(ScanSpec { root: t.root, table, index })
@@ -447,9 +424,10 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         q.stream = false
         q.need_cmp = q.need
     }
-    let sql = live_sql(p)
-    let where_guard: WhereConstGuard = if t.root != 0 {
-        match try check_where_const_guards(q, t, sql) {
+    let empty_ids: Vec<u64> = []
+    if ids.len > 0 || t.root != 0 {
+        let defer_const_err = mode.destination is .Typed && q.defer_key_err
+        let guard = match try check_query_const_guards(q, t, live_sql(p)) {
             .Ok(g) => g,
             .Err(err) if defer_const_err && is_deferrable_sub_err(err) => {
                 rel.const_err = .Some(err)
@@ -457,21 +435,22 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
             .Err(err) => fail err,
         }
-    } else if empty_ids.len() == 0 {
-        .Pass
-    } else {
-        .Rejected
-    }
-    if where_guard is .Rejected && t.root != 0 {
-        let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
-        return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?
-    }
-    if where_guard is .Pass && (t.root != 0 || ids.len > 0) && q.group_by.len() > 0 && q.having is .Some(he) {
-        if !eval_where_const_guards(q, t, he, sql)? {
-            let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
-            return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?
+        if guard is .Rejected {
+            if t.root != 0 {
+                let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
+                return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?
+            }
+            empty_ids.reserve(ids.len)
+            for id in ids {
+                let er = relation()
+                er.cols = env.tables[id].cols.clone()
+                empty_ids.push(store_table(mut env, move er)?)
+            }
+        } else if ids.len > 0 {
+            eval_leading_tvf(q, t, mut env, ids)?
         }
     }
+    let run_ids: [u64] = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
     if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
         if index is .Some(ix) && is_count_star_eq(q, ix) {
             let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?

@@ -211,7 +211,7 @@ priv fn bind_deferred_row_err(mut q: Query, target: ExprId, probe: ExprId, sub: 
     let m = empty_row_membership(sub.row_first, sub.row_count)
     m.deferred_args = sub_arg_count(sub).to_u32()
     q.sets.push(move m)
-    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
+    q.exprs[target.raw].kind = .SetTest(SetTest { probe, id: sid, kind: .DeferredErr(err) })
     q.exprs[target.raw].json_lit = .None
 }
 
@@ -824,7 +824,7 @@ priv fn is_pure_row_list_kind(k: TestKind) -> bool {
 priv fn expr_has_param_or_sub_mode(q: Query, e: ExprId, allow_row_list: bool, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node: ExprNode = q.exprs[e.raw]
-    if (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 || find_sub_by_target(q, e) is .Some {
+    if expr_is_sub_target(q, e) {
         return true
     }
     match node.kind {

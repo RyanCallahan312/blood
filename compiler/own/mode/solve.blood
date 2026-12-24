@@ -537,12 +537,6 @@ priv fn mode_retain_join_fills(g: blood.cfg.Cfg, domains: BodyDomains, ix: ModeI
     changed
 }
 
-@inline
-priv fn mode_is_param_place(g: blood.cfg.Cfg, p: blood.cfg.PlaceId) -> bool {
-    g.place_view(p).root is .Local { local }
-        && blood.Ordinal.index(local) < g.header.param_count.to_u64()
-}
-
 /// Classifies each use site as `Take`, `Copy`, or `Read` under the current mode assignment.
 priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bool>, mut state: ModeFixState) {
     for ui in 0..g.uses.rows.len() {
@@ -560,20 +554,8 @@ priv fn mode_classify_releases(g: blood.cfg.Cfg, ix: ModeIndex, want_own: Vec<bo
                     else if ix.use_const_elem[ui] || ix.use_cell_copy[ui] { blood.Release.Copy }
                     else {
                         let take_dst = rd != std.u32.MAX && want_own[rd.to_u64()]
-                        let want_take = take_dst || ix.use_can_take_dead[ui]
-                        // Never force `Take` from a non-parameter `Lent` place (e.g. a
-                        // borrowed `Op.Bind` local in `opt ?? ""`): lowering gives it a
-                        // `LendingTemp` slot where `TakeSlot` is `BorrowedWrite`. Keep
-                        // `take_dst` on parameters so `check_authority` still emits
-                        // `moved_read_param` for `view` params and enforces `mut` refills.
-                        let not_lent = want_take
-                            && mode_place_mode(g, u.place, state.local_mode, state.temp_mode)
-                                != .Lent
-                        if not_lent || (take_dst && mode_is_param_place(g, u.place)) {
-                            .Take
-                        } else {
-                            .Read
-                        }
+                        if take_dst || (ix.use_can_take_dead[ui] && mode_place_mode(g, u.place, state.local_mode, state.temp_mode) != ValMode.Lent) { blood.Release.Take }
+                        else { blood.Release.Read }
                     }
                 }
             }

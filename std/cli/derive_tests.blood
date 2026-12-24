@@ -2272,3 +2272,35 @@ test "a tuple arm of an option group takes one value" {
     }])
     assert command_reason(s) == "Pair: a `flag` variant takes no fields, or one value field"
 }
+
+priv fn neg_int_schema(high: i64, low: u64, move attrs: Vec<std.meta.AttrArg>) -> std.meta.Schema {
+    let f = std.meta.Field {
+        name: "offset",
+        ty: std.meta.Ty { id: 0 },
+        born: "offset",
+        attrs,
+        refined: .None,
+        default: .Literal { value: .Int { high, low } },
+    }
+    command_schema(
+        .Struct { linear: false, fields: [f] },
+        [.Scalar { kind: .I64 }],
+        [],
+        [],
+    )
+}
+
+test "unsuffixed negative literal defaults check i64 bounds and written agreement" {
+    assert command_reason(neg_int_schema(-1, std.u64.MAX, [])) == "accepted"
+    assert command_reason(neg_int_schema(-1, std.u64.MAX, [astr_cmd("default", "-1")]))
+        == "accepted"
+    let mismatch = "offset: `default` '-2' disagrees with the field's own initializer '-1'"
+    assert command_reason(neg_int_schema(-1, std.u64.MAX, [astr_cmd("default", "-2")])) == mismatch
+    let min_lo = std.i64.MIN.to_u64()
+    let min_s = "-9223372036854775808"
+    assert command_reason(neg_int_schema(-1, min_lo, [astr_cmd("default", min_s)])) == "accepted"
+    let too_wide = neg_int_schema(-1, std.i64.MAX.to_u64(), [])
+    assert command_reason(too_wide).contains("not a literal this deriver can spell")
+    let neg_two = neg_int_schema(-2, std.u64.MAX, [])
+    assert command_reason(neg_two).contains("not a literal this deriver can spell")
+}

@@ -336,7 +336,15 @@ priv fn literal_text(lit: std.meta.Literal, is_f32: bool) -> Option<str> {
             }
             .Some(out)
         },
-        std.meta.Literal.Int { high, low } => if high == 0 { .Some("${low}") } else { .None },
+        std.meta.Literal.Int { high, low } => {
+            if high == 0 {
+                .Some("${low}")
+            } else if high == -1 && low >= std.i64.MIN.to_u64() {
+                .Some("${low.to_i64()}")
+            } else {
+                .None
+            }
+        },
         _ => .None,
     }
 }

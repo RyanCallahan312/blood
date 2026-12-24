@@ -3742,3 +3742,34 @@ test "last_of skips reset hits and earlier hits cleared by --no-<option>" {
     let m3 = cli.matches(s, ["--a", "1", "--no-a", "--a", "2"])?
     assert cli.last_of(m3, cli.ROOT_CMD, ["a", "b"]) is Option.Some(v3) && v3 == "a"
 }
+
+/// Exercises unsuffixed negative integer field initializers as derived option defaults.
+@derive(cli.Command, Copy)
+priv struct NegDefaults {
+    priv offset: i64 = -1,
+    priv shift: i32 = -20,
+    priv small: i16 = -32768,
+    priv tiny: i8 = -128,
+    priv floor: i64 = -9223372036854775808,
+    @cli.Command(default: "-7")
+    priv matched: i64 = -7,
+}
+
+test "unsuffixed negative integer defaults parse and render in help" {
+    let d = cli.parse<cli.tests.NegDefaults>([])?
+    assert d.offset == -1
+    assert d.shift == -20
+    assert d.small == -32768
+    assert d.tiny == -128
+    assert d.floor == std.i64.MIN
+    assert d.matched == -7
+
+    let over = cli.parse<cli.tests.NegDefaults>(["--offset", "5", "--floor", "-9"])?
+    assert over.offset == 5
+    assert over.floor == -9
+
+    let h = cli.help(cli.describe<cli.tests.NegDefaults>("neg"), cli.ROOT_CMD, .Long)
+    assert h.contains("[default: -1]")
+    assert h.contains("[default: -20]")
+    assert h.contains("[default: -9223372036854775808]")
+}

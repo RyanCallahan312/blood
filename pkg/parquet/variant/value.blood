@@ -1,0 +1,265 @@
+/// The Variant type: semi-structured values in the format's binary encoding.
+namespace parquet
+
+/// Deepest nesting a value may have.
+priv const MAX_VARIANT_DEPTH: u64 = 500
+
+/// One semi-structured value. The number and decimal types keep the width they're stored with.
+@derive(Eq, Show)
+pub enum Variant {
+    Null,
+    Bool { value: bool },
+    Int8 { value: i8 },
+    Int16 { value: i16 },
+    Int32 { value: i32 },
+    Int64 { value: i64 },
+    Float { value: f32 },
+    Double { value: f64 },
+    /// `unscaled / 10^scale`, stored in `width` bytes: 4, 8 or 16.
+    Decimal { unscaled: I128, scale: u8, width: u8 },
+    /// Days since 1970-01-01.
+    Date { days: i32 },
+    /// Microseconds since midnight.
+    Time { micros: i64 },
+    /// Time since 1970-01-01 in `unit`, which is microseconds or nanoseconds.
+    Timestamp { value: i64, utc: bool, unit: TimeUnit },
+    Binary { bytes: Vec<u8> },
+    String { text: str },
+    Uuid { bytes: Vec<u8> },
+    Array { items: Vec<Variant> },
+    Object { fields: Vec<VariantField> },
+}
+
+@derive(Eq, Show)
+pub struct VariantField {
+    pub name: str,
+    pub value: Variant,
+}
+
+priv fn bad_variant(msg: str) -> Error { .InvalidVariant { msg: msg.clone() } }
+
+/// Unsigned little-endian number of 1 to 4 bytes.
+priv fn small_uint(data: [u8], at: u64, size: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..size { v |= data[at + k].to_u64() << (8 * k) }
+    v
+}
+
+/// Strings of a metadata dictionary.
+priv fn decode_variant_names(data: [u8]) -> Vec<str> fails { Error } {
+    if data.len < 1 { fail bad_variant("empty metadata") }
+    if data[0] & 15 != 1 { fail bad_variant("unknown metadata version") }
+    let size: u64 = (data[0] >> 6).to_u64() + 1
+    if data.len < 1 + size { fail bad_variant("truncated metadata") }
+    let count: u64 = small_uint(data, 1, size)
+    let first: u64 = 1 + size
+    if (count + 1) * size > data.len - first { fail bad_variant("the dictionary is larger than the metadata") }
+    let text: u64 = first + (count + 1) * size
+    let previous: u64 = small_uint(data, first, size)
+    if previous != 0 { fail bad_variant("dictionary offsets don't start at 0") }
+    let out: Vec<str> = []
+    out.reserve(count)
+    for i in 1..count + 1 {
+        let next: u64 = small_uint(data, first + i * size, size)
+        if next < previous || next > data.len - text { fail bad_variant("a dictionary offset is out of range") }
+        out.push(variant_text(data[text + previous..text + next])?)
+        previous = next
+    }
+    out
+}
+
+priv fn variant_text(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { _ => fail bad_variant("a string isn't UTF-8") }
+}
+
+/// Bytes a primitive takes after its header, or `.None` for a type whose size is stored.
+priv fn primitive_size(kind: u8) -> Option<u64> fails { Error } {
+    if kind <= 2 { return .Some(0) }
+    if kind == 3 { return .Some(1) }
+    if kind == 4 { return .Some(2) }
+    if kind == 5 || kind == 11 || kind == 14 { return .Some(4) }
+    if kind == 6 || kind == 7 || kind == 12 || kind == 13 || (kind >= 17 && kind <= 19) { return .Some(8) }
+    if kind == 8 { return .Some(5) }
+    if kind == 9 { return .Some(9) }
+    if kind == 10 { return .Some(17) }
+    if kind == 15 || kind == 16 { return .None }
+    if kind == 20 { return .Some(16) }
+    fail bad_variant("unknown primitive type ${kind}")
+}
+
+priv fn owned_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b)
+    out
+}
+
+/// Decode the value at the start of `data`, returning it with the bytes it takes.
+priv fn decode_variant(names: [str], data: [u8], depth: u64) -> (Variant, u64) fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad_variant("a value is nested too deeply") }
+    if data.len < 1 { fail bad_variant("a value is missing") }
+    let head: u8 = data[0] >> 2
+    let basic: u8 = data[0] & 3
+    if basic == 1 {
+        let end: u64 = 1 + head.to_u64()
+        if end > data.len { fail bad_variant("a string is longer than its value") }
+        return (.String { text: variant_text(data[1..end])? }, end)
+    }
+    if basic == 2 { return decode_variant_object(names, data, head, depth)? }
+    if basic == 3 { return decode_variant_array(names, data, head, depth)? }
+    let start: u64 = 1
+    let size: u64 = 0
+    if primitive_size(head)? is .Some(n) {
+        size = n
+    } else {
+        if data.len < 5 { fail bad_variant("a value is truncated") }
+        size = small_uint(data, 1, 4)
+        start = 5
+    }
+    if size > data.len - start { fail bad_variant("a value is truncated") }
+    let end: u64 = start + size
+    let v: Variant = match head {
+        0 => .Null,
+        1 => .Bool { value: true },
+        2 => .Bool { value: false },
+        3 => .Int8 { value: data[1].to_i8() },
+        4 => .Int16 { value: std.bytes.load_u16_le(data, 1).to_i16() },
+        5 => .Int32 { value: std.bytes.load_i32_le(data, 1) },
+        6 => .Int64 { value: std.bytes.load_i64_le(data, 1) },
+        7 => .Double { value: std.f64.from_bits(std.bytes.load_u64_le(data, 1)) },
+        8 | 9 | 10 => decode_variant_decimal(data[1..end])?,
+        11 => .Date { days: std.bytes.load_i32_le(data, 1) },
+        12 | 13 => .Timestamp { value: std.bytes.load_i64_le(data, 1), utc: head == 12, unit: .Micros },
+        14 => .Float { value: std.f32.from_bits(std.bytes.load_u32_le(data, 1)) },
+        15 => .Binary { bytes: owned_bytes(data[start..end]) },
+        16 => .String { text: variant_text(data[start..end])? },
+        17 => .Time { micros: std.bytes.load_i64_le(data, 1) },
+        18 | 19 => .Timestamp { value: std.bytes.load_i64_le(data, 1), utc: head == 18, unit: .Nanos },
+        _ => .Uuid { bytes: owned_bytes(data[start..end]) },
+    }
+    (move v, end)
+}
+
+priv fn wide_int(x: i64) -> I128 {
+    let w = I128.zero()
+    w.add_i64(x)
+    w
+}
+
+/// Decode a scale byte followed by 4, 8 or 16 little-endian bytes.
+priv fn decode_variant_decimal(b: [u8]) -> Variant fails { Error } {
+    if b[0] > 38 { fail bad_variant("a decimal scale is above 38") }
+    let width: u64 = b.len - 1
+    let x: I128 = if width == 4 {
+        wide_int(std.bytes.load_i32_le(b, 1).to_i64())
+    } else if width == 8 {
+        wide_int(std.bytes.load_i64_le(b, 1))
+    } else {
+        I128 { lo: std.bytes.load_u64_le(b, 1), hi: std.bytes.load_i64_le(b, 9) }
+    }
+    .Decimal { unscaled: x, scale: b[0], width: width.to_u8() }
+}
+
+/// Number of children of an object or array, and where the bytes after it start.
+priv fn variant_count(data: [u8], large: bool) -> (u64, u64) fails { Error } {
+    let size: u64 = if large { 4 } else { 1 }
+    if data.len < 1 + size { fail bad_variant("a value is truncated") }
+    (small_uint(data, 1, size), 1 + size)
+}
+
+priv fn decode_variant_object(names: [str], data: [u8], head: u8, depth: u64) -> (Variant, u64) fails { Error } {
+    let offset_size: u64 = (head & 3).to_u64() + 1
+    let id_size: u64 = ((head >> 2) & 3).to_u64() + 1
+    let (count, ids) = variant_count(data, head & 16 != 0)?
+    if count * (id_size + offset_size) + offset_size > data.len - ids { fail bad_variant("an object has more fields than bytes") }
+    let offsets: u64 = ids + count * id_size
+    let values: u64 = offsets + (count + 1) * offset_size
+    let total: u64 = small_uint(data, offsets + count * offset_size, offset_size)
+    if total > data.len - values { fail bad_variant("an object is truncated") }
+    let body: [u8] = data[values..values + total]
+    let starts: Vec<u64> = [small_uint(data, offsets + i * offset_size, offset_size) for i in 0..count]
+    // Fields may come in any order, so each one ends at the next higher offset. Fields that share an
+    // offset would let a small value unfold into a huge one.
+    let ends = starts.clone()
+    ends.push(total)
+    ends.sort_u64()
+    let fields: Vec<VariantField> = []
+    fields.reserve(count)
+    for i in 0..count {
+        let id: u64 = small_uint(data, ids + i * id_size, id_size)
+        if id >= names.len { fail bad_variant("a field name is missing from the dictionary") }
+        let end: u64 = next_offset(ends, starts[i])
+        if end > total || end <= starts[i] { fail bad_variant("a field offset is out of range") }
+        let (v, _) = decode_variant(names, body[starts[i]..end], depth + 1)?
+        fields.push(VariantField { name: names[id].clone(), value: move v })
+    }
+    for i in 1..ends.len() {
+        if ends[i] == ends[i - 1] { fail bad_variant("two fields share an offset") }
+    }
+    sort_variant_fields(mut fields)?
+    (.Object { fields: move fields }, values + total)
+}
+
+/// Lowest offset above `at`, or 0 when `at` occurs twice or is the highest.
+priv fn next_offset(sorted: [u64], at: u64) -> u64 {
+    let low: u64 = 0
+    let high: u64 = sorted.len
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        if sorted[mid] < at { low = mid + 1 } else { high = mid }
+    }
+    if low + 1 < sorted.len && sorted[low + 1] > at { sorted[low + 1] } else { 0 }
+}
+
+/// Order fields by name, comparing bytes, and refuse duplicates.
+priv fn sort_variant_fields(mut fields: Vec<VariantField>) fails { Error } {
+    let sorted: bool = true
+    for i in 1..fields.len() {
+        if fields[i].name <= fields[i - 1].name { sorted = false }
+    }
+    if sorted { return }
+    fields.sort_by({ a, b => a.name.cmp(b.name) })
+    for i in 1..fields.len() {
+        if fields[i].name == fields[i - 1].name { fail bad_variant("an object has two fields named ${fields[i].name}") }
+    }
+}
+
+priv fn decode_variant_array(names: [str], data: [u8], head: u8, depth: u64) -> (Variant, u64) fails { Error } {
+    let offset_size: u64 = (head & 3).to_u64() + 1
+    let (count, offsets) = variant_count(data, head & 4 != 0)?
+    if (count + 1) * offset_size > data.len - offsets { fail bad_variant("an array has more items than bytes") }
+    let values: u64 = offsets + (count + 1) * offset_size
+    let total: u64 = small_uint(data, offsets + count * offset_size, offset_size)
+    if total > data.len - values { fail bad_variant("an array is truncated") }
+    let items: Vec<Variant> = []
+    items.reserve(count)
+    let at: u64 = small_uint(data, offsets, offset_size)
+    for i in 0..count {
+        let end: u64 = small_uint(data, offsets + (i + 1) * offset_size, offset_size)
+        if end <= at || end > total { fail bad_variant("an item offset is out of range") }
+        let (v, _) = decode_variant(names, data[values + at..values + end], depth + 1)?
+        items.push(move v)
+        at = end
+    }
+    (.Array { items: move items }, values + total)
+}
+
+/// Decode a value from its two binary parts.
+pub fn Variant.decode(metadata: [u8], value: [u8]) -> Variant fails { Error } {
+    let names = decode_variant_names(metadata)?
+    decode_whole_variant(names, value)?
+}
+
+priv fn decode_whole_variant(names: [str], value: [u8]) -> Variant fails { Error } {
+    let (v, used) = decode_variant(names, value, 0)?
+    if used != value.len { fail bad_variant("a value has trailing bytes") }
+    v
+}
+
+/// Value of a field, or `.None` when this isn't an object or lacks the field.
+pub fn Variant.field(v: Variant, name: str) -> Option<Variant> {
+    let .Object { fields } = v else { return .None }
+    for f in fields {
+        if f.name == name { return .Some(f.value.clone()) }
+    }
+    .None
+}

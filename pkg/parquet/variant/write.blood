@@ -1,0 +1,291 @@
+/// Building variant columns, whole or shredded.
+namespace parquet
+
+/// A variant field. `typed` is the column, list or struct that values of the expected type go to, or is
+/// empty to store every value in binary form. Build it with `SchemaElement.column`, `schema_list` around
+/// a `shredded_field`, or `schema_struct` of `shredded_field`s; its name and repetition are set here.
+pub fn schema_variant(name: str, nullable: bool, move typed: Vec<SchemaElement>) -> Vec<SchemaElement> {
+    let shredded: bool = !typed.is_empty()
+    let out: Vec<SchemaElement> = [
+        SchemaElement.group(name, if nullable { .Optional } else { .Required }, if shredded { 3 } else { 2 }).with_logical(.Variant { version: .Some(1) }),
+        SchemaElement.column("metadata", .Required, .ByteArray),
+        SchemaElement.column("value", if shredded { .Optional } else { .Required }, .ByteArray),
+    ]
+    push_typed(mut out, move typed)
+    out
+}
+
+/// A field of a shredded object, or the `element` of a shredded list, with `typed` as for
+/// `schema_variant`.
+pub fn shredded_field(name: str, move typed: Vec<SchemaElement>) -> Vec<SchemaElement> {
+    let out: Vec<SchemaElement> = [
+        SchemaElement.group(name, .Required, if typed.is_empty() { 1 } else { 2 }),
+        SchemaElement.column("value", .Optional, .ByteArray),
+    ]
+    push_typed(mut out, move typed)
+    out
+}
+
+priv fn push_typed(mut out: Vec<SchemaElement>, move typed: Vec<SchemaElement>) {
+    if typed.is_empty() { return }
+    typed[0].name = "typed_value"
+    typed[0].repetition = .Some(.Optional)
+    out.append_move(move typed)
+}
+
+/// Build the array of a variant field, for `FileWriter.write_table`. `node` is the field's node in
+/// `tree`, and `.None` stands for a null row. Values that match a `typed_value` column exactly go there,
+/// and the rest are stored in binary form.
+pub fn write_variants(tree: SchemaTree, node: u64, rows: Vec<Option<Variant>>) -> Array fails { Error } {
+    let metadata = Values.new(.ByteArray, 0)
+    let names: Vec<Vec<str>> = []
+    let valid: Vec<bool> = []
+    for row in rows {
+        valid.push(row.is_some())
+        if row is .Some(v) {
+            let own = variant_names(v)
+            metadata.bytes.push_bytes(encode_variant_names(own)?)
+            metadata.offsets.push(metadata.bytes.len())
+            names.push(move own)
+        } else {
+            names.push([])
+        }
+    }
+    let row_of: Vec<u64> = [i for i in 0..rows.len()]
+    let out = shred_variants(tree, node, rows.clone(), row_of, names)?
+    out.validity = valid.clone()
+    for k in 0..out.children.len() {
+        if tree.nodes[out.children[k].node].name == "metadata" {
+            out.children[k] = Array { node: out.children[k].node, len: rows.len(), validity: valid.clone(), values: .Some(metadata.clone()) }
+        }
+    }
+    out
+}
+
+/// Array for a group with `value` and `typed_value` fields. `.None` stands for a missing value, and
+/// `row_of` gives the row each item belongs to, whose dictionary its binary form uses.
+priv fn shred_variants(
+    tree: SchemaTree,
+    node: u64,
+    move items: Vec<Option<Variant>>,
+    row_of: Vec<u64>,
+    names: Vec<Vec<str>>,
+) -> Array fails { Error } {
+    let out = Array { node, len: items.len() }
+    let typed: Option<Array> = .None
+    for k in tree.nodes[node].children {
+        if tree.nodes[k].name == "typed_value" { typed = .Some(shred_typed(tree, k, mut items, row_of, names)?) }
+    }
+    for k in tree.nodes[node].children {
+        if tree.nodes[k].name == "typed_value" {
+            if typed is .Some(t) { out.children.push(t.clone()) }
+            continue
+        }
+        let v = Values.new(.ByteArray, 0)
+        let valid: Vec<bool> = Vec.filled(items.len(), false)
+        if tree.nodes[k].name == "value" {
+            for i in 0..items.len() {
+                let .Some(x) = items[i] else { continue }
+                encode_variant(x, names[row_of[i]], 0, mut v.bytes)?
+                v.offsets.push(v.bytes.len())
+                valid[i] = true
+                items[i] = .None
+            }
+        }
+        out.children.push(Array { node: k, len: items.len(), validity: move valid, values: .Some(move v) })
+    }
+    for x in items {
+        if x.is_some() { fail .InvalidArgument { msg: "a value doesn't fit ${tree.nodes[node].name}, which has no value column" } }
+    }
+    out
+}
+
+/// Array for a `typed_value` node. It takes the items that fit out of `items`, leaving what still has to
+/// go to the `value` column.
+priv fn shred_typed(
+    tree: SchemaTree,
+    node: u64,
+    mut items: Vec<Option<Variant>>,
+    row_of: Vec<u64>,
+    names: Vec<Vec<str>>,
+) -> Array fails { Error } {
+    let n = tree.nodes[node]
+    let out = Array { node, len: items.len() }
+    match n.kind {
+        .Leaf { leaf } => {
+            if leaf >= tree.leaf_shapes.len() { fail .InvalidArgument { msg: "the tree doesn't match its schema" } }
+            let shape = tree.leaf_shapes[leaf]
+            let v = Values.new(shape.0, shape.1)
+            if !may_shred(v.phys_type, v.width, n.logical_type) { fail .UnsupportedSchema { msg: "a variant can't be shredded into a column of this type" } }
+            for i in 0..items.len() {
+                let fits: bool = false
+                if items[i] is .Some(x) { fits = push_typed_value(x, n.logical_type, mut v)? }
+                out.validity.push(fits)
+                if fits { items[i] = .None }
+            }
+            out.values = .Some(move v)
+        },
+        .List => {
+            let inner: Vec<Option<Variant>> = []
+            let inner_rows: Vec<u64> = []
+            out.offsets.push(0)
+            for i in 0..items.len() {
+                let fits: bool = false
+                if items[i] is .Some(.Array { items: elements }) {
+                    fits = true
+                    for x in elements {
+                        inner.push(.Some(x.clone()))
+                        inner_rows.push(row_of[i])
+                    }
+                }
+                out.validity.push(fits)
+                out.offsets.push(inner.len())
+                if fits { items[i] = .None }
+            }
+            out.children.push(shred_variants(tree, n.children[0], move inner, inner_rows, names)?)
+        },
+        .Struct => {
+            let objects: Vec<bool> = [x is .Some(.Object(_)) for x in items]
+            for k in n.children {
+                let part: Vec<Option<Variant>> = []
+                for i in 0..items.len() {
+                    part.push(if items[i] is .Some(x) { x.field(tree.nodes[k].name) } else { .None })
+                }
+                let child = shred_variants(tree, k, move part, row_of, names)?
+                child.validity = objects.clone()
+                out.children.push(move child)
+            }
+            for i in 0..items.len() {
+                let rest: Vec<VariantField> = []
+                if items[i] is .Some(.Object { fields }) {
+                    for f in fields {
+                        let shredded: bool = false
+                        for k in n.children { shredded = shredded || tree.nodes[k].name == f.name }
+                        if !shredded { rest.push(f.clone()) }
+                    }
+                }
+                if objects[i] { items[i] = if rest.is_empty() { .None } else { .Some(.Object { fields: move rest }) } }
+            }
+            out.validity = move objects
+        },
+        .Map => fail .UnsupportedSchema { msg: "a variant can't be shredded as a map" },
+    }
+    out
+}
+
+/// Append `x` when a `typed_value` column with this annotation can store it without losing its type.
+priv fn push_typed_value(x: Variant, logical: Option<LogicalType>, mut v: Values) -> bool fails { Error } {
+    match x {
+        .Bool { value } => {
+            if v.phys_type != .Boolean { return false }
+            v.bools.push(value)
+        },
+        .Float { value } => {
+            if v.phys_type != .Float { return false }
+            v.f32s.push(value)
+        },
+        .Double { value } => {
+            if v.phys_type != .Double { return false }
+            v.f64s.push(value)
+        },
+        .Int8 { value } => {
+            if !(logical is .Some(.Integer { bit_width: 8, .. })) { return false }
+            v.i32s.push(value.to_i32())
+        },
+        .Int16 { value } => {
+            if !(logical is .Some(.Integer { bit_width: 16, .. })) { return false }
+            v.i32s.push(value.to_i32())
+        },
+        .Int32 { value } => {
+            if v.phys_type != .Int32 || !(logical is .None | .Some(.Integer { bit_width: 32, .. })) { return false }
+            v.i32s.push(value)
+        },
+        .Int64 { value } => {
+            if v.phys_type != .Int64 || !(logical is .None | .Some(.Integer { bit_width: 64, .. })) { return false }
+            v.i64s.push(value)
+        },
+        .Date { days } => {
+            if !(logical is .Some(.Date)) { return false }
+            v.i32s.push(days)
+        },
+        .Time { micros } => {
+            if !(logical is .Some(.Time { .. })) { return false }
+            v.i64s.push(micros)
+        },
+        .Timestamp { value, utc, unit } => {
+            if logical != .Some(.Timestamp { utc, unit }) { return false }
+            v.i64s.push(value)
+        },
+        .Decimal { unscaled, scale, width } => {
+            let .Some(.Decimal { precision, scale: wanted }) = logical else { return false }
+            if wanted != scale.to_i32() || !below_power_of_ten(unscaled, precision) { return false }
+            match v.phys_type {
+                .Int32 => {
+                    if width != 4 { return false }
+                    v.i32s.push(unscaled.lo.to_i64().to_i32())
+                },
+                .Int64 => {
+                    if width != 8 { return false }
+                    v.i64s.push(unscaled.lo.to_i64())
+                },
+                _ => {
+                    if width != 16 { return false }
+                    let size: u64 = if v.phys_type == .ByteArray { 16 } else { v.width }
+                    let little: [u8; 16] = [0; 16]
+                    std.bytes.store_u64_le_slice(mut little, 0, unscaled.lo)
+                    std.bytes.store_u64_le_slice(mut little, 8, unscaled.hi.to_u64())
+                    // The precision check leaves only copies of the sign in the bytes that a narrow column drops.
+                    for k in 0..size {
+                        let from_end: u64 = size - 1 - k
+                        v.bytes.push_byte(if from_end < 16 { little[from_end] } else if unscaled.hi < 0 { 255 } else { 0 })
+                    }
+                    if v.phys_type == .ByteArray { v.offsets.push(v.bytes.len()) } else { v.fixed_count += 1 }
+                },
+            }
+        },
+        .Binary { bytes } => {
+            if v.phys_type != .ByteArray || logical.is_some() { return false }
+            v.bytes.push_bytes(bytes)
+            v.offsets.push(v.bytes.len())
+        },
+        .String { text } => {
+            if !(logical is .Some(.String)) { return false }
+            v.bytes.push_bytes(text)
+            v.offsets.push(v.bytes.len())
+        },
+        .Uuid { bytes } => {
+            if !(logical is .Some(.Uuid)) { return false }
+            if bytes.len() != 16 { fail bad_variant("a UUID needs 16 bytes") }
+            v.bytes.push_bytes(bytes)
+            v.fixed_count += 1
+        },
+        .Null | .Array(_) | .Object(_) => return false,
+    }
+    true
+}
+
+/// Whether `|x| < 10^digits`.
+@overflow(wrap)
+priv fn below_power_of_ten(x: I128, digits: i32) -> bool {
+    let hi: u64 = x.hi.to_u64()
+    let lo: u64 = x.lo
+    if x.hi < 0 {
+        lo = ~lo + 1
+        hi = ~hi + (if lo == 0 { 1 } else { 0 })
+    }
+    for _ in 0..digits {
+        let (h, l, _) = u128_div10(hi, lo)
+        hi = h
+        lo = l
+    }
+    hi == 0 && lo == 0
+}
+
+/// Add rows to a file whose only top-level field is the variant `name`. For more fields, pass the array
+/// from the function `write_variants` to `FileWriter.write_table` with the others.
+pub fn FileWriter.write_variants(mut w: FileWriter, name: str, rows: Vec<Option<Variant>>) fails { Error } {
+    let tree = SchemaTree.from_metadata(w.meta)?
+    if tree.roots.len() != 1 || tree.nodes[tree.roots[0]].name != name { fail .ColumnNotFound { name: name.clone() } }
+    let a = write_variants(tree, tree.roots[0], rows)?
+    w.write_table([move a], rows.len())?
+}

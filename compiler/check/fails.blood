@@ -615,6 +615,98 @@ priv fn fail_variant_hint_for(env: Env, mut s: State, name: str, at: blood.Site)
     }
 }
 
+/// Replacement advice for one buildable struct matched by `fail_struct_advice`.
+priv enum FailStructFix { EmptyLiteral, Clause(str) }
+
+/// The most required field names `fail_struct_fix` lists inline.
+priv const FAIL_ADVICE_FIELDS: u64 = 4
+
+/// Shorten a same-package, same-namespace struct name so a `priv` struct stays valid from sibling
+/// files (where its qualified name is refused), and escape any keyword segments. `Env` carries the
+/// binding namespace `own_ns` rather than `ItemProjection.lexical`, so this assumes an ordinary
+/// declaration written in its own namespace block.
+priv fn fail_struct_spelling(env: Env, row: u64, raw: str) -> str {
+    if assign_same_pkg(env, row)
+        && env.own_ns is .Some(own_ns)
+        && own_ns != ""
+        && env_row_ns(env, row) is .Some(row_ns)
+        && own_ns == row_ns
+        && raw.len() > own_ns.len() + 1
+        && raw.byte(own_ns.len()) == '.'
+        && raw.starts_with(own_ns)
+    {
+        let short = raw[own_ns.len() + 1..raw.len()].clone()
+        return blood.print.escape_path(short)
+    }
+    blood.print.escape_path(raw)
+}
+
+priv fn fail_struct_fix(shown: str, fields: Vec<blood.SigField>) -> FailStructFix {
+    let required: Vec<str> = []
+    for f in fields {
+        if !f.has_default { required.push("`${blood.print.escape_ident(f.name)}`") }
+    }
+    if required.len() == 0 { return .EmptyLiteral }
+    if required.len() == 1 {
+        return .Clause("write a struct literal for `$shown` after `fail` with its required field in braces (${required[0]})")
+    }
+    if required.len() <= FAIL_ADVICE_FIELDS {
+        return .Clause("write a struct literal for `$shown` after `fail` with its required fields in braces (${std.text.join(required, ", ")})")
+    }
+    .Clause("write a struct literal for `$shown` after `fail` with its required fields in braces")
+}
+
+/// Format replacement advice when `fail .Name` matches one or more non-union structs in `row` by
+/// unqualified leaf name.
+priv fn fail_struct_advice(env: Env, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> Option<str> fails { blood.Unsupported } {
+    let seen: Vec<u64> = []
+    let writable_names: Vec<str> = []
+    let empty_lits: Vec<str> = []
+    let clauses: Vec<str> = []
+    let sealed_names: Vec<str> = []
+    for ri in 0..row.len() {
+        let p = row[ri]
+        if p.forwarded || p.slots.len() == 0 { continue }
+        let k = row_of(env, p, at)?
+        let .Struct { fields, repr, .. } = env.sigs.sig_view(k).node else { continue }
+        if repr is .Union { continue }
+        let raw = sn_row_name(env.sigs, k)
+        if raw == "" { continue }
+        let ns = call_before_last_dot(raw)
+        let leaf = if ns.len() == 0 { 0 } else { ns.len() + 1 }
+        if raw[leaf..raw.len()] != name { continue }
+        let dup = for qi in seen { if same_effect(env, p, row[qi], at)? { break true } } else { false }
+        if dup { continue }
+        seen.push(ri)
+        let shown = fail_struct_spelling(env, k, raw)
+        if agg_build_sealed(env, p, at)? && blood.resolve.privacy_sealed(env.sigs, k.to_u32(), .Build) is .Some {
+            sealed_names.push("`$shown`")
+        } else {
+            writable_names.push("`$shown`")
+            match fail_struct_fix(shown, fields) {
+                .EmptyLiteral => {
+                    empty_lits.push("`fail $shown {}`")
+                    clauses.push("write `fail $shown {}`")
+                }
+                .Clause(text) => clauses.push(text)
+            }
+        }
+    }
+    if writable_names.len() == 0 {
+        if sealed_names.len() == 0 { return .None }
+        let verb = if sealed_names.len() == 1 { "is a struct" } else { "are structs" }
+        return .Some("${std.text.join(sealed_names, ", ")} $verb and cannot be built directly here; call a constructor or raise an existing value")
+    }
+    let verb = if writable_names.len() == 1 { "is a struct" } else { "are structs" }
+    let how = if empty_lits.len() == writable_names.len() {
+        "write ${std.text.join(empty_lits, " or ")}"
+    } else {
+        std.text.join(clauses, ", or ")
+    }
+    let base = "${std.text.join(writable_names, ", ")} $verb; $how"
+    .Some(if sealed_names.len() == 0 { base } else { "$base (${std.text.join(sealed_names, ", ")} cannot be built directly here)" })
+}
+
 priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.SlotPath>, at: blood.Site) -> Option<blood.TyId> fails { blood.Rejected, blood.Unsupported } {
     let cands: Vec<u64> = []
     for ri in 0..row.len() {
@@ -638,7 +730,9 @@ priv fn fail_variant_hint_in(env: Env, mut s: State, name: str, row: Vec<blood.S
             fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` has no error type to name: this function forwards its `fails` row, so write the full type, as `MyErr.$name`" }])
         }
     } else {
-        fail reject(at, blood.Code.UnsupportedType, [blood.DiagArg.Word { text: "`.$name` is not a variant of any type in this function's `fails` row ($names): write the full type, as `Type.$name`, or add the error type that declares it" }])
+        let dot = blood.print.escape_path(".$name")
+        let advice = fail_struct_advice(env, name, row, at)? ?? "write the full type, as `Type$dot`, or add the error type that declares it"
+        fail reject(at, .UnsupportedType, [.Word("`$dot` is not a variant of any type in this function's `fails` row ($names): $advice")])
     }
 }
 

@@ -2309,3 +2309,231 @@ fn id(x: u64) -> u64 { x }
     assert fx_site_is(sd.site, 0)
     assert fs_last_word(sd) == "the type this site needs is a named enum"
 }
+
+priv fn stage_sibling_files(a_src: str, b_src: str) -> blood.ingest.Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
+    let delta = blood.ingest.IngestDelta {
+        ops: [
+            .Upsert(blood.ingest.SourceUnit { path: "src/a.blood", batch: "app", text: a_src.clone() }),
+            .Upsert(blood.ingest.SourceUnit { path: "src/b.blood", batch: "app", text: b_src.clone() }),
+        ],
+    }
+    blood.ingest.stage_projected(delta, .WhenClean, 1)?
+}
+
+priv fn check_sibling_priv_fail(b_src: str) -> str fails { NotFound, blood.drive_core.Corrupt, blood.Rejected, blood.Unsupported } {
+    let a_src = "namespace t\npriv struct PrivUnit {}\n"
+    let cand = stage_sibling_files(a_src, b_src)?
+    assert cand.faults.len() == 0
+    let recs: Map<blood.Hash, Vec<u8>> = Map.new()
+    for r in cand.records { recs.insert(r.key, r.payload.clone()) }
+    let err_b = for m in cand.moves {
+        if m is .Set(binding) && blood.ingest.vis_label(binding.name) == "t.PrivUnit" { break binding.clone() }
+    } else { fail NotFound {} }
+    let fn_b = for m in cand.moves {
+        if m is .Set(binding) && blood.ingest.vis_label(binding.name) == "t.f" { break binding.clone() }
+    } else { fail NotFound {} }
+    let err_sf = blood.ingest.slot_form_decode(recs.get_view(err_b.form) ?? fail NotFound {})?
+    let err_def = blood.ingest.hydrate_slot_def(err_sf, err_b.targets)?
+    let fn_sf = blood.ingest.slot_form_decode(recs.get_view(fn_b.form) ?? fail NotFound {})?
+    let draft = blood.ingest.hydrate_slot_draft(move fn_sf, fn_b.targets)?
+    let env = blood.Sigs.empty()
+    let err_sig = sig_of(err_def, env)?
+    let err_handle = blood.ingest.slot_target_handle(.Follow(err_b.lineage))
+    blood.Sigs.push_instance(mut env, err_handle, err_sig, [])
+    // Match `qt_types_bind_env`: display names omit the private-key prefix and carry `row_ns`.
+    env.names.push("t.PrivUnit")
+    for sl in draft.def.slots {
+        env.slot.push(if sl.target == err_handle { 0 } else { std.u32.MAX })
+    }
+    try {
+        let checked = check_draft_at_ns(draft, env, "t.f", "src/b.blood", .Some("t"), [.Some("t")])?
+        assert checked.cfg.header.fails.len() == 1
+        "ok"
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 0 || !(diags[0].code is .UnsupportedType) { return "wrong-code" }
+            if blood.diag_fix(diags[0]) != "" { return "unexpected-generic-fix: ${blood.diag_fix(diags[0])}" }
+            fs_last_word(diags[0])
+        }
+        blood.Unsupported { feature, .. } => "unsupported:${blood.feature_name(feature)}"
+    }
+}
+
+/// Regression for #2739: `fail .Name` against a struct in the `fails` row gives actionable struct
+/// advice instead of `Type.Name`, handles sealed structs and unions, and preserves enum variants.
+test "target-typed fail suggests a struct literal when the fails row holds a matching struct" {
+    let hdr = """
+namespace std
+pub struct NotFound {}
+namespace other
+pub struct NotFound {}
+pub struct TooBig { pub n: u64 }
+pub struct Problem { pub reason: str }
+pub struct Shape { pub n: u64 }
+pub struct Sealed { priv code: u64 }
+pub struct Mixed { priv code: u64 }
+namespace third
+pub struct Sealed { priv code: u64 }
+namespace t.sub
+pub struct Child {}
+namespace t
+pub struct TooBig { pub n: u64 }
+pub struct Problem { pub code: u64 }
+pub struct Defaulted { pub n: u64 = 0 }
+pub struct Pair { pub a: u64, pub b: u64, pub c: u64 = 0 }
+pub struct Wide { pub a: u64, pub b: u64, pub c: u64, pub d: u64, pub e: u64 }
+pub struct Shape {}
+pub struct Owner {}
+pub struct Owner.Error {}
+pub struct LocalSealed { priv code: u64 }
+pub struct Mixed {}
+pub struct r#if { pub r#mut: u64 }
+pub struct r#mut { pub n: u64 }
+priv struct PrivUnit {}
+pub enum E { NotFound, Other }
+pub enum OnlyOther { Other }
+"""
+    let nf = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .NotFound }", "t.f")
+    assert nf == "`.NotFound` is not a variant of any type in this function's `fails` row (`std.NotFound`): `std.NotFound` is a struct; write `fail std.NotFound {}`"
+
+    let nf_rec = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .NotFound { x: 1 } }", "t.f")
+    assert nf_rec == "`.NotFound` is not a variant of any type in this function's `fails` row (`std.NotFound`): `std.NotFound` is a struct; write `fail std.NotFound {}`"
+
+    let big_bare = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { TooBig } { fail .TooBig }", "t.f")
+    assert big_bare == "`.TooBig` is not a variant of any type in this function's `fails` row (`t.TooBig`): `TooBig` is a struct; write a struct literal for `TooBig` after `fail` with its required field in braces (`n`)"
+
+    let big_call = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { TooBig } { fail .TooBig(1) }", "t.f")
+    assert big_call == big_bare
+
+    let big_rec = fs_bare_struct_diag("${hdr}pub fn f(n: u64) -> u64 fails { TooBig } { fail .TooBig { n } }", "t.f")
+    assert big_rec == big_bare
+
+    let other_big = fs_bare_struct_diag("${hdr}pub fn f(n: u64) -> u64 fails { other.TooBig } { fail .TooBig { n } }", "t.f")
+    assert other_big == "`.TooBig` is not a variant of any type in this function's `fails` row (`other.TooBig`): `other.TooBig` is a struct; write a struct literal for `other.TooBig` after `fail` with its required field in braces (`n`)"
+
+    // Incompatible same-leaf records report each struct's own required field instead of keeping
+    // the caller's unchecked braced fields.
+    let problem = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Problem, other.Problem } { fail .Problem { code: 1 } }", "t.f")
+    assert problem == "`.Problem` is not a variant of any type in this function's `fails` row (`other.Problem`, `t.Problem`): `other.Problem`, `Problem` are structs; write a struct literal for `other.Problem` after `fail` with its required field in braces (`reason`), or write a struct literal for `Problem` after `fail` with its required field in braces (`code`)"
+
+    let def_bare = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Defaulted } { fail .Defaulted }", "t.f")
+    assert def_bare == "`.Defaulted` is not a variant of any type in this function's `fails` row (`t.Defaulted`): `Defaulted` is a struct; write `fail Defaulted {}`"
+
+    let def_rec = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Defaulted } { fail .Defaulted { n: 5 } }", "t.f")
+    assert def_rec == def_bare
+
+    let pair_bare = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Pair } { fail .Pair }", "t.f")
+    assert pair_bare == "`.Pair` is not a variant of any type in this function's `fails` row (`t.Pair`): `Pair` is a struct; write a struct literal for `Pair` after `fail` with its required fields in braces (`a`, `b`)"
+
+    let wide_bare = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Wide } { fail .Wide }", "t.f")
+    assert wide_bare == "`.Wide` is not a variant of any type in this function's `fails` row (`t.Wide`): `Wide` is a struct; write a struct literal for `Wide` after `fail` with its required fields in braces"
+
+    let with_enum = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { OnlyOther, std.NotFound } { fail .NotFound }", "t.f")
+    assert with_enum == "`.NotFound` is not a variant of any type in this function's `fails` row (`t.OnlyOther`, `std.NotFound`): `std.NotFound` is a struct; write `fail std.NotFound {}`"
+
+    let ambig = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound, other.NotFound } { fail .NotFound }", "t.f")
+    assert ambig == "`.NotFound` is not a variant of any type in this function's `fails` row (`other.NotFound`, `std.NotFound`): `other.NotFound`, `std.NotFound` are structs; write `fail other.NotFound {}` or `fail std.NotFound {}`"
+
+    let shape = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Shape, other.Shape } { fail .Shape }", "t.f")
+    assert shape == "`.Shape` is not a variant of any type in this function's `fails` row (`t.Shape`, `other.Shape`): `Shape`, `other.Shape` are structs; write `fail Shape {}`, or write a struct literal for `other.Shape` after `fail` with its required field in braces (`n`)"
+
+    let child = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { t.sub.Child } { fail .Child }", "t.f")
+    assert child == "`.Child` is not a variant of any type in this function's `fails` row (`t.sub.Child`): `t.sub.Child` is a struct; write `fail t.sub.Child {}`"
+
+    let comp = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Owner.Error } { fail .Error }", "t.f")
+    assert comp == "`.Error` is not a variant of any type in this function's `fails` row (`t.Owner.Error`): `Owner.Error` is a struct; write `fail Owner.Error {}`"
+
+    let priv_unit = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { PrivUnit } { fail .PrivUnit }", "t.f")
+    assert priv_unit == "`.PrivUnit` is not a variant of any type in this function's `fails` row (`t.PrivUnit`): `PrivUnit` is a struct; write `fail PrivUnit {}`"
+
+    let local_sealed = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { LocalSealed } { fail .LocalSealed { code: 1 } }", "t.f")
+    assert local_sealed == "`.LocalSealed` is not a variant of any type in this function's `fails` row (`t.LocalSealed`): `LocalSealed` is a struct; write a struct literal for `LocalSealed` after `fail` with its required field in braces (`code`)"
+
+    // Keyword leaves use member-position escaping after `.` and standalone escaping for types and
+    // struct-literal field names.
+    let kw_if = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { r#if } { fail .if { r#mut: 1 } }", "t.f")
+    assert kw_if == "`.if` is not a variant of any type in this function's `fails` row (`t.if`): `r#if` is a struct; write a struct literal for `r#if` after `fail` with its required field in braces (`r#mut`)"
+
+    let kw_mut = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { r#mut } { fail .r#mut { n: 1 } }", "t.f")
+    assert kw_mut == "`.r#mut` is not a variant of any type in this function's `fails` row (`t.mut`): `r#mut` is a struct; write a struct literal for `r#mut` after `fail` with its required field in braces (`n`)"
+
+    let miss = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .Nope }", "t.f")
+    assert miss == "`.Nope` is not a variant of any type in this function's `fails` row (`std.NotFound`): write the full type, as `Type.Nope`, or add the error type that declares it"
+
+    let miss_mut = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail .r#mut }", "t.f")
+    assert miss_mut == "`.r#mut` is not a variant of any type in this function's `fails` row (`std.NotFound`): write the full type, as `Type.r#mut`, or add the error type that declares it"
+
+    // Positive controls: every offered empty/defaulted literal with its row, representative
+    // hand-written fielded literals, and enum-variant precedence.
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound } { fail std.NotFound {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { OnlyOther, std.NotFound } { fail std.NotFound {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound, other.NotFound } { fail other.NotFound {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound, other.NotFound } { fail std.NotFound {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Defaulted } { fail Defaulted {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Shape, other.Shape } { fail Shape {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { t.sub.Child } { fail t.sub.Child {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Owner.Error } { fail Owner.Error {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { PrivUnit } { fail PrivUnit {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Mixed, other.Mixed } { fail Mixed {} }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f(n: u64) -> u64 fails { TooBig } { fail TooBig { n } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f(n: u64) -> u64 fails { other.TooBig } { fail other.TooBig { n } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Problem, other.Problem } { fail Problem { code: 1 } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { Problem, other.Problem } { fail other.Problem { reason: \"x\" } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { LocalSealed } { fail LocalSealed { code: 1 } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { r#if } { fail r#if { r#mut: 1 } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { r#mut } { fail r#mut { n: 1 } }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 1
+    assert ct_check_program_at("${hdr}pub fn f() -> u64 fails { std.NotFound, E } { fail .NotFound }", "t.f", "src/main.blood")?.cfg.header.fails.len() == 2
+
+    // Sealed cross-namespace and mixed writable/sealed rows (exact deterministic row order).
+    let sealed_diag = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { other.Sealed } { fail .Sealed }", "t.f")
+    assert sealed_diag == "`.Sealed` is not a variant of any type in this function's `fails` row (`other.Sealed`): `other.Sealed` is a struct and cannot be built directly here; call a constructor or raise an existing value"
+
+    let sealed_two = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { other.Sealed, third.Sealed } { fail .Sealed }", "t.f")
+    assert sealed_two == "`.Sealed` is not a variant of any type in this function's `fails` row (`third.Sealed`, `other.Sealed`): `third.Sealed`, `other.Sealed` are structs and cannot be built directly here; call a constructor or raise an existing value"
+
+    let mixed_diag = fs_bare_struct_diag("${hdr}pub fn f() -> u64 fails { Mixed, other.Mixed } { fail .Mixed }", "t.f")
+    assert mixed_diag == "`.Mixed` is not a variant of any type in this function's `fails` row (`other.Mixed`, `t.Mixed`): `Mixed` is a struct; write `fail Mixed {}` (`other.Mixed` cannot be built directly here)"
+
+    // Sibling-file `priv struct`: short `PrivUnit` checks; qualified `t.PrivUnit` is refused.
+    let sib_diag = check_sibling_priv_fail("namespace t\npriv fn f() -> u64 fails { PrivUnit } { fail .PrivUnit }\n")?
+    assert sib_diag == "`.PrivUnit` is not a variant of any type in this function's `fails` row (`t.PrivUnit`): `PrivUnit` is a struct; write `fail PrivUnit {}`"
+    assert check_sibling_priv_fail("namespace t\npriv fn f() -> u64 fails { PrivUnit } { fail PrivUnit {} }\n")? == "ok"
+    let sib_qual = stage_sibling_files(
+        "namespace t\npriv struct PrivUnit {}\n",
+        "namespace t\npriv fn f() -> u64 fails { PrivUnit } { fail t.PrivUnit {} }\n",
+    )?
+    assert sib_qual.faults.len() == 1 && sib_qual.faults[0].diags.len() >= 1
+    assert fs_last_word(sib_qual.faults[0].diags[0]).contains("only the declaring file can use its qualified name")
+    let sib_comp = stage_sibling_files(
+        "namespace t\npub struct Owner {}\npub struct Owner.Error {}\n",
+        "namespace t\npub fn f() -> u64 fails { Owner.Error } { fail Owner.Error {} }\n",
+    )?
+    assert sib_comp.faults.len() == 0
+
+    // Direct helper cases: keyword escaping, `vis_private_key`, cross-package, dedup, and unions.
+    let named_env = fn_named_failure_env()
+    let slot0 = blood.SlotPath { slots: [0] }
+    let fwd = blood.SlotPath { slots: [], forwarded: true }
+    let self_path = blood.SlotPath { slots: [] }
+    named_env.sigs.names[0] = "if.mut"
+    assert fail_struct_advice(named_env, "mut", [fwd, self_path, slot0.clone(), slot0.clone()], fx_at(0))? == .Some("`r#if.r#mut` is a struct; write `fail r#if.r#mut {}`")
+    named_env.own_ns = .Some("if")
+    named_env.row_ns = [.Some("if")]
+    assert fail_struct_advice(named_env, "mut", [slot0.clone()], fx_at(0))? == .Some("`r#mut` is a struct; write `fail r#mut {}`")
+    named_env.sigs.names[0] = blood.ingest.vis_private_key("src/a.blood", "t.PrivUnit")
+    named_env.own_ns = .Some("t")
+    named_env.row_ns = [.Some("t")]
+    assert fail_struct_advice(named_env, "PrivUnit", [slot0.clone()], fx_at(0))? == .Some("`PrivUnit` is a struct; write `fail PrivUnit {}`")
+    named_env.own_pkg = .Some(blood.PackageId.of_root("pkg_a"))
+    named_env.row_pkgs = [blood.PackageId.of_root("pkg_a")]
+    assert fail_struct_advice(named_env, "PrivUnit", [slot0.clone()], fx_at(0))? == .Some("`PrivUnit` is a struct; write `fail PrivUnit {}`")
+    named_env.row_pkgs = [blood.PackageId.of_root("pkg_b")]
+    assert fail_struct_advice(named_env, "PrivUnit", [slot0.clone()], fx_at(0))? == .Some("`t.PrivUnit` is a struct; write `fail t.PrivUnit {}`")
+    named_env.sigs.names[0] = "?"
+    assert fail_struct_advice(named_env, "?", [slot0.clone()], fx_at(0))? is .None
+    named_env.sigs.names[0] = ""
+    assert fail_struct_advice(named_env, "mut", [slot0.clone()], fx_at(0))? is .None
+    named_env.sigs.names[0] = "t.Raw"
+    named_env.sigs.sigs[0] = fx_sig([], .Struct { origin: blood.NominalOrigin { a: 1, b: 0 }, ownership: .Affine, repr: .Union, fields: [] })
+    assert fail_struct_advice(named_env, "Raw", [slot0], fx_at(0))? is .None
+}

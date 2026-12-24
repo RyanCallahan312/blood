@@ -486,6 +486,12 @@ priv fn fs_flock_blocks(how: std.os.FlockMode) -> bool {
 /// `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping zero-length reads/writes
 /// and non-blocking flock modes; single-step metadata, path-entry and set-times calls stay
 /// unbracketed.
+///
+/// On Windows, non-verbatim paths with any non-`.` / non-`..` component ending in ASCII `'.'` or
+/// `' '`, or with `':'` past the prefix (outside named pipes), fail with `IoKind.Invalid` across
+/// path-based reads, writes, mutations, and probes so Win32/NTFS cannot silently redirect them to
+/// a sibling entry or data stream. Pass a strict `\\?\` path to target literal entries or NTFS
+/// streams explicitly (sibling-staged writers still reject `':'` leaves even under `\\?\`).
 pub layer std.sys.SystemFs: std.sys.Fs {
     /// The file's bytes as one list: the read's buffer handed over whole, not copied byte by
     /// byte. A failed read fails before any of that, so it copies nothing.
@@ -1154,6 +1160,11 @@ pub fn std.sys.AtomicFile.create_os(path: std.path.OsPath, mode: u32) -> std.sys
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
     std.sys.require_sibling_leaf(flavor, leaf, shown)?
+    if flavor is .Windows {
+        win_require_literal_path(raw) catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, shown),
+        }
+    }
     let std.Option.Some { value: dir } = path.parent_in(flavor) else {
         fail std.sys.io(std.sys.IoKind.Invalid, shown)
     };
@@ -1712,11 +1723,17 @@ priv fn fs_copy_attempt_host(
 priv fn fs_copy_host(from: str, to: str, opts: std.sys.CopyOptions) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     fs_copy_path(from)?;
     fs_copy_path(to)?;
-    if std.os.target() is .Windows && opts.overwrite is .FailIfExists {
-        try {
-            win_require_remove_path(to)?
-        } catch {
+    if std.os.target() is .Windows {
+        win_require_literal_path(from) catch {
+            std.os.Errno { code } => fail fs_copy_errno(code, from),
+        }
+        win_require_literal_path(to) catch {
             std.os.Errno { code } => fail fs_copy_errno(code, to),
+        }
+        if opts.overwrite is .FailIfExists {
+            win_require_remove_path(to) catch {
+                std.os.Errno { code } => fail fs_copy_errno(code, to),
+            }
         }
     }
     // O_NONBLOCK is a no-op on regular files and keeps a planted FIFO from blocking forever before fstat.

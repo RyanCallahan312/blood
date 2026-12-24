@@ -625,3 +625,133 @@ test "win_decode_reparse_target rejects odd offsets and odd lengths for symlink 
     }
     assert std.sys.win_decode_reparse_target(mp.view_of(), 64u64) is Option.None
 }
+
+namespace std
+
+/// Returns `0` when `win_require_literal_path` accepts `path`, or the raised `errno`.
+priv fn win_literal_path_test_code(path: [u8]) -> i32 {
+    try {
+        win_require_literal_path(path)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+test "win_require_literal_path rejects non-verbatim trailing dots, spaces, and stream colons" {
+    let ok = [
+        "",
+        ".",
+        "..",
+        ".\\",
+        "..\\",
+        "C:",
+        "C:\\",
+        "C:.",
+        "C:..",
+        "C:foo",
+        "a:b",
+        "a/./b",
+        "a/../b",
+        "a/b/",
+        "dir\\",
+        "NUL",
+        "\\\\.\\NUL",
+        "\\\\.\\C:",
+        "\\\\.\\C:\\",
+        "\\\\.\\C:\\dir\\plain.txt",
+        "\\\\.\\pipe\\LOCAL\\blood-1",
+        "\\\\.\\pipe\\blood:worker",
+        "\\\\.\\PIPE\\LOCAL\\blood:worker",
+        "//./pipe/blood:worker",
+        "\\\\srv\\pipe\\blood:worker",
+        "\\\\srv.\\sh.\\b",
+        "C:\\v\\.hidden",
+        "C:\\v\\..hidden",
+        "C:\\v\\a b",
+        "C:\\v\\ a",
+        "\\\\?\\C:\\dir\\keep.txt.",
+        "\\\\?\\C:\\dir\\keep.txt ",
+        "\\\\?\\C:\\dir\\dir.\\x",
+        "\\\\?\\C:\\dir\\a.txt:Zone.Identifier",
+        "\\\\?\\C:\\dir\\keep.txt::$$DATA",
+        "\\\\?\\UNC\\srv\\sh\\keep.txt.",
+        "\\\\?\\Volume{01234567-89ab-cdef-0123-456789abcdef}\\keep.txt.",
+    ]
+    for p in ok {
+        assert win_literal_path_test_code(p) == 0
+    }
+
+    let pad = ""
+    for _ in 0..250 {
+        pad.push("a")
+    }
+    let long_dot = "C:\\$pad\\keep.txt."
+    let long_ads = "C:\\$pad\\keep.txt::$$DATA"
+    let bad = [
+        "keep.txt.",
+        "keep.txt ",
+        "keep.txt. .",
+        "keep.txt.\\\\",
+        "...",
+        ". ",
+        ".. ",
+        " ",
+        "C:...",
+        "C:foo.",
+        "C:foo ",
+        "C:dir.\\keep.txt",
+        "dir.\\x",
+        "dir \\x",
+        "dir.\\..\\keep.txt",
+        "dir \\..\\keep.txt",
+        "a/foo./b",
+        "a/foo /b",
+        "C:\\dir\\keep.txt.\\",
+        "\\\\.\\NUL.",
+        "\\\\.\\C:\\dir\\keep.txt.",
+        "\\\\.\\C:.\\b",
+        "\\\\.\\UNC\\srv\\sh.\\keep.txt",
+        "\\\\.\\pipe\\foo.",
+        "\\\\.\\pipe.\\blood:worker",
+        "\\\\.\\pipe\\..\\C:\\keep.txt::$$DATA",
+        "\\\\srv\\mypipe\\a:b",
+        "//./C:/dir/keep.txt.",
+        "\\\\?/C:/dir/keep.txt.",
+        "//?/C:/dir/keep.txt.",
+        "\\\\srv\\sh\\keep.txt.",
+        "keep.txt::$$DATA",
+        "keep.txt:stream",
+        "keep.txt:stream\\",
+        "keep.txt:",
+        "\\dir\\keep.txt::$$DATA",
+        ".\\a:b",
+        "C:foo:bar",
+        "C:keep.txt::$$DATA",
+        "1:b",
+        ":b",
+        "dir:stream\\x",
+        "\\\\.\\C:\\dir\\keep.txt::$$DATA",
+        "\\\\?/C:/dir/keep.txt::$$DATA",
+        "\\\\srv\\sh\\keep.txt::$$DATA",
+        long_dot,
+        long_ads,
+    ]
+    for p in bad {
+        assert win_literal_path_test_code(p) == std.os.EINVAL
+    }
+
+    // Raw non-UTF-8 byte slices with trailing dot/space or stream colon are also rejected.
+    assert win_literal_path_test_code([0xFFu8, '.']) == std.os.EINVAL
+    assert win_literal_path_test_code([0xFFu8, ' ']) == std.os.EINVAL
+    assert win_literal_path_test_code([0xFFu8, '.', '\\', 'x']) == std.os.EINVAL
+    assert win_literal_path_test_code([0xFFu8, ':', 's']) == std.os.EINVAL
+    assert win_literal_path_test_code([0xFFu8, 'a']) == 0
+
+    // Handle-relative NT opens stay literal for trailing dots/spaces, but refuse ':' streams.
+    assert std.sys.win_nt_rel_wide("keep.txt.") is .Some
+    assert std.sys.win_nt_rel_wide("keep.txt ") is .Some
+    assert std.sys.win_nt_rel_wide("keep.txt::$$DATA") is .None
+    assert std.sys.win_nt_rel_wide("sub/keep.txt:stream") is .None
+    assert std.sys.win_nt_rel_wide("C:foo") is .None
+}

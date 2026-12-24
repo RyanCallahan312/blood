@@ -777,6 +777,417 @@ test "sibling leaf validation enforces colon and prefix rules across path flavor
     }
 }
 
+/// Resets `dir` to contain only `keep.txt` ("ORIGINAL") and `new.txt` ("NEW").
+priv fn reset_win_alias_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        std.sys.Fs.remove("$dir\\${entry.name}")?
+    }
+    std.sys.Fs.write("$dir\\keep.txt", std.bytes.of_str("ORIGINAL"))?
+    std.sys.Fs.write("$dir\\new.txt", std.bytes.of_str("NEW"))?
+}
+
+/// Asserts `dir` still holds only untouched `keep.txt` and `new.txt` with no stray entries.
+priv fn assert_win_alias_intact(dir: str)
+    needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed }
+{
+    assert std.sys.Fs.read_text("$dir\\keep.txt")? == "ORIGINAL"
+    assert std.sys.Fs.read_text("$dir\\new.txt")? == "NEW"
+    assert std.sys.Fs.list(dir)?.len() == 2
+}
+
+/// Asserts `Fs.open(path, how)` fails with `IoKind.Invalid` naming `path`, closing on surprise ok.
+priv fn assert_open_invalid(path: str, how: std.sys.OpenHow)
+    needs { std.sys.Fs, std.r#test.Asserts }
+{
+    let res: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, how)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+    assert_io_invalid(res, path)
+}
+
+/// Checks every path-taking writer, opener, and probe rejects non-verbatim alias `bad` on Windows
+/// without modifying `keep.txt` or `new.txt` or leaving stray temp/target entries in `dir`.
+priv fn assert_win_alias_rejected(dir: str, bad: str)
+    needs { std.os.Libc, std.sys.Fs, AtomicFaultCtrl, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let new_file = "$dir\\new.txt"
+    let moved = "$dir\\moved.txt"
+    let os_bad = std.path.OsPath.from_str(bad)
+    let payload = std.bytes.of_str("WRITTEN")
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.write(bad, payload), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.write_os(os_bad, payload), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.write_atomic(bad, b"ATOMIC"), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.write_atomic_os(os_bad, b"ATOMIC"), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.write_durable(bad, b"DURABLE", .Stable), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    let af_res: Result<(), std.sys.IoError> = try {
+        let staged = std.sys.AtomicFile.create(bad, 420)?
+        std.sys.AtomicFile.abort(move staged)
+    }
+    assert_io_invalid(af_res, bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_errno_inval(try std.os.replace_file(bad, b"REPL", .RenameOnly))
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_errno_inval(try std.os.save_atomic(bad, b"SAVE"))
+    assert_win_alias_intact(dir)?
+
+    // AtomicFile-backed writers fail before creating any sibling staging file.
+    AtomicFaultCtrl.reset(fault_cfg(0, false, false, false))
+    provide { AtomicFaultFs } {
+        assert_io_invalid(try std.sys.Fs.write_atomic(bad, b"ATOMIC"), bad)
+        let spy_af: Result<(), std.sys.IoError> = try {
+            let staged = std.sys.AtomicFile.create(bad, 420)?
+            std.sys.AtomicFile.abort(move staged)
+        }
+        assert_io_invalid(spy_af, bad)
+    }
+    assert AtomicFaultCtrl.snapshot().open_new_calls == 0
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.rename(new_file, bad), new_file)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    assert_io_invalid(try std.sys.Fs.rename(bad, moved), bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    let cp_dst: Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Fs.copy_file(new_file, bad)?
+    }
+    assert_io_invalid(cp_dst, bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    let no_replace = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }
+    let cp_excl: Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Fs.copy_file_with(new_file, bad, no_replace)?
+    }
+    assert_io_invalid(cp_excl, bad)
+    assert_win_alias_intact(dir)?
+
+    reset_win_alias_dir(dir)?
+    let cp_src: Result<(), std.sys.IoError> = try {
+        let _ = std.sys.Fs.copy_file(bad, moved)?
+    }
+    assert_io_invalid(cp_src, bad)
+    assert_win_alias_intact(dir)?
+
+    let modes = [
+        std.sys.OpenHow.Read,
+        std.sys.OpenHow.WriteOnly,
+        std.sys.OpenHow.ReadWrite,
+        std.sys.OpenHow.ReadWriteCreate,
+        std.sys.OpenHow.Truncate,
+        std.sys.OpenHow.Append,
+        std.sys.OpenHow.CreateNew,
+        std.sys.OpenHow.ReadWriteCreateTrunc,
+    ]
+    for how in modes {
+        reset_win_alias_dir(dir)?
+        assert_open_invalid(bad, how)
+        assert_win_alias_intact(dir)?
+    }
+
+    reset_win_alias_dir(dir)?
+    assert_errno_inval(try std.os.link(new_file, bad))
+    assert_errno_inval(try std.os.link(bad, moved))
+    assert_errno_inval(try std.os.link_bytes(new_file, bad))
+    assert_errno_inval(try std.os.link_bytes(bad, moved))
+    assert_win_alias_intact(dir)?
+
+    let st_res: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.stat(bad)? }
+    assert_io_invalid(st_res, bad)
+    let ex_res: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.exists(bad)? }
+    assert_io_invalid(ex_res, bad)
+    let rl_res: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.read_link(bad)? }
+    assert_io_invalid(rl_res, bad)
+    assert_io_invalid(try std.sys.Fs.set_times(bad, .Omit, .Omit), bad)
+    assert_io_invalid(try std.sys.Fs.set_times_nofollow(bad, .Omit, .Omit), bad)
+    assert_io_invalid(try std.sys.Fs.remove(bad), bad)
+    assert_win_alias_intact(dir)?
+}
+
+test "Windows rejects non-verbatim trailing dot, space, and stream aliases without touching keep" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, AtomicFaultCtrlLive } {
+        let root = std.os.temp_dir("/tmp", "b2_fs_win_alias")?
+        defer { let _ = try std.os.remove_all(root) }
+        let norm_root = std.path.normalize_in(.Windows, root)
+        let dir = "$norm_root\\work"
+        std.sys.Fs.create_dir(dir)?
+
+        let names = [
+            "keep.txt.",
+            "keep.txt ",
+            "keep.txt. .",
+            "keep.txt::$$DATA",
+            "keep.txt:stream",
+        ]
+        for name in names {
+            assert_win_alias_rejected(dir, "$dir\\$name")?
+        }
+
+        // `copy_file` rejects an aliased destination before opening a missing source in both modes.
+        let missing = "$dir\\missing.txt"
+        let bad_dst = "$dir\\keep.txt."
+        let cp_miss_rep: Result<(), std.sys.IoError> = try {
+            let _ = std.sys.Fs.copy_file(missing, bad_dst)?
+        }
+        assert_io_invalid(cp_miss_rep, bad_dst)
+        let no_rep = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default }
+        let cp_miss_excl: Result<(), std.sys.IoError> = try {
+            let _ = std.sys.Fs.copy_file_with(missing, bad_dst, no_rep)?
+        }
+        assert_io_invalid(cp_miss_excl, bad_dst)
+
+        // Non-UTF-8 `OsPath` aliases fail before `AtomicFile.create_os` opens a staging file.
+        let raw_bad: Vec<Vec<u8>> = [
+            [0xFFu8, '.'],
+            [0xFFu8, ' '],
+            [0xFFu8, ':', 's'],
+            [0xFFu8, '.', '\\', 'x'],
+        ]
+        AtomicFaultCtrl.reset(fault_cfg(0, false, false, false))
+        provide { AtomicFaultFs } {
+            for rb in raw_bad {
+                let op = std.path.OsPath.from_bytes(rb.view_of())
+                let res = try std.sys.Fs.write_atomic_os(op, b"X")
+                assert res is .Err(std.sys.IoError { kind: .Invalid, .. })
+                assert_errno_inval(try std.os.save_atomic_bytes(rb.view_of(), b"X"))
+            }
+        }
+        assert AtomicFaultCtrl.snapshot().open_new_calls == 0
+
+        // Device-namespace (`\\.\`), non-verbatim `\\?/`, and >=248-unit long paths are rejected.
+        let resolved = std.sys.Fs.resolve(dir)?
+        let res_kind = std.path.parse_win_prefix(resolved).kind
+        assert !std.path.win_kind_seps_literal(res_kind)
+        if res_kind is .DriveAbs {
+            assert_open_invalid("\\\\.\\$resolved\\keep.txt.", .Truncate)
+            assert_open_invalid("\\\\?/$resolved/keep.txt.", .Truncate)
+            assert_open_invalid("\\\\.\\$resolved\\keep.txt::$$DATA", .Truncate)
+            let pad = ""
+            for _ in 0..240 {
+                pad.push("a")
+            }
+            assert_open_invalid("$resolved\\$pad\\keep.txt.", .Truncate)
+            assert_open_invalid("$resolved\\$pad\\keep.txt::$$DATA", .Truncate)
+        }
+        assert_win_alias_intact(dir)?
+
+        // Intermediate trailing dot/space and directory creation/listing fail without leftovers.
+        let sub = "$norm_root\\sub"
+        let inner = "$sub\\inner.txt"
+        std.sys.Fs.create_dir(sub)?
+        std.sys.Fs.write(inner, std.bytes.of_str("INNER"))?
+        let other = "$norm_root\\other.txt"
+        std.sys.Fs.write(other, std.bytes.of_str("OTHER"))?
+        let moved = "$norm_root\\moved.txt"
+        for bad_sub in ["$norm_root\\sub.", "$norm_root\\sub "] {
+            let bad_inner = "$bad_sub\\inner.txt"
+            assert_io_invalid(try std.sys.Fs.write(bad_inner, std.bytes.of_str("X")), bad_inner)
+            AtomicFaultCtrl.reset(fault_cfg(0, false, false, false))
+            provide { AtomicFaultFs } {
+                assert_io_invalid(try std.sys.Fs.write_atomic(bad_inner, b"X"), bad_inner)
+            }
+            assert AtomicFaultCtrl.snapshot().open_new_calls == 0
+            assert_open_invalid(bad_inner, .Truncate)
+            assert_io_invalid(try std.sys.Fs.rename(other, bad_inner), other)
+            assert_io_invalid(try std.sys.Fs.rename(bad_inner, moved), bad_inner)
+            let cp1: Result<(), std.sys.IoError> = try {
+                let _ = std.sys.Fs.copy_file(other, bad_inner)?
+            }
+            assert_io_invalid(cp1, bad_inner)
+            let cp2: Result<(), std.sys.IoError> = try {
+                let _ = std.sys.Fs.copy_file(bad_inner, moved)?
+            }
+            assert_io_invalid(cp2, bad_inner)
+            let st: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.stat(bad_inner)? }
+            assert_io_invalid(st, bad_inner)
+            let ex: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.exists(bad_inner)? }
+            assert_io_invalid(ex, bad_inner)
+            let ls: Result<(), std.sys.IoError> = try { let _ = std.sys.Fs.list(bad_sub)? }
+            assert_io_invalid(ls, bad_sub)
+            assert_io_invalid(try std.sys.Fs.create_dir(bad_sub), bad_sub)
+            assert_io_invalid(try std.sys.Fs.make_dir_all(bad_sub), bad_sub)
+            let lk: Result<(), std.sys.IoError> = try {
+                let g = std.sys.Fs.lock_path(bad_inner)?
+                std.sys.Fs.Lock.release(move g)
+            }
+            assert lk is .Err(std.sys.IoError { kind: .Invalid, .. })
+            assert std.sys.Fs.read_text(inner)? == "INNER"
+            assert std.sys.Fs.read_text(other)? == "OTHER"
+            assert std.sys.Fs.list(sub)?.len() == 1
+        }
+        let fresh_parent = "$norm_root\\fresh_parent"
+        let bad_nested = "$fresh_parent\\leaf."
+        assert_io_invalid(try std.sys.Fs.make_dir_all(bad_nested), bad_nested)
+        assert !(std.sys.Fs.exists(fresh_parent)?)
+        assert !(std.sys.Fs.exists(moved)?)
+    }
+}
+
+test "Windows rejects non-verbatim *at and ADS aliases while preserving literal NT and verbatim" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "b2_fs_win_alias_at")?
+        defer { let _ = try std.os.remove_all(root) }
+        let norm_root = std.path.normalize_in(.Windows, root)
+        let dir = "$norm_root\\work"
+        let sub = "$norm_root\\sub"
+        std.sys.Fs.create_dir(dir)?
+        std.sys.Fs.create_dir(sub)?
+        reset_win_alias_dir(dir)?
+
+        let resolved = std.sys.Fs.resolve(dir)?
+        let verb_dir: Option<str> = match std.path.parse_win_prefix(resolved).kind {
+            .DriveAbs => .Some("\\\\?\\$resolved"),
+            .Unc => .Some("\\\\?\\UNC\\${resolved[2..]}"),
+            .VerbatimDrive | .VerbatimUnc | .Verbatim => .Some(resolved.clone()),
+            .Relative | .Rooted | .DriveRel | .Device => .None,
+        }
+        let .Some(vdir) = verb_dir else {
+            assert false
+            return
+        }
+
+        // Handle-relative `*at` blocks streams, drive-relative spellings (which would otherwise
+        // join into `\\?\...\a:b` ADS), and `..` fallback aliases, while keeping clean relative NT
+        // opens literal (so `keep.txt.` never opens `keep.txt`).
+        let dfd = std.os.DirFd.open_dir(dir)?
+        defer std.os.DirFd.close_quiet(move dfd)
+        let rfd = dfd.raw_fd()
+        let trunc_flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC
+        for bad_rel in [
+            "keep.txt::$$DATA",
+            "keep.txt:stream",
+            "x\\..\\keep.txt.",
+            "x\\..\\keep.txt ",
+            "a:",
+            "a:b",
+            "C:foo",
+            ".\\a:b",
+        ] {
+            let at_open: Result<(), std.os.Errno> = try {
+                let raw = std.rt.win_open_at(rfd, bad_rel, trunc_flags, 0)?
+                std.os.close_quiet(std.os.from_raw(raw))
+            }
+            assert_errno_inval(at_open)
+            assert_errno_inval(try std.rt.win_link_at(rfd, "new.txt", rfd, bad_rel))
+            assert_errno_inval(try std.rt.win_link_at(rfd, bad_rel, rfd, "moved.txt"))
+        }
+        let cwd_open: Result<(), std.os.Errno> = try {
+            let raw = std.rt.win_open_at(std.os.AT_FDCWD, "$dir\\keep.txt.", trunc_flags, 0)?
+            std.os.close_quiet(std.os.from_raw(raw))
+        }
+        assert_errno_inval(cwd_open)
+        assert_errno_inval(try std.rt.win_unlink_at(rfd, "keep.txt::$$DATA", 0))
+        assert_errno_inval(try std.rt.win_mkdir_at(rfd, "sub:s"))
+        assert_errno_inval(try std.rt.win_mkdir_at(rfd, "x\\..\\sub."))
+        let st_buf = std.sys.zero_stat()
+        assert_errno_inval(try std.rt.win_fstatat(rfd, "keep.txt::$$DATA", mut st_buf, 0))
+        let at_lit_code: i32 = try {
+            let raw = std.rt.win_open_at(rfd, "keep.txt.", std.os.O_RDONLY, 0)?
+            std.os.close_quiet(std.os.from_raw(raw))
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert at_lit_code == std.os.ENOENT
+        let at_stat_code: i32 = try {
+            std.rt.win_fstatat(rfd, "keep.txt.", mut st_buf, 0)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert at_stat_code == std.os.ENOENT
+        assert_win_alias_intact(dir)?
+
+        // Controls: `.`, `..`, trailing separator, `\\.\NUL`, and strict verbatim `\\?\` paths.
+        assert std.sys.Fs.exists(".")?
+        assert std.sys.Fs.exists("..")?
+        assert std.sys.Fs.exists("$dir\\.")?
+        assert std.sys.Fs.exists("$sub\\")?
+        assert std.sys.Fs.read_text("$norm_root\\sub\\..\\work\\keep.txt")? == "ORIGINAL"
+        let nul_fd = std.sys.Fs.open("\\\\.\\NUL", .Truncate)?
+        std.sys.Fs.close_quiet(move nul_fd)
+
+        // Literal `keep.txt.` via `\\?\`: `physical_path` retains `\\?\`, and `win_open_at` mutates
+        // only the literal entry while `keep.txt` stays untouched.
+        let verb_dot = "$vdir\\keep.txt."
+        let verb_sp = "$vdir\\keep.txt "
+        std.sys.Fs.write(verb_dot, std.bytes.of_str("LITERAL"))?
+        assert std.sys.Fs.read_text(verb_dot)? == "LITERAL"
+        assert std.sys.Fs.exists(verb_dot)?
+        assert std.sys.Fs.stat(verb_dot)?.kind is .File
+        let phys = std.os.physical_path(verb_dot)?
+        assert phys.starts_with("\\\\?\\")
+        assert std.sys.Fs.read_text(phys)? == "LITERAL"
+        let phys_bad: Result<(), std.os.Errno> = try {
+            let _ = std.os.physical_path("$dir\\keep.txt.")?
+        }
+        assert_errno_inval(phys_bad)
+        std.rt.win_fstatat(rfd, "keep.txt.", mut st_buf, 0)?
+        {
+            let raw = std.rt.win_open_at(rfd, "keep.txt.", std.os.O_WRONLY | std.os.O_TRUNC, 0)?
+            let lfd = std.os.from_raw(raw)
+            defer std.os.close_quiet(move lfd)
+            std.os.write_all(lfd, b"NT_ONLY")?
+        }
+        assert std.sys.Fs.read_text(verb_dot)? == "NT_ONLY"
+        assert std.sys.Fs.read_text("$dir\\keep.txt")? == "ORIGINAL"
+        assert std.sys.Fs.list(dir)?.len() == 3
+        std.sys.Fs.rename(verb_dot, verb_sp)?
+        assert std.sys.Fs.read_text(verb_sp)? == "NT_ONLY"
+        std.sys.Fs.remove(verb_sp)?
+        assert_win_alias_intact(dir)?
+
+        // Named ADS: absent stream stays absent after rejected non-verbatim opens; an existing
+        // sentinel stream created via `\\?\` stays intact after rejected non-verbatim mutations.
+        let plain_ads = "$dir\\keep.txt:stream"
+        let verb_ads = "$vdir\\keep.txt:stream"
+        assert_open_invalid(plain_ads, .Truncate)
+        assert !(std.sys.Fs.exists(verb_ads)?)
+        {
+            let ads_fd = std.sys.Fs.open(verb_ads, .Truncate)?
+            defer std.sys.Fs.close_quiet(move ads_fd)
+            std.sys.Fs.write_all(ads_fd, b"SENTINEL")?
+        }
+        assert_open_invalid(plain_ads, .Truncate)
+        assert_io_invalid(try std.sys.Fs.write(plain_ads, std.bytes.of_str("BAD")), plain_ads)
+        assert_io_invalid(try std.sys.Fs.rename(plain_ads, "$dir\\moved.txt"), plain_ads)
+        assert_io_invalid(try std.sys.Fs.remove(plain_ads), plain_ads)
+        assert std.sys.Fs.read_text(verb_ads)? == "SENTINEL"
+        assert std.sys.Fs.read_text("$dir\\keep.txt")? == "ORIGINAL"
+        std.sys.Fs.remove(verb_ads)?
+        assert !(std.sys.Fs.exists(verb_ads)?)
+        assert_win_alias_intact(dir)?
+    }
+}
+
 test "Fs.write_atomic errdefer cleans up temp files and preserves target on write, close, rename faults and retries Exists" {
     provide { std.os.Libc, std.sys.SystemFs, AtomicFaultCtrlLive } {
         let dir: str = std.os.temp_dir("/tmp", "b2_fs_wa_fault")?

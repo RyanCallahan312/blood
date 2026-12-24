@@ -178,6 +178,7 @@ priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
 /// (`CreateHardLinkW`, or `..`/absolute fallback).
 priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fails { std.os.Errno } {
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    win_require_literal_path(rel)?
     if raw_dir == std.os.AT_FDCWD {
         return std.sys.to_win32_wide_path(rel)
     }
@@ -185,6 +186,11 @@ priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fail
     defer win_fd_unpin(move pin)
     if !(pin.kind is std.os.WinFdKind.Dir) {
         fail std.os.Errno { code: std.os.ENOTDIR }
+    }
+    // Never append a drive-relative spelling (such as `a:b` or `C:foo`) onto a `DirFd` base:
+    // `win_join_wide_path` would turn it into `\\?\...\a:b`, an NTFS alternate data stream.
+    if std.path.parse_win_prefix(rel).kind is .DriveRel {
+        fail std.os.Errno { code: std.os.EINVAL }
     }
     let base: Vec<u16> = win_final_path_wide(pin.handle)?
     std.sys.win_join_wide_path(base.view_of(), rel)

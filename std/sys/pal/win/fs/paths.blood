@@ -249,15 +249,16 @@ pub fn std.sys.win_join_wide_path(base_units: [u16], rel: str) -> Vec<u16> {
 
 /// Converts a clean relative UTF-8 path `rel` into a backslash-separated UTF-16 buffer (NO
 /// trailing NUL, NO leading backslash) suitable for `NtCreateFile`'s `OBJECT_ATTRIBUTES` with
-/// `RootDirectory = dir_handle`. Returns `None` if `rel` is drive-absolute, UNC, starts with a
-/// separator, or contains a `..` segment (those fall back to path join). `"."` yields empty `[]`.
+/// `RootDirectory = dir_handle`. Returns `None` if `rel` is drive-qualified, UNC, starts with a
+/// separator, contains `':'` (drive or NTFS stream separator), or contains a `..` segment (those
+/// fall back to path-join validation). `"."` yields empty `[]`.
 pub fn std.sys.win_nt_rel_wide(rel: str) -> Option<Vec<u16>> {
     if rel.len == 0u64 { return .None }
+    if std.text.find_byte_in(rel, 0, rel.len(), ':') < rel.len() { return .None }
     let rel_w: Vec<u16> = std.sys.utf8_to_utf16_nul(rel)
     let n: u64 = if rel_w.len() > 0u64 { rel_w.len() - 1u64 } else { 0u64 }
     if n == 0u64 { return .None }
     if win_u16_is_sep(rel_w[0]) { return .None }
-    if n >= 2u64 && win_u16_is_ascii_alpha(rel_w[0]) && rel_w[1] == 58u16 { return .None }
     let out: Vec<u16> = Vec.with_capacity<u16>(n)
     let ok: bool = loop (i: u64 = 0u64) {
         if i >= n { break true }

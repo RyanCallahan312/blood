@@ -1976,3 +1976,15 @@ test "typed latex reader maps hl mark spans with nesting escaping and raw tex" {
     assert std.text.contains(json, "\"c\":\"there\"")
 }
 
+
+
+test "typed latex reader maps code control spaces and tildes to nbsp" {
+    let native: str = lx_test_ast_native(r#"\texttt{inline\ code} and \texttt{inline~code} and \texttt{inline code}"#, false, false)?
+    assert std.text.contains(native, r#"inline\160code"#)
+    assert std.text.contains(native, r#"inline code"#)
+    let legacy: Document = parse_latex(r#"\texttt{inline\ code}"#)?
+    match legacy.blocks[0] {
+        .Para { runs } => assert std.text.contains(lx_test_text(runs), std.text.from_scalar(0xA0u32)),
+        _ => assert false,
+    }
+}

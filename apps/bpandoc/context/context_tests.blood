@@ -271,3 +271,12 @@ test "ConTeXt writer enforces depth note table and output bounds" {
     assert ctxw_test_render_ok(ctxw_test_notes_doc(4096u64))?
     assert ctxw_test_render_rejects(ctxw_test_notes_doc(4097u64))?
 }
+
+
+test "ConTeXt writer wraps section title with trailing reference width" {
+    let head: str = r####"[Header 1 ("a-longer-heading-about-markdown-conversion-benchmarks-and-performance",[],[]) [Str "A", Space, Str "Longer", Space, Str "Heading", Space, Str "About", Space, Str "Markdown", Space, Str "Conversion", Space, Str "Benchmarks", Space, Str "and", Space, Str "Performance"]]"####
+    let want72: str = "\\startsectionlevel[title={A Longer Heading About Markdown Conversion\nBenchmarks and\nPerformance},reference={a-longer-heading-about-markdown-conversion-benchmarks-and-performance}]\n\n\\stopsectionlevel\n"
+    assert ctxw_test_render(head, false, "auto", 72u64, ContextOptions {})? == want72
+    let want40: str = "\\startsectionlevel[title={A Longer\nHeading About Markdown Conversion\nBenchmarks and\nPerformance},reference={a-longer-heading-about-markdown-conversion-benchmarks-and-performance}]\n\n\\stopsectionlevel\n"
+    assert ctxw_test_render(head, false, "auto", 40u64, ContextOptions {})? == want40
+}

@@ -419,3 +419,22 @@ test "citeproc resolves local CSL metadata on typed routes and rejects it on leg
         assert std.sys.Stdio.Capture.stderr_text()?.contains("custom CSL styles are not supported")
     }
 }
+
+
+test "citeproc CLI preserves citation source order across groups and collapses same authors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td = std.r#test.TempDir.with_prefix("bpandoc-citeproc-order")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let bib = "${root}/order.bib"
+        let md = "${root}/order.md"
+        let entries: str = "@book{kowalski2017, author={Kowalski, Jan}, title={Alpha Book}, year={2017}, publisher={Press}}\n@book{muller2023, author={Muller, Anna}, title={Zeta Book}, year={2023}, publisher={Press}}\n@book{muller2021, author={Muller, Anna}, title={Beta Book}, year={2021}, publisher={Press}}\n@book{adel2020a, author={Adel, Bea}, title={First Same Year}, year={2020}, publisher={Press}}\n@book{adel2020b, author={Adel, Bea}, title={Second Same Year}, year={2020}, publisher={Press}}\n"
+        std.sys.write_text(bib, entries)?
+        let body: str = "First [@muller2023].\n\nThen [@kowalski2017; @muller2023].\n\nGroup [@adel2020a; @kowalski2017; @adel2020b].\n\nLoc [@muller2023, p. 4; @muller2021].\n\nSup [see @adel2020a; -@adel2020b].\n\nNar @muller2023 [@kowalski2017; @muller2021].\n"
+        std.sys.write_text(md, body)?
+        assert cp_test_exec(["-C", "--bibliography=${bib}", "-f", "markdown", "-t", "plain", md.clone()]) == 0
+        let want: str = "First (Muller 2023).\n\nThen (Kowalski 2017; Muller 2023).\n\nGroup (Adel 2020a, 2020b; Kowalski 2017).\n\nLoc (Muller 2023, 4; 2021).\n\nSup (see Adel 2020a, 2020b).\n\nNar Muller (2023, 2021; Kowalski 2017).\n\nAdel, Bea. 2020a. First Same Year. Press.\n\nAdel, Bea. 2020b. Second Same Year. Press.\n\nKowalski, Jan. 2017. Alpha Book. Press.\n\nMuller, Anna. 2021. Beta Book. Press.\n\nMuller, Anna. 2023. Zeta Book. Press.\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == want
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}

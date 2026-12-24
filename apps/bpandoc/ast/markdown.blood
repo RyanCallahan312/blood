@@ -3491,10 +3491,10 @@ priv fn am_render_div_block(
         }
         return AmBlockOut { bytes: inner, raw: false, kind: AM_BLOCK_NORMAL }
     }
+    if am_div_is_sourcecode_wrapper(arena, attr, am_copy_blocks(blocks)) {
+        return am_render_block_out(arena, blocks[0], work_cfg, depth + 1u64, mut notes, mut refs, mut used)?
+    }
     if am_cm_family(work_cfg.dialect) {
-        if am_div_is_sourcecode_wrapper(arena, attr, am_copy_blocks(blocks)) {
-            return am_render_block_out(arena, blocks[0], work_cfg, depth + 1u64, mut notes, mut refs, mut used)?
-        }
         if work_cfg.cm.alerts {
             let alert_kind: Option<str> = am_alert_kind(arena, attr, am_copy_blocks(blocks))
             match alert_kind {
@@ -3854,11 +3854,7 @@ priv fn am_raw_block_family_content(
 
 priv fn am_div_is_sourcecode_wrapper(arena: AstArena, attr: AstAttr, blocks: Vec<AstBlockId>) -> bool {
     if blocks.len() != 1u64 { return false }
-    let has_sc: bool = false
-    for i in 0..attr.classes.len() {
-        if attr.classes[i] == "sourceCode" { has_sc = true }
-    }
-    if !has_sc { return false }
+    if attr.classes.len() == 0u64 || attr.classes[0] != "sourceCode" { return false }
     let arena_blocks: [AstBlock] = arena.blocks.view_of()
     let bid: AstBlockId = blocks[0]
     if bid.index >= arena_blocks.len() { return false }

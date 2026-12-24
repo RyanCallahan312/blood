@@ -1777,15 +1777,26 @@ priv fn ctxw_header_open_with_cmd(
     ctxw_lit(mut ctx, mut out, cmd)?
     ctxw_lit(mut ctx, mut out, "[title={")?
     let start_col: u64 = std.text.str_width(out)
+    let label: str = if attr.id.len() > 0u64 { ctxw_to_label(mut ctx, attr.id)? } else { "" }
+    let mut_tail: str = "}"
+    if attr.id.len() > 0u64 {
+        mut_tail.push(",reference={")
+        mut_tail.push(label)
+        mut_tail.push("}")
+    }
+    if ctxw_has_class(attr, "unnumbered") {
+        mut_tail.push(",number=no,incrementnumber=no")
+    }
+    mut_tail.push("]")
+    let suffix_width: u64 = std.text.str_width(mut_tail)
     let evs: Vec<CtxwEv> = Vec.new<CtxwEv>()
     ctxw_inline_events(mut ctx, mut evs, arena, inlines, indent, depth + 1u64)?
-    let title_rendered: str = ctxw_render_events(mut ctx, evs.view_of(), start_col)?
+    let title_rendered: str = ctxw_render_events_suffix(mut ctx, evs.view_of(), start_col, suffix_width)?
     out.push(title_rendered)
     ctxw_lit(mut ctx, mut out, "}")?
     if attr.id.len() > 0u64 {
         ctxw_lit(mut ctx, mut out, ",reference={")?
-        let lbl: str = ctxw_to_label(mut ctx, attr.id)?
-        out.push(lbl)
+        out.push(label)
         ctxw_lit(mut ctx, mut out, "}")?
     }
     if ctxw_has_class(attr, "unnumbered") {
@@ -1820,15 +1831,26 @@ priv fn ctxw_header_single_with_cmd(
     ctxw_lit(mut ctx, mut out, cmd)?
     ctxw_lit(mut ctx, mut out, "[title={")?
     let start_col: u64 = std.text.str_width(out)
+    let label: str = if attr.id.len() > 0u64 { ctxw_to_label(mut ctx, attr.id)? } else { "" }
+    let mut_tail: str = "}"
+    if attr.id.len() > 0u64 {
+        mut_tail.push(",reference={")
+        mut_tail.push(label)
+        mut_tail.push("}")
+    }
+    if ctxw_has_class(attr, "unnumbered") {
+        mut_tail.push(",number=no,incrementnumber=no")
+    }
+    mut_tail.push("]")
+    let suffix_width: u64 = std.text.str_width(mut_tail)
     let evs: Vec<CtxwEv> = Vec.new<CtxwEv>()
     ctxw_inline_events(mut ctx, mut evs, arena, inlines, indent, depth + 1u64)?
-    let title_rendered: str = ctxw_render_events(mut ctx, evs.view_of(), start_col)?
+    let title_rendered: str = ctxw_render_events_suffix(mut ctx, evs.view_of(), start_col, suffix_width)?
     out.push(title_rendered)
     ctxw_lit(mut ctx, mut out, "}")?
     if attr.id.len() > 0u64 {
         ctxw_lit(mut ctx, mut out, ",reference={")?
-        let lbl: str = ctxw_to_label(mut ctx, attr.id)?
-        out.push(lbl)
+        out.push(label)
         ctxw_lit(mut ctx, mut out, "}")?
     }
     if ctxw_has_class(attr, "unnumbered") {

@@ -1829,3 +1829,17 @@ test "html ast reader reads head meta lang duplicate title and body title markup
     let templ_meta: AstDocument = parse_html_ast("<head><template><meta name=\"x\" content=\"y\"></template></head><p>z</p>")?
     assert html_test_meta_keys(templ_meta) == "x" && html_test_meta_text(templ_meta, "x") == "y"
 }
+
+
+test "html reader to markdown unwraps sourceCode div around highlighted code block" {
+    let src: str = r##"<div class="sourceCode" id="cb1"><pre class="sourceCode python"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">print</span>(<span class="dv">1</span>)</span></code></pre></div>"##
+    let ast: AstDocument = parse_html_ast(src)?
+    let out: Vec<u8> = render_ast_markdown(ast, false, "auto", 72u64)?
+    let md: str = std.text.from_utf8_slice(out.view_of()) ?? ""
+    assert md == "``` {.sourceCode .python}\nprint(1)\n```\n"
+    let src2: str = r##"<div class="foo sourceCode" id="cb2"><pre class="sourceCode python"><code class="sourceCode python">x = 1</code></pre></div>"##
+    let ast2: AstDocument = parse_html_ast(src2)?
+    let out2: Vec<u8> = render_ast_markdown(ast2, false, "auto", 72u64)?
+    let md2: str = std.text.from_utf8_slice(out2.view_of()) ?? ""
+    assert md2 == "::: {#cb2 .foo .sourceCode}\n``` {.sourceCode .python}\nx = 1\n```\n:::\n"
+}

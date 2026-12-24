@@ -2598,11 +2598,21 @@ priv fn lx_code_text(src: str, start: u64, end: u64) -> str {
     let i: u64 = start
     while i < end {
         let b: u8 = lx_byte(src, i)
+        if b == '~' {
+            out.push_str(lx_inline_nbsp())
+            i += 1
+            continue
+        }
         if b == '\\' {
             if i + 1 < end {
                 let nb: u8 = lx_byte(src, i + 1)
+                if nb == ' ' {
+                    out.push_str(lx_inline_nbsp())
+                    i += 2
+                    continue
+                }
                 if nb == '#' || nb == '$' || nb == '%' || nb == '&' || nb == '_'
-                    || nb == '{' || nb == '}' || nb == ' ' {
+                    || nb == '{' || nb == '}' {
                     out.push_byte(nb)
                     i += 2
                     continue

@@ -2708,7 +2708,7 @@ priv fn ca_sort_entry_order(mut budget: CaBudget, entries: [CaEntry], doc_lang: 
     ca_charge_scan(mut budget, work)?
     let keys: Vec<CaEntrySortKey> = Vec.with_capacity<CaEntrySortKey>(n)
     for i in 0..n {
-        let ar: str = ca_author_sort_key(entries[i])
+        let ar: str = ca_disambig_key(entries[i])
         let ak: str = ca_collation_key_reserved(ar, opts)
         let yr: str = ca_lower(ca_date_year_base(entries[i].date))
         let tr: str = ca_trim(ca_display_raw(entries[i].title, entries[i].from_bibtex))
@@ -2956,98 +2956,6 @@ priv fn ca_warn_missing(mut r: CaRender, key: str) {
     r.warnings.push(msg)
 }
 
-priv fn ca_rank_of(rank_index: Map<str, u64>, key: str, fallback: u64) -> u64 {
-    match rank_index.lookup_str(key) {
-        Option.Some(i) => i,
-        Option.None => 1000000u64 + fallback,
-    }
-}
-
-priv fn ca_merge_sort_rank_order(
-    move order: Vec<u64>,
-    move scratch: Vec<u64>,
-    keys: [u64],
-    mut budget: CaBudget,
-) -> Vec<u64> fails { Fault } {
-    let n: u64 = order.len()
-    let width: u64 = 1u64
-    while width < n {
-        let left: u64 = 0u64
-        while left < n {
-            let mid: u64 = if left + width < n { left + width } else { n }
-            let right: u64 = if left + 2u64 * width < n { left + 2u64 * width } else { n }
-            if mid >= right {
-                let q: u64 = left
-                while q < right {
-                    scratch[q] = order[q]
-                    q += 1u64
-                }
-            } else {
-                let i: u64 = left
-                let j: u64 = mid
-                let k: u64 = left
-                while i < mid && j < right {
-                    ca_charge_scan(mut budget, 4u64)?
-                    if keys[order[j]] < keys[order[i]] {
-                        scratch[k] = order[j]
-                        j += 1u64
-                    } else {
-                        scratch[k] = order[i]
-                        i += 1u64
-                    }
-                    k += 1u64
-                }
-                while i < mid {
-                    scratch[k] = order[i]
-                    i += 1u64
-                    k += 1u64
-                }
-                while j < right {
-                    scratch[k] = order[j]
-                    j += 1u64
-                    k += 1u64
-                }
-            }
-            left += 2u64 * width
-        }
-        let c: u64 = 0u64
-        while c < n {
-            order[c] = scratch[c]
-            c += 1u64
-        }
-        width = width * 2u64
-    }
-    order
-}
-
-priv fn ca_sort_cites_by_rank(
-    cites: Vec<AstCitation>,
-    rank_index: Map<str, u64>,
-    mut budget: CaBudget,
-) -> Vec<AstCitation> fails { Fault } {
-    let n: u64 = cites.len()
-    let scratch_start: u64 = budget.scratch
-    let vec_bytes: u64 = ca_sat_add(ca_sat_mul(n, 24u64), 48u64)
-    ca_charge_scratch(mut budget, vec_bytes)?
-    ca_charge_scan(mut budget, ca_sat_add(1u64, n / 4u64))?
-    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
-    let keys: Vec<u64> = Vec.with_capacity<u64>(n)
-    let scratch: Vec<u64> = Vec.with_capacity<u64>(n)
-    for i in 0..n {
-        idx.push(i)
-        keys.push(ca_rank_of(rank_index, cites[i].id, i))
-        scratch.push(0u64)
-    }
-    let sorted_idx: Vec<u64> = ca_merge_sort_rank_order(move idx, move scratch, keys.view_of(), mut budget)?
-    let out_bytes: u64 = ca_sat_add(ca_sat_mul(n, 32u64), 16u64)
-    ca_charge_scratch(mut budget, out_bytes)?
-    let out: Vec<AstCitation> = Vec.with_capacity<AstCitation>(n)
-    for i in 0..n { out.push(cites[sorted_idx[i]].clone()) }
-    let used: u64 = if scratch_start > budget.scratch { scratch_start - budget.scratch } else { 0u64 }
-    ca_refund_scratch(mut budget, used)
-    out
-}
-
 priv fn ca_citation_lead_ids(mut arena: AstArena, entry: CaEntry, doc_lang: str) -> Vec<AstInlineId> fails { Fault } {
     let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
     let has_names: bool = entry.names.len() > 0u64 || entry.editors.len() > 0u64
@@ -3241,34 +3149,55 @@ priv fn ca_build_linked_core(
     out
 }
 
-priv fn ca_render_normal_group(
-    mut arena: AstArena,
-    citations: Vec<AstCitation>,
-    mut r: CaRender,
-    narrative_lead: bool,
-    depth: u64,
-) -> Vec<AstInlineId> fails { Fault } {
-    if depth > CITEPROC_MAX_DEPTH { fail Fault.Format }
-    let sorted: Vec<AstCitation> = ca_sort_cites_by_rank(citations, r.rank_index, mut r.budget)?
-    let map_bytes: u64 = ca_sat_add(ca_sat_mul(sorted.len(), 64u64), 64u64)
-    ca_charge(mut r.budget, ca_sat_add(1u64, map_bytes / 16u64), map_bytes, 0u64, 0u64)?
+priv struct CaCiteOrder {
+    priv ordered: Vec<u64>
+    priv first: Vec<bool>
+    priv group_loc: Vec<bool>
+}
+
+priv fn ca_citation_locator_flags(arena: AstArena, cite: AstCitation) -> (bool, bool) fails { Fault } {
+    let raw: str = ca_norm_text_spaces(ca_trim(ca_ids_plain(arena, cite.suffix.view_of(), 0u64)?))
+    let mut_body: str = raw
+    if mut_body.len > 0u64 && mut_body.byte(0) == ',' {
+        mut_body = ca_trim(mut_body[1u64..mut_body.len].clone())
+    }
+    if mut_body.len == 0u64 { return (false, false) }
+    let loc: CaLocator = ca_split_locator(mut_body)
+    if loc.has_locator { return (true, false) }
+    (false, true)
+}
+
+priv fn ca_order_citations(
+    arena: AstArena,
+    citations: [AstCitation],
+    entries: [CaEntry],
+    entry_index: Map<str, u64>,
+) -> CaCiteOrder fails { Fault } {
     let group_members: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
-    let group_keys: Vec<str> = Vec.new<str>()
-    let group_index: Map<str, u64> = Map.with_capacity<str, u64>(sorted.len())
-    for ci in 0..sorted.len() {
-        let c: AstCitation = sorted[ci].clone()
+    let group_loc: Vec<bool> = Vec.new<bool>()
+    let group_index: Map<str, u64> = Map.with_capacity<str, u64>(citations.len())
+    for ci in 0..citations.len() {
+        let c: AstCitation = citations[ci]
+        let flags: (bool, bool) = ca_citation_locator_flags(arena, c)?
+        let has_loc: bool = flags.0
+        let nonloc_suffix: bool = flags.1
         let mut_has_key: bool = false
         let mut_key: str = ""
-        let mut_mode: bool = c.mode is AstCitationMode.NormalCitation || c.mode is AstCitationMode.SuppressAuthor
-        if mut_mode {
-            match r.entry_index.lookup_str(c.id) {
-                Option.Some(ei) => {
-                    if ei >= r.entries.len() { fail Fault.Format }
-                    mut_key = ca_author_key_for_entry(r.entries[ei])
-                    mut_has_key = true
-                },
-                Option.None => {},
-            }
+        match entry_index.lookup_str(c.id) {
+            Option.Some(ei) => {
+                if ei >= entries.len() { fail Fault.Format }
+                mut_key = ca_author_key_for_entry(entries[ei])
+                mut_has_key = true
+            },
+            Option.None => {},
+        }
+        if nonloc_suffix {
+            let members: Vec<u64> = Vec.with_capacity<u64>(1u64)
+            members.push(ci)
+            group_members.push(members)
+            group_loc.push(has_loc)
+            group_index.clear()
+            continue
         }
         let can_attach: bool = mut_has_key && c.prefix.len() == 0u64
         let mut_gi: Option<u64> = Option.None
@@ -3281,74 +3210,79 @@ priv fn ca_render_normal_group(
         match mut_gi {
             Option.Some(gi) => {
                 group_members[gi].push(ci)
+                if has_loc { group_loc[gi] = true }
             },
             Option.None => {
                 let members: Vec<u64> = Vec.with_capacity<u64>(1u64)
                 members.push(ci)
                 let new_gi: u64 = group_members.len()
                 group_members.push(members)
+                group_loc.push(has_loc)
                 if mut_has_key {
-                    match group_index.lookup_str(mut_key) {
-                        Option.None => group_index.insert(mut_key.clone(), new_gi),
-                        Option.Some(_) => {},
-                    }
-                    group_keys.push(mut_key)
-                } else {
-                    group_keys.push("__separate_${ci}")
+                    group_index.insert(mut_key.clone(), new_gi)
                 }
             },
         }
     }
-    let ordered: Vec<u64> = Vec.with_capacity<u64>(sorted.len())
-    let omit_flags: Vec<bool> = Vec.with_capacity<bool>(sorted.len())
+    let ordered: Vec<u64> = Vec.new<u64>()
+    let first: Vec<bool> = Vec.new<bool>()
+    let ordered_loc: Vec<bool> = Vec.new<bool>()
     for gi in 0..group_members.len() {
+        let gl: bool = group_loc[gi]
         for mi in 0..group_members[gi].len() {
             ordered.push(group_members[gi][mi])
-            omit_flags.push(mi > 0u64)
+            first.push(mi == 0u64)
+            ordered_loc.push(gl)
         }
     }
+    CaCiteOrder { ordered, first, group_loc: ordered_loc }
+}
+
+priv fn ca_render_citation_body(
+    mut arena: AstArena,
+    citations: [AstCitation],
+    order: CaCiteOrder,
+    mut r: CaRender,
+    narrative_first: bool,
+) -> Vec<AstInlineId> fails { Fault } {
     let inside: Vec<AstInlineId> = Vec.new<AstInlineId>()
-    let prev_prefix_empty: bool = true
-    for pos in 0..ordered.len() {
-        let ci: u64 = ordered[pos]
-        let cite: AstCitation = sorted[ci].clone()
+    for pos in 0..order.ordered.len() {
+        let ci: u64 = order.ordered[pos]
+        let cite: AstCitation = citations[ci].clone()
         let key: str = cite.id.clone()
-        let idx_opt: Option<u64> = r.entry_index.lookup_str(key)
-        let mut_omit: bool = omit_flags[pos]
-        match idx_opt {
+        let is_first: bool = order.first[pos]
+        let group_loc: bool = order.group_loc[pos]
+        if pos > 0u64 {
+            if !is_first && !group_loc {
+                ca_push_str(mut arena, mut inside, ",")
+            } else {
+                ca_push_str(mut arena, mut inside, ";")
+            }
+            ca_push_space(mut arena, mut inside)
+        }
+        let skip_prefix: bool = narrative_first && ci == 0u64
+        if !skip_prefix && cite.prefix.len() > 0u64 {
+            for pk in 0..cite.prefix.len() {
+                let pid: AstInlineId = cite.prefix[pk]
+                inside.push(pid)
+            }
+            ca_push_space(mut arena, mut inside)
+        }
+        match r.entry_index.lookup_str(key) {
             Option.Some(ei) => {
                 if ei >= r.entries.len() { fail Fault.Format }
                 let en: CaEntry = r.entries[ei].clone()
-                if pos > 0u64 {
-                    if mut_omit && prev_prefix_empty {
-                        ca_push_str(mut arena, mut inside, ",")
-                        ca_push_space(mut arena, mut inside)
-                    } else {
-                        ca_push_str(mut arena, mut inside, ";")
-                        ca_push_space(mut arena, mut inside)
-                    }
+                let mut_suppress: bool = cite.mode is .SuppressAuthor
+                let mut_omit: bool = !is_first
+                if narrative_first && ci == 0u64 {
+                    mut_suppress = true
+                    mut_omit = false
                 }
-                if cite.prefix.len() > 0u64 {
-                    for pk in 0..cite.prefix.len() {
-                        let pid: AstInlineId = cite.prefix[pk]
-                        inside.push(pid)
-                    }
-                    ca_push_space(mut arena, mut inside)
-                }
-                let suppress: bool = cite.mode is .SuppressAuthor
-                let core: Vec<AstInlineId> = ca_build_linked_core(mut arena, en, suppress, mut_omit, cite, mut r, narrative_lead)?
+                let core: Vec<AstInlineId> = ca_build_linked_core(mut arena, en, mut_suppress, mut_omit, cite, mut r, narrative_first)?
                 ca_extend_ids(mut inside, core)
             },
             Option.None => {
                 ca_warn_missing(mut r, key)
-                if pos > 0u64 {
-                    ca_push_str(mut arena, mut inside, ";")
-                    ca_push_space(mut arena, mut inside)
-                }
-                if cite.prefix.len() > 0u64 {
-                    for pk in 0..cite.prefix.len() { inside.push(cite.prefix[pk]) }
-                    ca_push_space(mut arena, mut inside)
-                }
                 let mkids: Vec<AstInlineId> = Vec.new<AstInlineId>()
                 ca_push_text(mut arena, mut mkids, "${key}?")
                 let sid = ast_push_inline(mut arena, move AstInline.Strong { inlines: mkids })
@@ -3377,9 +3311,21 @@ priv fn ca_render_normal_group(
                 }
             },
         }
-        prev_prefix_empty = cite.prefix.len() == 0u64
     }
-    let _ = prev_prefix_empty
+    inside
+}
+
+priv fn ca_render_normal_group(
+    mut arena: AstArena,
+    citations: Vec<AstCitation>,
+    mut r: CaRender,
+    depth: u64,
+) -> Vec<AstInlineId> fails { Fault } {
+    if depth > CITEPROC_MAX_DEPTH { fail Fault.Format }
+    let map_bytes: u64 = ca_sat_add(ca_sat_mul(citations.len(), 64u64), 64u64)
+    ca_charge(mut r.budget, ca_sat_add(1u64, map_bytes / 16u64), map_bytes, 0u64, 0u64)?
+    let order: CaCiteOrder = ca_order_citations(arena, citations.view_of(), r.entries.view_of(), r.entry_index)?
+    let inside: Vec<AstInlineId> = ca_render_citation_body(mut arena, citations.view_of(), order, mut r, false)?
     let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
     ca_push_str(mut arena, mut out, "(")
     ca_extend_ids(mut out, inside)
@@ -3500,53 +3446,20 @@ priv fn ca_render_cite(
         }
     }
     if citations.len() > 1u64 && first.mode is .AuthorInText && first_opt is .Some(_) {
-        // narrative author outside; first citation year inside group without author
         let ei = first_opt ?? 0u64
         let en: CaEntry = r.entries[ei].clone()
-        let sorted: Vec<AstCitation> = ca_sort_cites_by_rank(citations, r.rank_index, mut r.budget)?
         let out: Vec<AstInlineId> = Vec.new<AstInlineId>()
         let lead: Vec<AstInlineId> = ca_citation_lead_ids(mut arena, en, r.doc_lang)?
         ca_extend_ids(mut out, lead)
         ca_push_space(mut arena, mut out)
-        // Build group with first citation suppressed author
-        let inside: Vec<AstInlineId> = Vec.new<AstInlineId>()
-        let prev_author: str = ""
-        for ci in 0..sorted.len() {
-            let cite: AstCitation = sorted[ci].clone()
-            let key: str = cite.id.clone()
-            if ci > 0u64 {
-                ca_push_str(mut arena, mut inside, ";")
-                ca_push_space(mut arena, mut inside)
-            }
-            match r.entry_index.lookup_str(key) {
-                Option.Some(sei) => {
-                    let se: CaEntry = r.entries[sei].clone()
-                    if cite.prefix.len() > 0u64 {
-                        for pk in 0..cite.prefix.len() { inside.push(cite.prefix[pk]) }
-                        ca_push_space(mut arena, mut inside)
-                    }
-                    let suppress: bool = cite.mode is .SuppressAuthor || ci == 0u64 || ca_author_key_for_entry(se) == prev_author;
-                    let core: Vec<AstInlineId> = ca_build_linked_core(mut arena, se, suppress, false, cite, mut r, true)?
-                    ca_extend_ids(mut inside, core)
-                },
-                Option.None => {
-                    ca_warn_missing(mut r, key)
-                    let mkids: Vec<AstInlineId> = Vec.new<AstInlineId>()
-                    ca_push_text(mut arena, mut mkids, "${key}?")
-                    let sid = ast_push_inline(mut arena, move AstInline.Strong { inlines: mkids })
-                    let mcore: Vec<AstInlineId> = Vec.new<AstInlineId>()
-                    mcore.push(sid)
-                    let linked: Vec<AstInlineId> = ca_maybe_link(mut arena, mcore, key, r.link)
-                    ca_extend_ids(mut inside, linked)
-                },
-            }
-        }
+        let order: CaCiteOrder = ca_order_citations(arena, citations.view_of(), r.entries.view_of(), r.entry_index)?
+        let inside: Vec<AstInlineId> = ca_render_citation_body(mut arena, citations.view_of(), order, mut r, true)?
         ca_push_str(mut arena, mut out, "(")
         ca_extend_ids(mut out, inside)
         ca_push_str(mut arena, mut out, ")")
         return out
     }
-    ca_render_normal_group(mut arena, citations, mut r, false, depth)?
+    ca_render_normal_group(mut arena, citations, mut r, depth)?
 }
 
 // ---- Bibliography rendering -------------------------------------------------

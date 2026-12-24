@@ -591,7 +591,7 @@ test "tui_pump returns ScanDone when scan finished before entry, stays idle afte
         // 1. Scan already finished before `tui_pump` starts: returns `ScanDone` immediately without
         // painting the stale tree or consuming queued delete input against it.
         let prog: SlowProgress = SlowProgress.new(1u64, 0u64, SLOW_SCAN_INTERVAL_NS, true)
-        let del_prog: DeleteProgress = DeleteProgress.new()
+        let del_prog: DeleteProgress = delete_progress_new()
         SlowProgress.restart(mut prog, 100u64)
         SlowProgress.finish(prog)
         assert SlowProgress.is_finished(prog)
@@ -654,8 +654,8 @@ test "tui_pump returns ScanDone when scan finished before entry, stays idle afte
         close_scripted_port(move p5)
 
         // 5. Pre-finished delete returns `DeleteDone` immediately without painting or reading.
-        DeleteProgress.restart(mut del_prog, 1u64, 64u64, 400u64)
-        DeleteProgress.finish(del_prog)
+        delete_progress_restart(mut del_prog, 1u64, 64u64, 400u64)
+        delete_progress_finish(del_prog)
         let log6 = pump_log()
         let (p6, stop6) = tui_pump<ScriptedScanPort>(mk_scripted_port(["q"], 99u64, .None, log6), mut ui, mut st, mut tree, stats, prog, root, del_prog, PumpMode.Deleting)
         close_scripted_port(move p6)
@@ -663,7 +663,7 @@ test "tui_pump returns ScanDone when scan finished before entry, stays idle afte
         std.sync.Shared.release_mutex<PumpLog>(move log6)
         assert stop6 == UiStop.DeleteDone && seen6.frames == 0u64 && seen6.reads == 0u64
 
-        DeleteProgress.close(move del_prog)
+        delete_progress_close(move del_prog)
         SlowProgress.close(move prog)
         let seen5: PumpLog = read_pump_log(log5)
         std.sync.Shared.release_mutex<PumpLog>(move log5)
@@ -920,28 +920,24 @@ test "run_tui_with clears ConfirmDelete opened during r rescan before y hits reu
     }
 }
 
-priv fn format_delete_progress(snap: DeleteSnapshot, si: bool, bar_width: u64, max_name: u64) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
-    if snap.cancelling {
-        out.push_str("Stopping delete of '")
-        push_clipped_name(mut out, snap.name, max_name)
-        out.push_str("'...")
-        return bytes_to_str_lossy(out, 0u64, out.len())
-    }
-    let milli: u64 = delete_progress_milli(snap.deleted_items, snap.total_items, snap.deleted_bytes, snap.total_bytes)
-    out.push_str("Deleting ")
-    push_clipped_name(mut out, snap.name, max_name)
-    out.push_str("  ")
-    if bar_width > 0u64 {
-        push_bar(mut out, milli, bar_width)
-        out.push_byte(' ')
-    }
-    push_delete_counters(mut out, snap, milli, si)
-    if snap.current_path.len > 0u64 {
-        out.push_str("  · ")
-        push_human_str(snap.current_path, mut out)
-    }
-    bytes_to_str_lossy(out, 0u64, out.len())
+priv fn render_delete_footer(
+    t: Tree,
+    stats: ScanStats,
+    move snap: DeleteSnapshot,
+    si: bool,
+    cols: u64,
+) -> str {
+    let st: BrowserState = BrowserState.new(
+        BrowserOpts { apparent: false, si, read_only: false, imported: false },
+    )
+    st.set_terminal(cols, 8u64)
+    st.delete_snap = .Some(move snap)
+    st.refresh(t)
+    let g: terminal.Grid = terminal.new_grid(cols, 8u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    paint_browser(mut g, t, st, stats, mut scratch)
+    let rows: Vec<str> = grid_rows(g)
+    rows[7u64].clone()
 }
 
 test "delete progress formatting handles 0%, mid-progress, 100%, total == 0, clamping, and rendering" {
@@ -955,44 +951,6 @@ test "delete progress formatting handles 0%, mid-progress, 100%, total == 0, cla
     assert delete_progress_milli(0u64, 0u64, 500u64, 1000u64) == 500u64
     assert delete_progress_milli(std.u64.MAX, std.u64.MAX, 0u64, 0u64) == 1000u64
 
-    let s0: DeleteSnapshot = DeleteSnapshot.initial("pnpm-store", 400u64, 2048u64, 0u64)
-    let f0: str = format_delete_progress(s0, false, 8u64, 20u64)
-    assert f0.contains("Deleting pnpm-store") && f0.contains("0.0%") && f0.contains("0/400") && f0.contains("0 B/2.0 KiB")
-
-    let smid: DeleteSnapshot = DeleteSnapshot {
-        name: "pnpm-store", deleted_items: 200u64, total_items: 400u64,
-        deleted_bytes: 1000u64, total_bytes: 2000u64, errors: 2u64, queued: 1u64,
-        current_path: "pnpm-store/a\nb.bin", cancelling: false,
-    }
-    let fmid: str = format_delete_progress(smid, true, 8u64, 20u64)
-    assert fmid.contains("50.0%") && fmid.contains("200/400") && fmid.contains("1.0 KB/2.0 KB")
-    assert fmid.contains("████") && fmid.contains("!2 err") && fmid.contains("+1 queued")
-    assert fmid.contains("pnpm-store/a\\nb.bin")
-
-    let s100: DeleteSnapshot = DeleteSnapshot {
-        name: "very-long-directory-name-exceeding-limit", deleted_items: 10u64, total_items: 10u64,
-        deleted_bytes: 1024u64, total_bytes: 1024u64, errors: 0u64, queued: 0u64,
-        current_path: "", cancelling: false,
-    }
-    let f100: str = format_delete_progress(s100, false, 4u64, 12u64)
-    assert f100.contains("100.0%") && f100.contains("10/10") && f100.contains("████") && f100.contains("…")
-
-    let szero: DeleteSnapshot = DeleteSnapshot.initial("empty", 0u64, 0u64, 0u64)
-    let fzero: str = format_delete_progress(szero, false, 4u64, 20u64)
-    assert fzero.contains("0.0%") && fzero.contains("0/0") && fzero.contains("0 B/0 B")
-
-    let scancel: DeleteSnapshot = DeleteSnapshot {
-        name: "cache", deleted_items: 1u64, total_items: 5u64,
-        deleted_bytes: 0u64, total_bytes: 0u64, errors: 0u64, queued: 0u64,
-        current_path: "", cancelling: true,
-    }
-    assert format_delete_progress(scancel, false, 4u64, 20u64).contains("Stopping delete of 'cache'")
-
-    assert format_delete_error_status("x", 0u64, 1u64, "errno 13 (EACCES)") == "delete failed: errno 13 (EACCES)"
-    assert format_delete_error_status("x", 3u64, 1u64, "errno 13 (EACCES)").contains("1 error, 3 removed")
-    assert format_delete_error_status("x", 4u64, 2u64, "errno 13 (EACCES)").contains("2 errors, 4 removed")
-
-    // Headless `paint_browser` paints header badge, row tags, footer bar, and quit modal without ATTR_REVERSE.
     let t: Tree = Tree.new("/demo", "/demo", 0u64, 0u64, 0u64, 0i64)
     let nb: std.bytes.Bytes = std.bytes.Bytes.new()
     let es: Vec<RawEntry> = [
@@ -1008,7 +966,46 @@ test "delete progress formatting handles 0%, mid-progress, 100%, total == 0, cla
     let cache_id: NodeId = find_child(t, ROOT_ID, "cache") ?? ROOT_ID
     let old_id: NodeId = find_child(t, ROOT_ID, "old.log") ?? ROOT_ID
     let inner_id: NodeId = find_child(t, parent_id, "inner.bin") ?? ROOT_ID
+    let stats: ScanStats = tree_stats(t)
 
+    let f0: str = render_delete_footer(
+        t, stats, delete_snapshot_initial("pnpm-store", 400u64, 2048u64, 0u64), false, 140u64,
+    )
+    assert f0.contains("Deleting pnpm-store") && f0.contains("0.0%")
+    assert f0.contains("0/400") && f0.contains("0 B/2.0 KiB")
+
+    let fmid: str = render_delete_footer(t, stats, DeleteSnapshot {
+        name: "pnpm-store", deleted_items: 200u64, total_items: 400u64,
+        deleted_bytes: 1000u64, total_bytes: 2000u64, errors: 2u64, queued: 1u64,
+        current_path: "pnpm-store/a\nb.bin",
+    }, true, 160u64)
+    assert fmid.contains("50.0%") && fmid.contains("200/400") && fmid.contains("1.0 KB/2.0 KB")
+    assert fmid.contains("█████") && fmid.contains("!2 err") && fmid.contains("+1 queued")
+    assert fmid.contains("pnpm-store/a\\nb.bin")
+
+    let f100: str = render_delete_footer(t, stats, DeleteSnapshot {
+        name: "very-long-directory-name-exceeding-limit", deleted_items: 10u64, total_items: 10u64,
+        deleted_bytes: 1024u64, total_bytes: 1024u64, errors: 0u64, queued: 0u64,
+        current_path: "",
+    }, false, 140u64)
+    assert f100.contains("100.0%") && f100.contains("10/10")
+    assert f100.contains("██████████") && f100.contains("…")
+
+    let fzero: str = render_delete_footer(
+        t, stats, delete_snapshot_initial("empty", 0u64, 0u64, 0u64), false, 140u64,
+    )
+    assert fzero.contains("0.0%") && fzero.contains("0/0") && fzero.contains("0 B/0 B")
+
+    assert format_delete_error_status("x", 0u64, 1u64, "errno 13 (EACCES)") == "delete failed: errno 13 (EACCES)"
+    assert format_delete_error_status("x", 3u64, 1u64, "errno 13 (EACCES)").contains("1 error, 3 removed")
+    assert format_delete_error_status("x", 4u64, 2u64, "errno 13 (EACCES)").contains("2 errors, 4 removed")
+
+    // Headless `paint_browser` paints header badge, row tags, footer bar, and quit modal without ATTR_REVERSE.
+    let smid: DeleteSnapshot = DeleteSnapshot {
+        name: "pnpm-store", deleted_items: 200u64, total_items: 400u64,
+        deleted_bytes: 1000u64, total_bytes: 2000u64, errors: 2u64, queued: 1u64,
+        current_path: "pnpm-store/a\nb.bin",
+    }
     let st: BrowserState = BrowserState.new(BrowserOpts { apparent: false, si: false, read_only: false, imported: false })
     st.set_terminal(120u64, 16u64)
     st.deleting_target = .Some(cache_id)
@@ -1018,7 +1015,6 @@ test "delete progress formatting handles 0%, mid-progress, 100%, total == 0, cla
 
     let g: terminal.Grid = terminal.new_grid(120u64, 16u64)
     let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    let stats: ScanStats = tree_stats(t)
     paint_browser(mut g, t, st, stats, mut scratch)
     for idx in 0..(120u64 * 16u64) {
         assert !terminal.attr_has(terminal.unpack_attr(g.next_a[idx]), terminal.ATTR_REVERSE)
@@ -1473,9 +1469,9 @@ test "background TUI delete streams live progress, stays interactive, queues dis
         write_n(join_host_path(cdir, "c3.bin"), 1024u64)?
         let (ctree, csc) = scan_at(root, ScanOpts.default()); csc.scan_all(mut ctree)
         let cid: NodeId = find_child(ctree, ROOT_ID, "cancel_dir") ?? ROOT_ID
-        let spec: DeleteSpec = match DeleteSpec.from_tree(ctree, cid, false) { .Ok(s) => s, .Err(_) => { assert false; return } }
-        let dprog: DeleteProgress = DeleteProgress.new()
-        DeleteProgress.restart(mut dprog, spec.total_items, spec.total_bytes, std.perf.now_ns())
+        let spec: DeleteSpec = match delete_spec_from_tree(ctree, cid, false) { .Ok(s) => s, .Err(_) => { assert false; return } }
+        let dprog: DeleteProgress = delete_progress_new()
+        delete_progress_restart(mut dprog, spec.total_items, spec.total_bytes, std.perf.now_ns())
         let cgate = mk_delete_gate()
         let chook = GateOnNthBinHook { pause_at: 1u64, gate: cgate.share() }
         let cout: DeleteOutcome = scope {
@@ -1483,14 +1479,14 @@ test "background TUI delete streams live progress, stays interactive, queues dis
                 execute_delete_with_progress<GateOnNthBinHook>(spec, dprog, chook)
             }
             std.sync.Shared.with<DeleteGate, ()>(cgate, |g: DeleteGate| { let _ = g.reached.wait_timeout(5_000_000_000u64) })
-            DeleteProgress.cancel(dprog)
+            delete_progress_cancel(dprog)
             std.sync.Shared.with<DeleteGate, ()>(cgate, |g: DeleteGate| { g.release.notify_all() })
             std.tasks.Task.join_ok<DeleteOutcome>(move t)
         }
         let GateOnNthBinHook { gate: chgate, .. } = move chook
         release_delete_gate(move chgate)
         release_delete_gate(move cgate)
-        DeleteProgress.close(move dprog)
+        delete_progress_close(move dprog)
         assert cout.cancelled && !cout.target_removed && cout.deleted_items == 1u64 && path_exists(cdir)
 
         // C. Confirming `q` -> `y` while a worker is stalled exits promptly via the abandon path without leaking.
@@ -1506,5 +1502,266 @@ test "background TUI delete streams live progress, stays interactive, queues dis
         let GateOnNthBinHook { gate: qhgate, .. } = move qhook
         release_delete_gate(move qhgate)
         assert qend.abandoned && qend.code == FAKE_ABANDON_CODE && !qst.is_deleting()
+    }
+}
+
+test "delete rejects malformed leaf and parent segments, excludes dir st_size in apparent mode, and handles >64-deep trees" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let root: str = fresh_dir("tui-del-safety")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        // 1. `delete_spec_from_tree` refuses malformed leaf and parent segments.
+        let bad_tree: Tree = Tree.new(root, root, 0u64, 0u64, 0u64, 0i64)
+        let nb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let es: Vec<RawEntry> = [
+            mk_entry(mut nb, "..", .Dir, 0u64, 0u64, 0u64, 0u64, 1u32),
+            mk_entry(mut nb, "a/b", .Dir, 0u64, 0u64, 0u64, 0u64, 1u32),
+            mk_entry(mut nb, "ok", .Dir, 0u64, 0u64, 0u64, 0u64, 1u32),
+        ]
+        let _ = apply_span_dirs(mut bad_tree, zero_own(0u64), es, nb, ROOT_ID)
+        let dotdot_id: NodeId = find_child(bad_tree, ROOT_ID, "..") ?? ROOT_ID
+        let slash_id: NodeId = find_child(bad_tree, ROOT_ID, "a/b") ?? ROOT_ID
+        let ok_id: NodeId = find_child(bad_tree, ROOT_ID, "ok") ?? ROOT_ID
+        assert delete_spec_from_tree(bad_tree, dotdot_id, false) is .Err
+        assert delete_spec_from_tree(bad_tree, slash_id, false) is .Err
+
+        let cnb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ces: Vec<RawEntry> = [mk_entry(mut cnb, "child.txt", .File, 1u64, 1u64, 0u64, 0u64, 1u32)]
+        let _ = apply_span_dirs(mut bad_tree, zero_own(0u64), ces, cnb, slash_id)
+        let under_slash: NodeId = find_child(bad_tree, slash_id, "child.txt") ?? ROOT_ID
+        assert delete_spec_from_tree(bad_tree, under_slash, false) is .Err
+
+        let dnb: std.bytes.Bytes = std.bytes.Bytes.new()
+        let des: Vec<RawEntry> = [mk_entry(mut dnb, "x/y", .File, 1u64, 1u64, 0u64, 0u64, 1u32)]
+        let _ = apply_span_dirs(mut bad_tree, zero_own(0u64), des, dnb, ok_id)
+        let bad_leaf_id: NodeId = find_child(bad_tree, ok_id, "x/y") ?? ROOT_ID
+        assert delete_spec_from_tree(bad_tree, bad_leaf_id, false) is .Err
+
+        // 2. `execute_delete_with_progress` also validates `leaf` and `parent_segs` before any open.
+        let keep: str = join_host_path(root, "keep.txt")
+        write_n(keep, 64u64)?
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len())
+        rb.push_str(root)
+        let prog: DeleteProgress = delete_progress_new()
+        defer delete_progress_close(move prog)
+        let bad_leaf_spec = DeleteSpec {
+            root_raw: rb.clone(), follow_root: false, parent_segs: [],
+            leaf: bytes_to_vec(b"sub/keep.txt"), kind: .File, expected_dir: .None,
+            track_apparent: false, total_items: 1u64, total_bytes: 64u64,
+        }
+        delete_progress_restart(mut prog, 1u64, 64u64, 0u64)
+        let o1 = execute_delete_with_progress<NoDeleteHook>(bad_leaf_spec, prog, NoDeleteHook {})
+        assert !o1.target_removed && o1.errors == 1u64 && o1.deleted_items == 0u64
+
+        let bad_parent_spec = DeleteSpec {
+            root_raw: rb.clone(), follow_root: false, parent_segs: [bytes_to_vec(b"..")],
+            leaf: bytes_to_vec(b"keep.txt"), kind: .File, expected_dir: .None,
+            track_apparent: false, total_items: 1u64, total_bytes: 64u64,
+        }
+        delete_progress_restart(mut prog, 1u64, 64u64, 0u64)
+        let o2 = execute_delete_with_progress<NoDeleteHook>(bad_parent_spec, prog, NoDeleteHook {})
+        assert !o2.target_removed && o2.errors == 1u64 && o2.deleted_items == 0u64
+        assert path_exists(keep)
+
+        // 3. Apparent-mode `deleted_bytes` excludes directory `st_size` and matches `total_bytes`.
+        let adir: str = join_host_path(root, "apparent_dir")
+        let asub: str = join_host_path(adir, "sub")
+        std.sys.Fs.make_dir_all(asub)?
+        write_n(join_host_path(adir, "a.bin"), 123u64)?
+        write_n(join_host_path(asub, "b.bin"), 456u64)?
+        let (atree, asc) = scan_at(root, ScanOpts.default()); asc.scan_all(mut atree)
+        let aid: NodeId = find_child(atree, ROOT_ID, "apparent_dir") ?? ROOT_ID
+        let aspec = match delete_spec_from_tree(atree, aid, true) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert aspec.total_bytes == 579u64
+        delete_progress_restart(mut prog, aspec.total_items, aspec.total_bytes, 0u64)
+        let aout = execute_delete_with_progress<NoDeleteHook>(aspec, prog, NoDeleteHook {})
+        assert aout.target_removed && aout.errors == 0u64
+        assert aout.deleted_items == 4u64 && aout.deleted_bytes == 579u64
+
+        // 4. Tree deeper than the 64-descriptor limit preserves removed item and byte counts.
+        let depth: u64 = 75u64
+        let deep_top: str = join_host_path(root, "deep_disk")
+        let cur_path: str = deep_top.clone()
+        std.sys.Fs.make_dir_all(cur_path)?
+        for _i in 1u64..depth {
+            cur_path = join_host_path(cur_path, "d")
+            std.sys.Fs.make_dir_all(cur_path)?
+        }
+        write_n(join_host_path(cur_path, "leaf.bin"), 4096u64)?
+        let (dtree, dsc) = scan_at(root, ScanOpts.default()); dsc.scan_all(mut dtree)
+        let did: NodeId = find_child(dtree, ROOT_ID, "deep_disk") ?? ROOT_ID
+        let dspec = match delete_spec_from_tree(dtree, did, false) {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        delete_progress_restart(mut prog, dspec.total_items, dspec.total_bytes, 0u64)
+        let dout = execute_delete_with_progress<NoDeleteHook>(dspec, prog, NoDeleteHook {})
+        assert dout.target_removed && dout.errors == 0u64 && !path_exists(deep_top)
+        assert dout.deleted_items == depth + 1u64
+        assert dout.deleted_bytes == dspec.total_bytes
+    }
+}
+
+priv struct SwapQueuedPort {
+    priv stage: u8,
+    priv gate: std.sync.Shared<DeleteGate>,
+    priv swap_ready: std.sync.Shared<DeleteGate>,
+    priv saw_queued: bool,
+    priv saw_final: bool,
+    priv abort_ns: u64,
+}
+
+priv fn close_swap_queued_port(move p: SwapQueuedPort, code: i32) -> i32 {
+    let SwapQueuedPort { gate, swap_ready, .. } = move p
+    std.sync.Shared.with<DeleteGate, ()>(gate, { g => g.release.notify_all() })
+    std.sync.Shared.with<DeleteGate, ()>(swap_ready, { g => g.reached.notify_all() })
+    release_delete_gate(move gate)
+    release_delete_gate(move swap_ready)
+    code
+}
+
+impl TuiPort for SwapQueuedPort {
+    fn port_live(p: Self) -> bool { let _ = p; true }
+    fn port_size(p: Self) -> (u64, u64) { let _ = p; (160u64, 24u64) }
+    fn port_read(mut p: Self, deadline: u64, mut dest: [u8]) -> i64 {
+        let _ = deadline
+        if std.perf.now_ns() >= p.abort_ns { return -1i64 }
+        if p.stage == 0u8 { p.stage = 1u8; dest[0] = 'd'; return 1i64 }
+        if p.stage == 1u8 { p.stage = 2u8; dest[0] = 'y'; return 1i64 }
+        if p.stage == 2u8 {
+            std.sync.Shared.with<DeleteGate, ()>(p.gate, { g =>
+                let _ = g.reached.wait_timeout(5_000_000_000u64)
+            })
+            p.stage = 3u8; dest[0] = 'j'; return 1i64
+        }
+        if p.stage == 3u8 { p.stage = 4u8; dest[0] = 'd'; return 1i64 }
+        if p.stage == 4u8 { p.stage = 5u8; dest[0] = 'y'; return 1i64 }
+        if p.stage == 5u8 {
+            if !p.saw_queued { return 0i64 }
+            std.sync.Shared.with<DeleteGate, ()>(p.swap_ready, { g =>
+                g.reached.notify_all()
+                let _ = g.release.wait_timeout(5_000_000_000u64)
+            })
+            std.sync.Shared.with<DeleteGate, ()>(p.gate, { g => g.release.notify_all() })
+            p.stage = 6u8
+            return 0i64
+        }
+        if p.stage == 6u8 {
+            if !p.saw_final { return 0i64 }
+            return -1i64
+        }
+        -1i64
+    }
+    fn port_write(mut p: Self, frame: [u8]) -> bool { let _ = p; frame.len() > 0u64 }
+    fn port_frame(mut p: Self, g: terminal.Grid, now_ns: u64) {
+        let _ = now_ns
+        let rows: Vec<str> = grid_rows(g)
+        if rows_find(rows, "/b_second  [queued]") is .Some { p.saw_queued = true }
+        if !rows[0].contains("● deleting ") && rows[23].contains("the entry changed on disk") {
+            p.saw_final = true
+        }
+    }
+    fn port_close(move p: Self) -> i32 { close_swap_queued_port(move p, FAKE_CLOSE_CODE) }
+    fn port_abandon(move p: Self) -> i32 { close_swap_queued_port(move p, FAKE_ABANDON_CODE) }
+}
+
+test "queued deletion refuses swapped directory identity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root: str = fresh_dir("tui-q-swap")?
+        defer { let _ = try std.os.remove_all(root) }
+
+        // A. Gated swap: while `a_first` is paused, queue `b_second`, replace `b_second` with a
+        // new directory inode, release, and confirm the replacement survives.
+        let first: str = join_host_path(root, "a_first")
+        let second: str = join_host_path(root, "b_second")
+        let moved_aside: str = join_host_path(root, "b_old")
+        std.sys.Fs.make_dir_all(first)?
+        std.sys.Fs.make_dir_all(second)?
+        write_n(join_host_path(first, "f1.bin"), 128u64)?
+        write_n(join_host_path(second, "orig.txt"), 64u64)?
+
+        let (tree, sc) = scan_at(root, ScanOpts.default()); sc.scan_all(mut tree)
+        let st: BrowserState = BrowserState.new(
+            BrowserOpts { apparent: false, si: false, read_only: false, imported: false },
+        )
+        st.sort_key = .Name; st.sort_order = .Asc
+        let gate = mk_delete_gate()
+        let swap_ready = mk_delete_gate()
+        let port = SwapQueuedPort {
+            stage: 0u8, gate: gate.share(), swap_ready: swap_ready.share(),
+            saw_queued: false, saw_final: false,
+            abort_ns: std.perf.now_ns() + 5_000_000_000u64,
+        }
+        let hook = GateOnNthBinHook { pause_at: 0u64, gate }
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root.len())
+        rb.push_str(root)
+        let opts: ScanOpts = ScanOpts.default(); opts.threads = 1u64
+        let sentinel: str = join_host_path(second, "sentinel.txt")
+        let end: TuiEnd = scope {
+            let swapper: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                std.sync.Shared.with<DeleteGate, ()>(swap_ready, { g =>
+                    let _ = g.reached.wait_timeout(5_000_000_000u64)
+                })
+                let dir_ok: bool = try {
+                    let rfd = std.os.DirFd.open_dir_nofollow_bytes(rb.view_of())?
+                    defer std.os.DirFd.close_quiet(move rfd)
+                    rfd.rename_at_bytes(b"b_second", rfd, b"b_old")?
+                    rfd.mkdir_at_bytes(b"b_second", 0o755u32)?
+                    true
+                } catch { std.os.Errno { .. } => false }
+                let file_ok: bool = (try std.sys.Fs.write(sentinel, std.bytes.of_str("keep"))).is_ok()
+                std.sync.Shared.with<DeleteGate, ()>(swap_ready, { g => g.release.notify_all() })
+                dir_ok && file_ok
+            }
+            let res = run_tui_with_delete_hook<SwapQueuedPort, NoOpenHook, GateOnNthBinHook>(
+                .Pure { port: move port }, mut st, move tree, root, rb.clone(), "/",
+                opts.clone_opts(), false, NoOpenHook {}, hook,
+            )
+            assert std.tasks.Task.join_ok<bool>(move swapper)
+            res
+        }
+        let GateOnNthBinHook { gate: hgate, .. } = move hook
+        release_delete_gate(move hgate)
+        release_delete_gate(move swap_ready)
+        assert end.code == FAKE_CLOSE_CODE && !end.abandoned
+        assert !path_exists(first) && path_exists(sentinel) && path_exists(moved_aside)
+        assert st.status.contains("the entry changed on disk")
+
+    }
+}
+
+test "queued deletion retains earlier failure status after a subsequent success" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, terminal.HostSys, std.os.ExitCleanup, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let opts: ScanOpts = ScanOpts.default(); opts.threads = 1u64
+        let root2: str = fresh_dir("tui-q-fail")?
+        defer { let _ = try std.os.remove_all(root2) }
+        let bad: str = join_host_path(root2, "a_bad")
+        let good: str = join_host_path(root2, "b_good.txt")
+        write_n(bad, 64u64)?
+        write_n(good, 64u64)?
+        let (t2, sc2) = scan_at(root2, ScanOpts.default()); sc2.scan_all(mut t2)
+        // Swap `a_bad` from file to dir so the first delete fails with 0 items removed.
+        std.os.unlink(bad)?
+        std.sys.Fs.make_dir_all(bad)?
+        let good_id: NodeId = find_child(t2, ROOT_ID, "b_good.txt") ?? ROOT_ID
+        let st2: BrowserState = BrowserState.new(
+            BrowserOpts { apparent: false, si: false, read_only: false, imported: false },
+        )
+        st2.sort_key = .Name; st2.sort_order = .Asc
+        st2.enqueue_delete(good_id)
+        let rb2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(root2.len())
+        rb2.push_str(root2)
+        let log2 = pump_log()
+        let end2: TuiEnd = run_tui_with<ScriptedScanPort, NoOpenHook>(
+            mk_scripted_port(["d", "y", ""], 99u64, .None, log2), mut st2, move t2, root2,
+            rb2, "/", opts, false, NoOpenHook {},
+        )
+        std.sync.Shared.release_mutex<PumpLog>(move log2)
+        assert end2.code == FAKE_CLOSE_CODE && path_exists(bad) && !path_exists(good)
+        assert st2.status.contains("deleted b_good.txt")
+        assert st2.status.contains("delete failed: the entry changed on disk")
     }
 }

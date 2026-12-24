@@ -183,15 +183,15 @@ pub fn paint_browser(mut g: terminal.Grid, tree: Tree, st: BrowserState, stats: 
                 .None => false,
             }
         } else { false },
-        Modal.Filter | Modal.ConfirmDelete { .. } | Modal.ConfirmQuitDelete | Modal.Help => false,
+        .Filter | .ConfirmDelete | .ConfirmQuitDelete | .Help => false,
     }
     if !painted_del {
         let (footer, ftr_fg) = match st.modal {
-            Modal.Filter => (" /${st.filter}▏  (Enter keep · Esc clear)", fg_main),
-            Modal.ConfirmDelete { target } => (" Delete '${human_sanitize_str(tree.name_of(target))}'?  [y] confirm  [n/Esc] cancel", fg_err),
-            Modal.ConfirmQuitDelete => (" Delete in progress — [y] stop & quit  [n/Esc] keep running", fg_amber),
-            Modal.Help => (" Help — press any key to close", fg_pill),
-            Modal.None => if st.status.len > 0u64 { (" ${st.status}", fg_amber) }
+            .Filter => (" /${st.filter}▏  (Enter keep · Esc clear)", fg_main),
+            .ConfirmDelete { target } => (" Delete '${human_sanitize_str(tree.name_of(target))}'?  [y] confirm  [n/Esc] cancel", fg_err),
+            .ConfirmQuitDelete => (" Delete in progress: [y] stop & quit  [n/Esc] keep running", fg_amber),
+            .Help => (" Help — press any key to close", fg_pill),
+            .None => if st.status.len() > 0u64 { (" ${st.status}", fg_amber) }
                 else { (" j/k move · Enter open · h/Bksp up · s/n/C/a sort · g bar · / filter · d del · r rescan · ? help · q/Esc quit", fg_muted) },
         }
         fill_row(mut g, fy, mk_style(ftr_fg, chrome_bg, terminal.ATTR_NONE))
@@ -206,19 +206,69 @@ pub fn paint_browser(mut g: terminal.Grid, tree: Tree, st: BrowserState, stats: 
     }
 }
 
+/// Appends `<pct>  <deleted>/<total>  <del_bytes>/<tot_bytes>` plus optional error and queue tags.
+priv fn push_delete_counters(mut out: std.bytes.Bytes, snap: DeleteSnapshot, milli: u64, si: bool) {
+    push_pct(mut out, milli, 1000u64)
+    out.push_str("  ")
+    out.push_u64(snap.deleted_items)
+    out.push_byte('/')
+    out.push_u64(snap.total_items)
+    out.push_str("  ")
+    push_bytes_human(mut out, snap.deleted_bytes, si)
+    out.push_byte('/')
+    push_bytes_human(mut out, snap.total_bytes, si)
+    if snap.errors > 0u64 {
+        out.push_str("  !")
+        out.push_u64(snap.errors)
+        out.push_str(" err")
+    }
+    if snap.queued > 0u64 {
+        out.push_str("  +")
+        out.push_u64(snap.queued)
+        out.push_str(" queued")
+    }
+}
+
+/// Formats the status-bar line after a failed or partially failed deletion.
+priv fn format_delete_error_status(
+    name: str,
+    deleted_items: u64,
+    errors: u64,
+    first_error: str,
+) -> str {
+    let why: str = if first_error.len() > 0u64 { first_error.clone() } else { "unknown error" }
+    if deleted_items == 0u64 && errors <= 1u64 {
+        return "delete failed: $why"
+    }
+    let lbl: str = if errors == 1u64 { "error" } else { "errors" }
+    if deleted_items > 0u64 {
+        if errors > 1u64 {
+            "delete failed for '$name' ($errors $lbl, $deleted_items removed, first: $why)"
+        } else {
+            "delete failed for '$name' (1 error, $deleted_items removed): $why"
+        }
+    } else {
+        "delete failed for '$name' ($errors $lbl, first: $why)"
+    }
+}
+
+priv fn format_batch_failure(failed: u64, first_failure: str) -> str {
+    if failed <= 1u64 {
+        first_failure.clone()
+    } else {
+        let more: u64 = failed - 1u64
+        "$first_failure (+$more more failed)"
+    }
+}
 priv fn paint_delete_footer(
     mut g: terminal.Grid, row: u64, snap: DeleteSnapshot, si: bool,
-    chrome_bg: terminal.Color, fg_amber: terminal.Color, fg_muted: terminal.Color, mut scratch: std.bytes.Bytes,
+    chrome_bg: terminal.Color, fg_amber: terminal.Color, fg_muted: terminal.Color,
+    mut scratch: std.bytes.Bytes,
 ) {
     let base_s: terminal.Style = mk_style(fg_amber, chrome_bg, terminal.ATTR_BOLD)
     let meta_s: terminal.Style = mk_style(fg_amber, chrome_bg, terminal.ATTR_NONE)
     let path_s: terminal.Style = mk_style(fg_muted, chrome_bg, terminal.ATTR_NONE)
     fill_row(mut g, row, meta_s)
-    if snap.cancelling {
-        scratch.clear(); scratch.push_str(" Stopping delete of '"); push_clipped_name(mut scratch, snap.name, 24u64); scratch.push_str("'...")
-        let _ = terminal.put_str_clipped(mut g, 0u64, row, g.cols, scratch_str(scratch), base_s)
-        return
-    }
     let milli: u64 = delete_progress_milli(snap.deleted_items, snap.total_items, snap.deleted_bytes, snap.total_bytes)
     let bar_w: u64 = 10u64
     scratch.clear(); scratch.push_str(" Deleting "); push_clipped_name(mut scratch, snap.name, 20u64); scratch.push_str("  ")
@@ -312,7 +362,9 @@ priv fn paint_confirm_modal(mut g: terminal.Grid, tree: Tree, st: BrowserState, 
 pub const QUIT_GRACE_NS: u64 = 12_000_000u64
 /// How long a quit waits for a cancelled delete worker to exit between `unlinkat` calls before
 /// abandoning a wedged kernel call.
-pub const DELETE_QUIT_GRACE_NS: u64 = 50_000_000u64
+priv const DELETE_QUIT_GRACE_NS: u64 = 50_000_000u64
+/// How long a transient queue or refusal status line stays visible over the live delete footer.
+priv const DELETE_STATUS_HOLD_NS: u64 = 2_000_000_000u64
 /// Repaint period while a scan runs: 125 Hz for its first 200 ms (a fast scan lands at once),
 /// then 25 Hz.
 pub const SCAN_PAINT_FAST_NS: u64 = 8_000_000u64
@@ -517,19 +569,27 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
     let pending: UiStop = UiStop.ScanDone
     let dirty: bool = true
     let next_paint: u64 = 0u64
+    let status_until_ns: u64 = 0u64
     loop {
         let (p_live, alive) = SessionPort.live<P>(move p)
         p = move p_live
         if !alive { return (move p, UiStop.Closed) }
         if scanning && SlowProgress.is_finished(prog) { return (move p, pending) }
-        if deleting && DeleteProgress.is_finished(del_prog) { return (move p, UiStop.DeleteDone) }
+        if deleting && delete_progress_is_finished(del_prog) { return (move p, UiStop.DeleteDone) }
         let now: u64 = std.perf.now_ns()
+        if deleting && status_until_ns != 0u64 && now >= status_until_ns {
+            st.status = ""
+            status_until_ns = 0u64
+            dirty = true
+        }
         if ticking && now >= next_paint { dirty = true }
         if dirty {
             if deleting {
                 let queued: u64 = st.queued_delete_count()
                 if st.delete_snap is .Some(prev) {
-                    st.delete_snap = .Some(DeleteProgress.snapshot(del_prog, prev.name, queued, prev.current_path))
+                    st.delete_snap = .Some(
+                        delete_progress_snapshot(del_prog, prev.name, queued, prev.current_path),
+                    )
                 }
             }
             let shown: ScanStats = stats
@@ -544,7 +604,7 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                 if !ok { return (move p, UiStop.Closed) }
             }
             dirty = false
-            let started: u64 = if deleting { DeleteProgress.start_ns(del_prog) } else { prog.cfg.start_ns }
+            let started: u64 = if deleting { delete_progress_start_ns(del_prog) } else { prog.cfg.start_ns }
             let fast: bool = now < started + SCAN_FAST_WINDOW_NS
             next_paint = now + (if fast { SCAN_PAINT_FAST_NS } else { SCAN_PAINT_NS })
         }
@@ -599,6 +659,13 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                     else { SlowProgress.cancel(prog); pending = UiStop.ClimbParent; st.status = "climbing once the scan stops..."; dirty = true }
                 },
                 UiAction.None => { dirty = true },
+            }
+            if deleting {
+                status_until_ns = if st.status.len() > 0u64 {
+                    std.perf.now_ns() + DELETE_STATUS_HOLD_NS
+                } else {
+                    0u64
+                }
             }
         }
     }
@@ -657,7 +724,7 @@ priv fn run_delete_bg<DH: DeleteHook + ?Discard>(
     spec: DeleteSpec, del_prog: DeleteProgress, hook: DH, done: std.sync.WaitFlag,
 ) -> DeleteOutcome needs { std.os.Libc } {
     let out: DeleteOutcome = execute_delete_with_progress<DH>(spec, del_prog, hook)
-    DeleteProgress.finish(del_prog)
+    delete_progress_finish(del_prog)
     done.notify_all()
     out
 }
@@ -675,17 +742,14 @@ priv fn tui_delete_phase<P: TuiPort + ?Discard, DH: DeleteHook + ?Discard>(
         let (p, stop) = tui_pump<P>(move port, mut ui, mut st, mut tree, stats, prog, scan_root, del_prog, PumpMode.Deleting)
         let quit_ns: u64 = std.perf.now_ns()
         let quitting: bool = stop == UiStop.Quit || stop == UiStop.Closed
-        if quitting { DeleteProgress.cancel(del_prog) }
+        if quitting { delete_progress_cancel(del_prog) }
         if quitting && !done.wait_timeout(DELETE_QUIT_GRACE_NS) {
             std.tasks.Task.cancel<DeleteOutcome, std.tasks.NoError>(move t)
             let code: i32 = SessionPort.abandon<P>(move p)
-            DeletePhaseEnd<SessionPort<P>>.Abandoned { code, quit_ns, end_ns: std.perf.now_ns() }
+            .Abandoned { code, quit_ns, end_ns: std.perf.now_ns() }
         } else {
-            let outcome: DeleteOutcome = match std.tasks.Task.join<DeleteOutcome, std.tasks.NoError>(move t) {
-                Result.Ok { value } => value,
-                Result.Err { .. } => DeleteOutcome.cancelled_empty(),
-            }
-            DeletePhaseEnd<SessionPort<P>>.Ended { port: move p, stop, outcome }
+            let outcome: DeleteOutcome = std.tasks.Task.join_ok<DeleteOutcome>(move t)
+            .Ended { port: move p, stop, outcome }
         }
     }
     std.sync.WaitFlag.close(move done)
@@ -732,40 +796,49 @@ priv fn run_tui_with_delete_hook<P: TuiPort + ?Discard, H: OpenHook + ?Discard, 
     // Same `-L` clamp as the CLI: one worker keeps the local cycle/visited guards sound.
     let plan: walk.FdPlan = walk.compute_fd_plan_reserved(scan_threads(opts), TUI_FD_RESERVE)
     let prog: SlowProgress = SlowProgress.new(plan.workers, std.perf.now_ns(), SLOW_SCAN_INTERVAL_NS, true)
-    let del_prog: DeleteProgress = DeleteProgress.new()
+    let del_prog: DeleteProgress = delete_progress_new()
     let cur_root: str = start_root.clone()
     let root_raw: std.bytes.Bytes = start_raw.clone()
     let stats: ScanStats = tree_stats(tree)
     let first: bool = scan_first
+    let batch_failed: u64 = 0u64
+    let batch_first_failure: str = ""
     let end: TuiEnd = loop (p: SessionPort<P> = move port0, next: UiStop = if scan_first { UiStop.Rescan } else { UiStop.ScanDone }) {
         if next == UiStop.Quit || next == UiStop.Closed { break TuiEnd { code: SessionPort.close<P>(move p), tree } }
         if next == UiStop.ScanDone || next == UiStop.DeleteDone {
+            batch_failed = 0u64
+            batch_first_failure = ""
             let (p_next, stop) = tui_pump<P>(move p, mut ui, mut st, mut tree, stats, prog, cur_root, del_prog, PumpMode.Idle)
             continue(move p_next, stop)
         }
-        if next is UiStop.DeleteStart { target } {
-            match DeleteSpec.from_tree(tree, target, st.apparent) {
+        if next is .DeleteStart { target } {
+            match delete_spec_from_tree(tree, target, st.apparent) {
                 .Err(why) => {
-                    st.status = "delete failed: $why"
+                    let msg: str = "delete failed: $why"
+                    if batch_failed == 0u64 { batch_first_failure = msg.clone() }
+                    batch_failed += 1u64
+                    st.status = format_batch_failure(batch_failed, batch_first_failure)
                     continue(move p, next_delete_or_idle(mut st, tree))
                 },
                 .Ok(spec) => {
                     let del_name: str = human_sanitize_str(tree.name_of(target))
                     let total_items: u64 = spec.total_items
                     let total_bytes: u64 = spec.total_bytes
-                    DeleteProgress.restart(mut del_prog, total_items, total_bytes, std.perf.now_ns())
-                    if st.status.starts_with("deleted ") || st.status.starts_with("queued ") { st.status = "" }
+                    delete_progress_restart(mut del_prog, total_items, total_bytes, std.perf.now_ns())
+                    st.status = ""
                     st.deleting_target = .Some(target)
-                    st.delete_snap = .Some(DeleteSnapshot.initial(del_name, total_items, total_bytes, st.queued_delete_count()))
+                    st.delete_snap = .Some(
+                        delete_snapshot_initial(del_name, total_items, total_bytes, st.queued_delete_count()),
+                    )
                     let dphase: DeletePhaseEnd<SessionPort<P>> = tui_delete_phase<P, DH>(
                         move p, mut ui, mut st, mut tree, stats, prog, cur_root, move spec, del_prog, del_hook,
                     )
                     match move dphase {
-                        DeletePhaseEnd.Abandoned { code, quit_ns, end_ns } => {
+                        .Abandoned { code, quit_ns, end_ns } => {
                             st.clear_delete_state()
                             break TuiEnd { code, tree, abandoned: true, quit_ns, end_ns }
                         },
-                        DeletePhaseEnd.Ended { port: back, stop, outcome } => {
+                        .Ended { port: back, stop, outcome } => {
                             st.deleting_target = .None
                             st.delete_snap = .None
                             if outcome.target_removed {
@@ -773,34 +846,45 @@ priv fn run_tui_with_delete_hook<P: TuiPort + ?Discard, H: OpenHook + ?Discard, 
                                 stats = sync_tree_stats(stats, tree)
                                 st.step_out_of_deleted(tree)
                             }
-                            if stop == UiStop.Quit || stop == UiStop.Closed {
+                            if stop == .Quit || stop == .Closed {
                                 st.clear_delete_state()
                                 continue(move back, stop)
                             }
                             let need_rescan: bool = false
                             if outcome.target_removed && outcome.errors == 0u64 {
-                                st.status = "deleted $del_name"
-                            } else if outcome.cancelled {
-                                st.status = "delete cancelled: $del_name"
-                                if outcome.deleted_items > 0u64 && !outcome.target_removed { need_rescan = true }
+                                if batch_failed > 0u64 {
+                                    let summary: str = format_batch_failure(batch_failed, batch_first_failure)
+                                    st.status = "deleted $del_name · $summary"
+                                } else {
+                                    st.status = "deleted $del_name"
+                                }
                             } else {
-                                st.status = format_delete_error_status(del_name, outcome.deleted_items, outcome.errors, outcome.first_error)
-                                if outcome.deleted_items > 0u64 && !outcome.target_removed { need_rescan = true }
+                                let msg: str = format_delete_error_status(
+                                    del_name, outcome.deleted_items, outcome.errors, outcome.first_error,
+                                )
+                                if batch_failed == 0u64 { batch_first_failure = msg.clone() }
+                                batch_failed += 1u64
+                                st.status = format_batch_failure(batch_failed, batch_first_failure)
+                                if outcome.deleted_items > 0u64 && !outcome.target_removed {
+                                    need_rescan = true
+                                }
                             }
                             st.refresh(tree)
                             if need_rescan {
+                                batch_failed = 0u64
+                                batch_first_failure = ""
                                 let had_queued: bool = st.queued_delete_count() > 0u64
                                 st.clear_delete_queue()
                                 if had_queued { st.status = "${st.status} · queued deletes cleared" }
                                 match st.modal {
-                                    Modal.ConfirmDelete { .. } | Modal.ConfirmQuitDelete => { st.modal = Modal.None },
-                                    Modal.None | Modal.Filter | Modal.Help => (),
+                                    .ConfirmDelete | .ConfirmQuitDelete => { st.modal = .None },
+                                    .None | .Filter | .Help => (),
                                 }
-                                continue(move back, UiStop.Rescan)
+                                continue(move back, .Rescan)
                             }
                             let follow: UiStop = next_delete_or_idle(mut st, tree)
-                            if !(follow is UiStop.DeleteStart { .. }) && (st.modal is Modal.ConfirmQuitDelete) {
-                                st.modal = Modal.None
+                            if !(follow is .DeleteStart) && (st.modal is .ConfirmQuitDelete) {
+                                st.modal = .None
                             }
                             continue(move back, follow)
                         },
@@ -851,7 +935,7 @@ priv fn run_tui_with_delete_hook<P: TuiPort + ?Discard, H: OpenHook + ?Discard, 
             },
         }
     }
-    DeleteProgress.close(move del_prog)
+    delete_progress_close(move del_prog)
     SlowProgress.close(move prog)
     end
 }

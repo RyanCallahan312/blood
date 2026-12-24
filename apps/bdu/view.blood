@@ -14,13 +14,13 @@ pub struct BrowserState {
     /// modal that asks for it can actually be painted, so `y` never confirms a prompt nobody saw.
     term_cols: u64 = 80u64, term_rows: u64 = 24u64,
     /// Active background delete target, FIFO queue of disjoint pending deletes, and latest snapshot.
-    deleting_target: Option<NodeId> = .None,
-    delete_queue: Vec<NodeId> = [],
-    delete_queue_head: u64 = 0u64,
-    delete_snap: Option<DeleteSnapshot> = .None,
+    priv deleting_target: Option<NodeId> = .None,
+    priv delete_queue: Vec<NodeId> = [],
+    priv delete_queue_head: u64 = 0u64,
+    priv delete_snap: Option<DeleteSnapshot> = .None,
 }
 
-pub fn BrowserState.is_deleting(st: BrowserState) -> bool { st.deleting_target is .Some(_) }
+pub fn BrowserState.is_deleting(st: BrowserState) -> bool { st.deleting_target is .Some }
 pub fn BrowserState.is_deleting_node(st: BrowserState, id: NodeId) -> bool { st.deleting_target == .Some(id) }
 pub fn BrowserState.queued_delete_count(st: BrowserState) -> u64 {
     if st.delete_queue_head < st.delete_queue.len() { st.delete_queue.len() - st.delete_queue_head } else { 0u64 }

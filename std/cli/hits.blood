@@ -230,8 +230,8 @@ priv fn push_raw_value(
     hit_raw_values(s, mut hits, cmd, arg, move parts, shown, arg_no, early_ok)?
 }
 
-/// Records a negation of `arg`: `"false"` for a bare flag, a reset of the field to its declared
-/// initializer for a value-taking option (`--no-encoding`).
+/// Records a negation of `arg`: a reset for a value-taking option or count flag (clearing its
+/// prior hits and running count), or `"false"` for a boolean flag.
 priv fn push_negation(
     s: cli.Spec,
     mut hits: Vec<cli.Hit>,
@@ -241,7 +241,7 @@ priv fn push_negation(
     arg_no: u64,
     early_ok: bool,
 ) fails { cli.Usage } {
-    if takes_value(s.args[arg].kind) {
+    if arg_negates_as_reset(s.args[arg]) {
         hits.push(cli.Hit { arg: at_arg(arg), text: .None, shown: shown.clone(), reset: true, arg_no })
     } else {
         hit(s, mut hits, cmd, arg, .Some("false"), shown, arg_no, early_ok)?

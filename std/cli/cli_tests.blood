@@ -3814,3 +3814,56 @@ test "derived Option<bool> and Option<cli.Toggle> handle negatable and explicit 
     assert neg.heading == .Some(false)
     assert neg.toggle == .Some(cli.Toggle { on: false })
 }
+
+/// Exercises count flags paired with explicit negate spellings across all unsigned widths.
+@derive(cli.Command, Copy)
+priv struct CountNegArgs {
+    @cli.Command(short: "v", count: true, negate: "--quiet, -Q", conflicts: "silent")
+    priv verbose: u8,
+    @cli.Command(short: "w", count: true, negate: "-W")
+    priv wide: u16,
+    @cli.Command(short: "d", count: true, negate: "-D")
+    priv detail: u32,
+    @cli.Command(short: "l", count: true, negate: "--no-log")
+    priv level: u64,
+    priv silent: bool,
+}
+
+test "negate spelling clears a count flag instead of incrementing it" {
+    assert cli.parse<cli.tests.CountNegArgs>([])?.verbose == 0
+    assert cli.parse<cli.tests.CountNegArgs>(["--quiet"])?.verbose == 0
+    assert cli.parse<cli.tests.CountNegArgs>(["-Q"])?.verbose == 0
+    assert cli.parse<cli.tests.CountNegArgs>(["-v", "--quiet"])?.verbose == 0
+    assert cli.parse<cli.tests.CountNegArgs>(["-v", "--quiet", "-v"])?.verbose == 1
+    assert cli.parse<cli.tests.CountNegArgs>(["-vQv"])?.verbose == 1
+    assert cli.parse<cli.tests.CountNegArgs>(["-vvv", "-Q", "-vv"])?.verbose == 2
+
+    let widths = cli.parse<cli.tests.CountNegArgs>([
+        "-ww", "-W", "-w",
+        "-ddd", "-D",
+        "-ll", "--no-log", "-l",
+    ])?
+    assert widths.wide == 1
+    assert widths.detail == 0
+    assert widths.level == 1
+
+    let cleared = cli.parse<cli.tests.CountNegArgs>(["-v", "--quiet", "--silent"])?
+    assert cleared.verbose == 0
+    assert cleared.silent
+
+    let spec = cli.describe<cli.tests.CountNegArgs>("cnt")
+    let m0 = cli.matches(spec.clone(), ["-v", "--quiet"])?
+    assert cli.count_hits(m0, cli.ROOT_CMD, "verbose") == 0
+    assert cli.internal.count_u8(m0, cli.ROOT_CMD, "verbose") == 0
+    assert cli.texts(m0, cli.ROOT_CMD, "verbose").len() == 0
+    assert cli.hit_arg_nos(m0, cli.ROOT_CMD, "verbose").len() == 0
+    assert cli.last_of(m0, cli.ROOT_CMD, ["verbose"]) is .None
+
+    let m1 = cli.matches(spec, ["-v", "--quiet", "-v"])?
+    assert cli.count_hits(m1, cli.ROOT_CMD, "verbose") == 1
+    assert cli.internal.count_u16(m1, cli.ROOT_CMD, "verbose") == 1
+    assert cli.internal.count_u32(m1, cli.ROOT_CMD, "verbose") == 1
+    assert cli.texts(m1, cli.ROOT_CMD, "verbose") == ["true"]
+    assert cli.hit_arg_nos(m1, cli.ROOT_CMD, "verbose") == [3]
+    assert cli.last_of(m1, cli.ROOT_CMD, ["verbose"]) == .Some("verbose")
+}

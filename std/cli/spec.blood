@@ -153,6 +153,14 @@ priv fn arg_negatable(a: cli.Arg) -> bool {
     a.form is ArgForm.Flag { negatable: true, .. }
 }
 
+priv fn arg_is_count(a: cli.Arg) -> bool {
+    a.form is .Flag { count: true, .. }
+}
+
+priv fn arg_negates_as_reset(a: cli.Arg) -> bool {
+    takes_value(a.kind) || arg_is_count(a)
+}
+
 /// A spec with only the root command, `name`, whose help starts with `help` (empty for none).
 pub fn root(move name: str, move help: str) -> cli.Spec {
     cli.Spec {

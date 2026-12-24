@@ -157,19 +157,28 @@ priv fn plan_coalesce_steps_ok(steps: Vec<blood.cfg.Step>) -> bool {
     } else { true }
 }
 
-/// Whether `slot` can ever be coalesced whole: an ordinary local slot of a non-linear
-/// struct/tuple root that owns storage and has at least one owning child.
+/// A coalescing candidate's root type and owning-field counts.
+@derive(Copy)
+priv struct CoalesceRoot {
+    priv ty: u32
+    priv n_fields: u64
+    priv n_top: u64
+}
+
+/// Whether `slot` can ever be coalesced whole: an owned local or by-value/moved parameter slot
+/// of a non-linear struct/tuple root that owns storage and has at least one owning child.
 priv fn plan_coalesce_slot_eligible(
     g: blood.cfg.Cfg, m: compiler.BirModule, p: blood.cfg.Plan, si: u64,
     mut memo: compiler.AbiMemo, mut w: PlanWalk,
-) -> Option<(u32, u64, u64)> {
+) -> Option<CoalesceRoot> {
     if !(si < g.locals.rows.len() && si < w.slot_tys.len() && si < p.boundary.slot_own.len()
         && si < p.boundary.slot_kinds.len()) { return .None }
     if !(p.boundary.slot_own[si] is .Ordinary) { return .None }
-    if p.boundary.slot_kinds[si] is .ParamBorrow | .ParamInout { return .None }
+    if !(p.boundary.slot_kinds[si] is .Local | .ParamSink | .ParamValue) { return .None }
     let root_ty = w.slot_tys[si]
     let rti = root_ty.to_u64()
     if rti >= m.types.len() { return .None }
+    if !compiler.owns_buf(m, root_ty, mut memo) { return .None }
     let n_fields = match m.types[rti] {
         .Struct(def) => match compiler.memo_struct_row(memo, def) {
             .Some(srow) => {
@@ -183,22 +192,20 @@ priv fn plan_coalesce_slot_eligible(
     }
     plan_ensure_lin(m, memo, mut w)
     if rti < w.lin.len() && w.lin[rti] != 0u8 { return .None }
-    if !compiler.owns_buf(m, root_ty, mut memo) { return .None }
     let .Some(n_top) = plan_counted_child_count(m, mut memo, mut w, root_ty, .Field(0)) else { return .None }
     if n_top == 0 { return .None }
-    .Some((root_ty, n_fields, n_top))
+    .Some(CoalesceRoot { ty: root_ty, n_fields, n_top })
 }
 
-/// Checks whether the contiguous same-slot run [head .. run_end) covers every owning child of
-/// `root_ty` (flat Field paths use an O(N) set with no pool interning; nested paths use the hole
-/// pool with a rooted one-slot `PlanOcc` so compaction bounds memory). Non-owning leaves are
-/// skipped. Returns whether at least two distinct owning drops cover the entire root.
+/// Checks whether the contiguous same-slot run [head .. run_end) of `run_len` drops covers every
+/// owning child of `root` (flat Field paths use an O(N) set with no pool interning; nested paths
+/// use the hole pool with a rooted one-slot `PlanOcc` so compaction bounds memory). Non-owning
+/// leaves are skipped. Returns whether at least two distinct owning drops cover the entire root.
 priv fn plan_run_covers_slot(
     m: compiler.BirModule, drops: Vec<blood.cfg.Drop>, index: PlanDropIndex, head: u64,
-    run_end: u32, root_ty: u32, n_fields: u64, n_top: u64,
+    run_end: u32, root: CoalesceRoot, run_len: u64,
     mut memo: compiler.AbiMemo, mut w: PlanWalk,
 ) -> bool fails { blood.Unsupported } {
-    let run_len: u64 = 0
     let all_flat = true
     let scan = head.to_u32()
     while scan != run_end && scan != std.u32.MAX {
@@ -206,26 +213,25 @@ priv fn plan_run_covers_slot(
         let c = drops[ci]
         if !(c.kind is .Value) || c.steps.len() == 0 || !plan_coalesce_steps_ok(c.steps) { return false }
         if !(c.steps.len() == 1 && c.steps[0] is .Field) { all_flat = false }
-        run_len += 1
         scan = index.next[ci]
     }
-    if run_len < 2 || run_len < n_top { return false }
+    if run_len < 2 || run_len < root.n_top { return false }
     if all_flat {
-        let seen = Vec.filled(n_fields, false)
+        let seen = Vec.filled(root.n_fields, false)
         let count: u64 = 0
         let cur = head.to_u32()
         while cur != run_end && cur != std.u32.MAX {
             let ci = cur.to_u64()
             cur = index.next[ci]
             let slice = drops[ci].steps.view_of()
-            let .Some(at_ty) = plan_path_tys_into(m, memo, root_ty, slice, mut w.scratch_tys) else { return false }
+            let .Some(at_ty) = plan_path_tys_into(m, memo, root.ty, slice, mut w.scratch_tys) else { return false }
             if !blood.prove.owns_or_linear(m, mut memo, w.lin, at_ty) { continue }
             let .Field(fi) = slice[0] else { return false }
             let fu = fi.to_u64()
-            if fu >= n_fields { return false }
+            if fu >= root.n_fields { return false }
             if !seen[fu] { seen[fu] = true; count += 1 }
         }
-        return count >= 2 && count == n_top
+        return count >= 2 && count == root.n_top
     }
     let set_id = 0u32
     let count: u64 = 0
@@ -236,7 +242,7 @@ priv fn plan_run_covers_slot(
         let ci = cur.to_u64()
         cur = index.next[ci]
         let slice = drops[ci].steps.view_of()
-        let .Some(at_ty) = plan_path_tys_into(m, memo, root_ty, slice, mut w.scratch_tys) else { return false }
+        let .Some(at_ty) = plan_path_tys_into(m, memo, root.ty, slice, mut w.scratch_tys) else { return false }
         if !blood.prove.owns_or_linear(m, mut memo, w.lin, at_ty) { continue }
         if plan_pool_in_holes(w.pool, set_id, slice) { continue }
         count += 1
@@ -267,7 +273,6 @@ priv fn plan_init_coalesce(
     let nd = acts.drops.len()
     let heads: Vec<bool> = []
     let tracked: Vec<bool> = []
-    let any = false
     for pk in 0..index.head.len() {
         let cur = index.head[pk]
         while cur != std.u32.MAX {
@@ -281,17 +286,15 @@ priv fn plan_init_coalesce(
                 run_len += 1
                 run_end = index.next[ci]
             }
-            if run_len >= 2 {
-                if plan_coalesce_slot_eligible(g, env.module, p, si, mut memo, mut w) is .Some(eligible) {
-                    let (root_ty, n_fields, n_top) = eligible
-                    if plan_run_covers_slot(env.module, acts.drops, index, head, run_end, root_ty, n_fields, n_top, mut memo, mut w)? {
+            if run_len >= 2 && acts.drops[head].kind is .Value && acts.drops[head].steps.len() > 0 {
+                if plan_coalesce_slot_eligible(g, env.module, p, si, mut memo, mut w) is .Some(root) {
+                    if plan_run_covers_slot(env.module, acts.drops, index, head, run_end, root, run_len, mut memo, mut w)? {
                         if heads.len() == 0 {
                             heads = Vec.filled(nd, false)
                             tracked = Vec.filled(env.header.slots.len(), false)
                         }
                         heads[head] = true
                         tracked[si] = true
-                        any = true
                     }
                 }
             }
@@ -299,7 +302,7 @@ priv fn plan_init_coalesce(
         }
     }
     if w.pool.set_len.len() > 0 { w.pool = PlanHolePool {} }
-    if !any { return }
+    if heads.len() == 0 { return }
     let allowed = plan_s2_coalesce_allowed(g, env, p, memo, tracked, heads, acts.drops, mut types)
     if allowed.contains(true) {
         w.coalesce = [if allowed[di] { .Untested } else { .Blocked } for di in 0..nd]
@@ -336,7 +339,6 @@ priv fn plan_decide_coalesce(ctx: PlanSlotCtx, di: u64, occ: PlanOcc, mut w: Pla
 priv fn plan_drops_at(ctx: PlanSlotCtx, bctx: PlanBlockCtx, pk: u64, mut memo: compiler.AbiMemo, mut occ: PlanOcc, mut w: PlanWalk, mut out: PlanOut) fails { blood.Unsupported } {
     if pk >= ctx.index.head.len() { return }
     let cur = ctx.index.head[pk]
-    if cur == std.u32.MAX { return }
     while cur != std.u32.MAX {
         let di = cur.to_u64()
         cur = ctx.index.next[di]

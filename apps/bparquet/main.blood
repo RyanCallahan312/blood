@@ -1,0 +1,77 @@
+/// `bparquet FILE`: print every leaf column of a Parquet file, one line for each row group.
+/// Integers are decimal, floats are their bits in hex, and byte strings are hex.
+namespace bparquet
+
+priv fn push_value(v: parquet.Values, i: u64, mut out: std.bytes.Bytes) {
+    match v.phys_type {
+        .Boolean => out.push_byte(if v.bools[i] { '1' } else { '0' }),
+        .Int32 => out.push_i64(v.i32s[i].to_i64()),
+        .Int64 => out.push_i64(v.i64s[i]),
+        .Float => out.push_hex(v.f32s[i].to_bits().to_u64(), 8, .Lower),
+        .Double => out.push_hex(v.f64s[i].to_bits(), 16, .Lower),
+        .ByteArray | .FixedLenByteArray | .Int96 => {
+            out.push_byte('x')
+            for b in v.bytes_at(i) { out.push_hex(b.to_u64(), 2, .Lower) }
+        },
+    }
+}
+
+priv fn push_column(c: parquet.Column, mut out: std.bytes.Bytes) {
+    let value: u64 = 0
+    for i in 0..c.num_slots() {
+        out.push_byte(' ')
+        if c.max_rep > 0 {
+            out.push_u64(c.rep_levels[i].to_u64())
+            out.push_byte('/')
+        }
+        if c.max_def > 0 && c.def_levels[i].to_u64() != c.max_def {
+            out.push_byte('n')
+            out.push_u64(c.def_levels[i].to_u64())
+        } else {
+            push_value(c.values, value, mut out)
+            value += 1
+        }
+    }
+}
+
+priv fn dump(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    for rg in 0..meta.row_groups.len() {
+        for col in 0..meta.leaves.len() {
+            let leaf = meta.leaves[col]
+            out.push_str("${rg} ${leaf.dotted_path()} ${leaf.phys_type.label()} ${leaf.max_def} ${leaf.max_rep}")
+            match try parquet.read_column(file, meta, rg, col, parquet.ReadOptions {}) {
+                .Ok(c) => {
+                    out.push_str(" rows=${c.num_rows}")
+                    push_column(c, mut out)
+                },
+                .Err(e) => out.push_str(" error=${e}"),
+            }
+            out.push_byte('\n')
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: bparquet FILE")
+        return 2
+    }
+    let file = std.sys.Fs.read(args[0]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bparquet: can't read ${args[0]}")
+            return 1
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    let failed = try dump(file, mut out)
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if failed is .Err(e) {
+        std.sys.Stdio.eprintln("bparquet: ${e}")
+        return 1
+    }
+    0
+}

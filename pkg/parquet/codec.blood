@@ -1,0 +1,85 @@
+/// Page decompression for every codec the column reader supports.
+namespace parquet
+
+/// Decompress a page into `out`, which must come to exactly `expected` bytes.
+priv fn decompress_page(
+    codec: CompressionCodec,
+    src: [u8],
+    expected: u64,
+    max_bytes: u64,
+    mut zstd: std.compress.zstd.DecompressScratch,
+    mut out: Vec<u8>,
+) fails { Error } {
+    out.clear()
+    errdefer out.clear()
+    if expected > max_bytes { fail .SizeLimit }
+    // Some writers store an empty stream for a page without values.
+    if expected == 0 && src.is_empty() { return }
+    match codec {
+        .Uncompressed => out.push_bytes(src),
+        .Snappy => {
+            let size = snappy.uncompressed_length(src) catch { _ => fail .InvalidSnappy }
+            if size != expected || size > std.u64.saturating_mul(src.len(), 22) + 64 { fail .InvalidSnappy }
+            out.resize_u8(size, 0)
+            let dst: [u8] = out.slice_mut(0, size)
+            let _ = snappy.decompress_slice(src, mut dst) catch { _ => fail .InvalidSnappy }
+        },
+        .Zstd => {
+            let _ = std.compress.zstd.decompress_with_scratch_into(src, expected, mut zstd, mut out) catch { _ => fail .InvalidZstd }
+        },
+        .Gzip => {
+            let _ = std.compress.gzip.decompress_into(src, expected, mut out) catch { _ => fail .InvalidGzip }
+        },
+        .Brotli => {
+            let _ = brotli.decompress_into(src, expected, mut out) catch { _ => fail .InvalidBrotli }
+        },
+        .Lz4Raw => decompress_lz4_block(src, expected, mut out)?,
+        .Lz4 => decompress_lz4_legacy(src, expected, mut out)?,
+        other => fail .UnsupportedCodec { code: codec_code(other) },
+    }
+    if out.len() != expected { fail .InvalidPage }
+}
+
+/// Append one raw LZ4 block that must hold exactly `expected` bytes.
+priv fn decompress_lz4_block(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
+    // A block expands by less than 255 bytes for each input byte.
+    if expected > std.u64.saturating_mul(src.len(), 255) { fail .InvalidLz4 }
+    let at: u64 = out.len()
+    let got = lz4.decompress_block_into(src, expected, mut out) catch { _ => fail .InvalidLz4 }
+    if got != expected || out.len() != at + expected { fail .InvalidLz4 }
+}
+
+/// Decompress the deprecated `LZ4` codec. The format never defined its framing, so files hold Hadoop
+/// blocks, LZ4 frames or one raw block. Try them in that order, as other readers do.
+priv fn decompress_lz4_legacy(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
+    if (try decompress_hadoop_lz4(src, expected, mut out)).is_ok() { return }
+    out.clear()
+    if src.len() >= 4 && std.bytes.load_u32_le(src, 0) == 0x184d2204 {
+        let got = lz4.decompress_frame_into(src, expected, mut out) catch { _ => fail .InvalidLz4 }
+        if got == expected { return }
+        fail .InvalidLz4
+    }
+    decompress_lz4_block(src, expected, mut out)?
+}
+
+/// Hadoop framing: big-endian decompressed length, then compressed chunks that each start with their
+/// own big-endian length.
+priv fn decompress_hadoop_lz4(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
+    let pos: u64 = 0
+    while pos < src.len() {
+        if src.len() - pos < 8 { fail .InvalidLz4 }
+        let block: u64 = std.bytes.load_u32_be(src, pos).to_u64()
+        pos += 4
+        if block > expected - out.len() { fail .InvalidLz4 }
+        let end: u64 = out.len() + block
+        while out.len() < end {
+            if src.len() - pos < 4 { fail .InvalidLz4 }
+            let size: u64 = std.bytes.load_u32_be(src, pos).to_u64()
+            pos += 4
+            if size == 0 || size > src.len() - pos { fail .InvalidLz4 }
+            let _ = lz4.decompress_block_into(src[pos..pos + size], end - out.len(), mut out) catch { _ => fail .InvalidLz4 }
+            pos += size
+        }
+    }
+    if out.len() != expected { fail .InvalidLz4 }
+}

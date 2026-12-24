@@ -86,6 +86,14 @@ pub fn Column.for_leaf(leaf: LeafColumn) -> Column {
     Column { values: Values.new(leaf.phys_type, leaf.type_length), max_def: leaf.max_def, max_rep: leaf.max_rep }
 }
 
+/// Remove every row and keep the buffers for reuse.
+pub fn Column.clear(mut c: Column) {
+    c.values.clear()
+    c.def_levels.clear()
+    c.rep_levels.clear()
+    c.num_rows = 0
+}
+
 /// Number of values and nulls together.
 pub fn Column.num_slots(c: Column) -> u64 {
     if c.max_def > 0 { c.def_levels.len() } else { c.values.len() }

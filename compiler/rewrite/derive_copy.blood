@@ -17,6 +17,7 @@ priv fn item_kind_name(kind: blood.SurfaceItemKind) -> str {
         blood.SurfaceItemKind.Struct { .. } => "struct"
         blood.SurfaceItemKind.Enum { .. } => "enum"
         blood.SurfaceItemKind.Const { .. } => "const"
+        blood.SurfaceItemKind.Static { .. } => "static"
         blood.SurfaceItemKind.Test { .. } => "test"
         blood.SurfaceItemKind.Trait { .. } => "trait"
         blood.SurfaceItemKind.Service { .. } => "service"

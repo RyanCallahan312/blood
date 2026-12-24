@@ -66,9 +66,9 @@ test "a node variant with no row splits to no tag" {
 /// Direct zero-alloc lookup tables and stack machines stay locked to derived wire ordinals and schema row counts.
 test "direct wire tables and row counts match schema derives" {
     let tags: Vec<DefTag> = WireValues.wire_values()
-    assert tags.len() == 11
-    for i: u64 in 0..11 { assert def_tag_of(i.to_u8()) is Option.Some { value } && value.wire_ordinal() == i }
-    assert def_tag_of(11) is Option.None
+    assert tags.len() == 12
+    for i: u64 in 0..12 { assert def_tag_of(i.to_u8()) is .Some(value) && value.wire_ordinal() == i }
+    assert def_tag_of(12) is .None
     for i: u64 in 0..3 { assert WireOrdinal_for_convention_tag(WIRE_CONVENTIONS[i]) == i }
     for i: u64 in 0..3 { assert WireOrdinal_for_unop_tag(WIRE_UNOPS[i]) == i }
     for i: u64 in 0..12 { assert WireOrdinal_for_scalar_tag(WIRE_SCALARS[i]) == i }

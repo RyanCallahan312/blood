@@ -35,7 +35,7 @@ priv fn home_push_operands(op: BirOp, mut defs: Vec<u32>, mut reads: Vec<u32>, m
         BirOp.QuoteDef { dst, .. } | BirOp.Const { dst, .. } | BirOp.LoadConstDef { dst, .. } | BirOp.UnwindBegin { dst, .. } | BirOp.InterruptTake { dst, .. }
         | BirOp.MonotonicNs { dst, .. } | BirOp.WallNs { dst, .. } | BirOp.PerfCounter { dst, .. }
         | BirOp.TargetLinux { dst, .. } | BirOp.TypeSize { dst, .. } | BirOp.SiteHere { dst, .. } | BirOp.StrConst { dst, .. } | BirOp.BufNew { dst, .. }
-        | BirOp.RtCellAddr { dst, .. } | BirOp.CurrentTid { dst, .. } | BirOp.TargetOs { dst, .. }
+        | BirOp.RtCellAddr { dst, .. } | BirOp.StaticAddr { dst, .. } | BirOp.CurrentTid { dst, .. } | BirOp.TargetOs { dst, .. }
         | BirOp.ArenaSave { dst, .. } | BirOp.ArenaEmptySlice { dst, .. } => defs.push(dst)
         BirOp.Copy { dst, src, .. } | BirOp.Unary { dst, src, .. } | BirOp.Cast { dst, src, .. } | BirOp.MathUnary { dst, src, .. }
         | BirOp.BlackBox { dst, src, .. } | BirOp.LaneSplat { dst, src, .. } | BirOp.ExtractEnumTag { dst, src, .. }

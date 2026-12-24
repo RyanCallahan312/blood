@@ -286,6 +286,9 @@ pub fn call_materialize(env: Env, mut s: State, origin: std.meta.Expr, t: Target
             v_intrinsic(env, mut s, op, checked, sub_args, out, origin)?
         }
         Option.None => {
+            if call_sig_is(env, t.path, "std.ffi.MutPtr.from_static") {
+                return call_lower_static_mut_ptr(env, mut s, origin, checked, out, at)?
+            }
             if raised.len() == 0 && w.args.len() == 0 && w.evidence.len() == 0 {
                 if call_try_container_intrinsic(env, mut s, origin, t, checked, out, at)? is Option.Some(lowered) {
                     return lowered
@@ -496,6 +499,52 @@ priv fn call_try_slice_to_vec(env: Env, mut s: State, origin: std.meta.Expr, par
     let b_mv_p = v_new(mut s, VShape.Place { local: local_u32, path: [] }, buf_ty, origin)
     let b_mv = v_new(mut s, VShape.Use { place: b_mv_p, access: blood.Binder.Move, copy: false }, buf_ty, origin)
     .Some(v_make_vals(env, mut s, blood.cfg.Shape.Struct, [b_mv], [0u32], out, origin)?)
+}
+
+/// Unwrap any implicit `VShape.Use(View, copy: false)` wrapper around a place rooted at a
+/// `@static` hidden local in the current body, returning the underlying `Place`/`Project` node.
+priv fn call_unwrap_static_place(s: State, n: u32) -> Option<u32> {
+    let inner = n
+    let peel_steps: u64 = 0
+    while inner.to_u64() < s.vals.len() && peel_steps < s.vals.len() {
+        match s.vals[inner.to_u64()].shape {
+            VShape.Use { place, access: blood.Binder.View, copy: false } => { inner = place; peel_steps += 1 }
+            _ => break
+        }
+    }
+    let cur = inner
+    let steps: u64 = 0
+    while cur.to_u64() < s.vals.len() && steps < s.vals.len() {
+        match s.vals[cur.to_u64()].shape {
+            VShape.Place { local, .. } => {
+                let hit = for u in s.static_uses { if u.body == s.cur && u.local == local { break true } } else { false }
+                return if hit { .Some(inner) } else { .None }
+            }
+            VShape.Project { base, .. } => { cur = base; steps += 1 }
+            VShape.Use { place, access: blood.Binder.View, copy: false } => { cur = place; steps += 1 }
+            VShape.Temp | VShape.Dead | VShape.Use | VShape.Get | VShape.Bytes => return .None
+        }
+    }
+    .None
+}
+
+/// Lower `std.ffi.MutPtr.from_static(place)` to `AtomicAddr(place)` wrapped in `MutPtr<T> { addr }`.
+/// Refuses any non-static argument.
+priv fn call_lower_static_mut_ptr(env: Env, mut s: State, origin: std.meta.Expr, checked: Vec<CArg>, out: blood.TyId, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if checked.len() != 1 || !(checked[0].access is blood.Binder.View) {
+        fail reject(at, blood.Code.InvalidPlace, [blood.DiagArg.Word { text: "`std.ffi.MutPtr.from_static` requires a `@static` item (or a field or element place inside one)" }])
+    }
+    let .Some(target_node) = call_unwrap_static_place(s, checked[0].value) else {
+        fail reject(at, blood.Code.InvalidPlace, [blood.DiagArg.Word { text: "`std.ffi.MutPtr.from_static` requires a `@static` item (or a field or element place inside one)" }])
+    }
+    call_close_empty_gaps(mut s, checked)?
+    if v_is_dead(s, target_node) { return v_dead(mut s, out, origin) }
+    let .Some(place) = v_place_of(env, mut s, target_node, VForming.Read)? else { return v_dead(mut s, out, origin) }
+    let u64_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, at)?
+    v_at(mut s, origin.id.to_u32())
+    let use_site = s.b.next_use(place, blood.cfg.Use.View)
+    let addr = s.b.intrinsic(u64_ty, blood.intrinsics.IntrinsicId.AtomicAddr, [blood.cfg.Arg.Site { site: use_site }], [])?
+    v_make(mut s, blood.cfg.Shape.Struct, [addr], [], out, origin)?
 }
 
 /// Lower `Vec.len` / `Arena.len` to `buf_len` on field 0, `Vec.view_of` on a pure place to

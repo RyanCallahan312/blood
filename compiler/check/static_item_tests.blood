@@ -1,0 +1,459 @@
+/// `@static` storage-type gate, alignment gate, package trust gate, parser/codec round-trip,
+/// LLVM global emission, and K2 session access-soundness / test-tier tests.
+namespace blood.check;
+
+priv fn static_gate_ok(deps: blood.Sigs, types: blood.Types, at: u64, init: StaticInit, align: u32) -> bool {
+    try { sn_static_ty(deps, types, blood.Ordinal.of(at), init, align)?; true } catch { blood.Rejected { .. } => false }
+}
+
+priv fn static_field(name: str, ty: u64) -> blood.SigField {
+    blood.SigField { name: name.clone(), ty: blood.Ordinal.of(ty), has_default: false, private: false }
+}
+
+test "static type gate admits plain bits, Atomic, and nested repr(C) structs with Atomic; refuses invalid types" {
+    let atomic = fx_sig(
+        [blood.TyNode.Param { index: 0 }],
+        blood.SigNode.Struct {
+            origin: blood.STD_SYNC_ATOMIC_ORIGIN,
+            fields: [blood.SigField { name: "cell", ty: blood.Ordinal.of(0), has_default: false, private: true }],
+            ownership: blood.DeclOwnership.Affine,
+            interior_mut: true,
+        },
+    )
+    let lin = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 64 }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 1, b: 2 }, fields: [static_field("x", 0)], ownership: blood.DeclOwnership.Linear, repr: blood.StructRepr.C { nopad: false } },
+    )
+    let plain = fx_sig(
+        [blood.TyNode.Int { signed: true, bits: 32 }, blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Array { len: 3, elem: blood.Ordinal.of(0) }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 3, b: 4 }, fields: [static_field("x", 0), static_field("y", 1), static_field("z", 2)], ownership: blood.DeclOwnership.Copy, repr: blood.StructRepr.C { nopad: false } },
+    )
+    let unmarked = fx_sig(
+        [blood.TyNode.Int { signed: true, bits: 32 }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 7, b: 8 }, fields: [static_field("x", 0)], ownership: blood.DeclOwnership.Copy },
+    )
+    let en = fx_sig(
+        [],
+        blood.SigNode.Enum { origin: blood.NominalOrigin { a: 5, b: 6 }, variants: [blood.SigVariant { name: "One", fields: [] }, blood.SigVariant { name: "Two", fields: [] }], ownership: blood.DeclOwnership.Copy },
+    )
+    let inner = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [blood.Ordinal.of(0)] }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 9, b: 10 }, fields: [static_field("count", 1), static_field("tag", 0)], ownership: blood.DeclOwnership.Affine, repr: blood.StructRepr.C { nopad: false } },
+    )
+    let outer = fx_sig(
+        [blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }, blood.TyNode.Int { signed: false, bits: 32 }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 11, b: 12 }, fields: [static_field("inner", 0), static_field("flags", 1)], ownership: blood.DeclOwnership.Affine, repr: blood.StructRepr.C { nopad: false } },
+    )
+    let empty_s = fx_sig([], blood.SigNode.Struct { origin: blood.NominalOrigin { a: 13, b: 14 }, fields: [], ownership: blood.DeclOwnership.Copy, repr: blood.StructRepr.C { nopad: false } })
+    let transp = fx_sig([blood.TyNode.Int { signed: false, bits: 64 }], blood.SigNode.Struct { origin: blood.NominalOrigin { a: 15, b: 16 }, fields: [static_field("raw", 0)], ownership: blood.DeclOwnership.Copy, repr: blood.StructRepr.Transparent })
+    let nopad = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [blood.Ordinal.of(0)] }],
+        blood.SigNode.Struct { origin: blood.NominalOrigin { a: 17, b: 18 }, fields: [static_field("a", 0), static_field("b", 1)], ownership: blood.DeclOwnership.Affine, repr: blood.StructRepr.C { nopad: true } },
+    )
+    let deps = blood.Sigs {
+        slot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        defs: [fx_hash(1), fx_hash(2), fx_hash(3), fx_hash(4), fx_hash(5), fx_hash(6), fx_hash(7), fx_hash(8), fx_hash(9), fx_hash(10)],
+        sigs: [atomic, lin, plain, unmarked, en, inner, outer, empty_s, transp, nopad],
+        edges: [[], [], [], [], [], [.Some(0)], [.Some(5)], [], [], [.Some(0)]],
+    }
+    let types = fx_types([
+        blood.TyNode.Int { signed: true, bits: 64 },                                                   // 0
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [blood.Ordinal.of(0)] },    // 1 Atomic<i64>
+        blood.TyNode.Bool,                                                                             // 2
+        blood.TyNode.Str,                                                                              // 3
+        blood.TyNode.Array { len: 4, elem: blood.Ordinal.of(0) },                                      // 4 [i64; 4]
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [] },                       // 5 Lin
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [2u16] }, args: [] },                       // 6 Plain
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [3u16] }, args: [] },                       // 7 Unmarked
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [4u16] }, args: [] },                       // 8 Enum
+        blood.TyNode.Unit,                                                                             // 9
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [blood.Ordinal.of(9)] },    // 10 Atomic<()>
+        blood.TyNode.Array { len: 2, elem: blood.Ordinal.of(1) },                                      // 11 [Atomic<i64>; 2]
+        blood.TyNode.Fn { params: [], ret: blood.Ordinal.of(0) },                                      // 12
+        blood.TyNode.Float { bits: 64 },                                                               // 13
+        blood.TyNode.Slice { elem: blood.Ordinal.of(0) },                                              // 14
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [6u16] }, args: [] },                       // 15 Outer(Inner(Atomic<u64>))
+        blood.TyNode.Array { len: 0, elem: blood.Ordinal.of(0) },                                      // 16 [i64; 0]
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [7u16] }, args: [] },                       // 17 Empty
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [8u16] }, args: [] },                       // 18 Transparent
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [blood.Ordinal.of(2)] },    // 19 Atomic<bool>
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [9u16] }, args: [] },                       // 20 Nopad(u64, Atomic<u64>)
+    ])
+    for at in [0u64, 1, 2, 4, 6, 11, 13, 15, 19, 20] {
+        assert static_gate_ok(deps, types, at, .Initialized, 0)
+        assert static_gate_ok(deps, types, at, .Zeroed, 0)
+    }
+    // Copy enum is allowed only when initialized.
+    assert static_gate_ok(deps, types, 8, .Initialized, 0)
+    assert !static_gate_ok(deps, types, 8, .Zeroed, 0)
+    // Owners, linear structs, ZSTs, Atomic<()>, fn, non-repr(C), transparent, and slices are refused.
+    for at in [3u64, 5, 7, 9, 10, 12, 14, 16, 17, 18] {
+        assert !static_gate_ok(deps, types, at, .Initialized, 0)
+        assert !static_gate_ok(deps, types, at, .Zeroed, 0)
+    }
+    // Alignment gate: refuse align < align_of<T>(), admit exact and over-aligned up to 4096.
+    assert !static_gate_ok(deps, types, 0, .Initialized, 4)
+    assert static_gate_ok(deps, types, 0, .Initialized, 8)
+    assert static_gate_ok(deps, types, 0, .Zeroed, 4096)
+    assert !static_gate_ok(deps, types, 15, .Zeroed, 4)
+    assert static_gate_ok(deps, types, 15, .Zeroed, 8)
+    assert static_gate_ok(deps, types, 2, .Zeroed, 1)
+    // @repr(C, nopad) forbids implicit padding without lowering natural alignment.
+    for init in [StaticInit.Initialized, .Zeroed] {
+        assert !static_gate_ok(deps, types, 20, init, 1)
+        assert !static_gate_ok(deps, types, 20, init, 4)
+        assert static_gate_ok(deps, types, 20, init, 8)
+        assert static_gate_ok(deps, types, 20, init, 16)
+    }
+}
+
+test "static type gate admits Copy unions only when zeroed and honors wide enum tags and variant field align" {
+    let u = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 32 }],
+        blood.SigNode.Struct {
+            origin: blood.NominalOrigin { a: 17, b: 18 },
+            fields: [static_field("a", 0), static_field("b", 0)],
+            ownership: blood.DeclOwnership.Copy,
+            repr: blood.StructRepr.Union,
+        },
+    )
+    let wide_variants: Vec<blood.SigVariant> = []
+    for i in 0..257 { wide_variants.push(blood.SigVariant { name: "V$i", fields: [] }) }
+    let wide = fx_sig(
+        [],
+        blood.SigNode.Enum { origin: blood.NominalOrigin { a: 19, b: 20 }, variants: wide_variants, ownership: blood.DeclOwnership.Copy },
+    )
+    let aligned_enum = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 8 }],
+        blood.SigNode.Enum {
+            origin: blood.NominalOrigin { a: 23, b: 24 },
+            variants: [blood.SigVariant { name: "A", fields: [blood.SigField { name: "x", ty: blood.Ordinal.of(0), has_default: false, private: false, align: 16 }] }],
+            ownership: blood.DeclOwnership.Copy,
+        },
+    )
+    let deps = blood.Sigs {
+        slot: [0, 1, 2],
+        defs: [fx_hash(111), fx_hash(112), fx_hash(113)],
+        sigs: [u, wide, aligned_enum],
+        edges: [[], [], []],
+    }
+    let types = fx_types([
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [2u16] }, args: [] },
+    ])
+    assert static_gate_ok(deps, types, 0, .Zeroed, 0)
+    assert !static_gate_ok(deps, types, 0, .Initialized, 0)
+    assert !static_gate_ok(deps, types, 1, .Initialized, 1)
+    assert static_gate_ok(deps, types, 1, .Initialized, 2)
+    assert !static_gate_ok(deps, types, 2, .Initialized, 8)
+    assert static_gate_ok(deps, types, 2, .Initialized, 16)
+}
+
+test "static type gate refuses sealed priv fields when zeroed and forged Atomic structs" {
+    let sealed = fx_sig(
+        [blood.TyNode.Int { signed: false, bits: 32 }],
+        blood.SigNode.Struct {
+            origin: blood.NominalOrigin { a: 21, b: 22 },
+            fields: [blood.SigField { name: "x", ty: blood.Ordinal.of(0), has_default: false, private: true }],
+            ownership: blood.DeclOwnership.Copy,
+            repr: blood.StructRepr.C { nopad: false },
+        },
+    )
+    let fake_copy = fx_sig([blood.TyNode.Param { index: 0 }], blood.SigNode.Struct { origin: blood.STD_SYNC_ATOMIC_ORIGIN, fields: [static_field("cell", 0)], ownership: blood.DeclOwnership.Copy, interior_mut: true, repr: blood.StructRepr.C { nopad: false } })
+    let fake_plain = fx_sig([blood.TyNode.Param { index: 0 }], blood.SigNode.Struct { origin: blood.STD_SYNC_ATOMIC_ORIGIN, fields: [static_field("cell", 0)], ownership: blood.DeclOwnership.Affine })
+    let fake_two = fx_sig([blood.TyNode.Param { index: 0 }], blood.SigNode.Struct { origin: blood.STD_SYNC_ATOMIC_ORIGIN, fields: [static_field("cell", 0), static_field("pad", 0)], ownership: blood.DeclOwnership.Affine, interior_mut: true })
+    let deps = blood.Sigs {
+        slot: [0, 1, 2, 3],
+        defs: [fx_hash(21), fx_hash(22), fx_hash(23), fx_hash(24)],
+        sigs: [sealed, fake_copy, fake_plain, fake_two],
+        edges: [[], [], [], []],
+    }
+    let types = fx_types([
+        blood.TyNode.Int { signed: true, bits: 64 },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [1u16] }, args: [blood.Ordinal.of(0)] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [2u16] }, args: [blood.Ordinal.of(0)] },
+        blood.TyNode.Named { slot: blood.SlotPath { slots: [3u16] }, args: [blood.Ordinal.of(0)] },
+    ])
+    assert static_gate_ok(deps, types, 1, .Initialized, 0)
+    assert !static_gate_ok(deps, types, 1, .Zeroed, 0)
+    for at in [2u64, 3, 4] {
+        assert !static_gate_ok(deps, types, at, .Initialized, 0)
+        assert !static_gate_ok(deps, types, at, .Zeroed, 0)
+    }
+}
+
+priv fn static_pkg_err(e: Env) -> Option<str> {
+    try { stage_static_pkg(e)?; .None } catch {
+        blood.Rejected { diags } => if diags.len() != 0 { .Some(static_diag_text(diags[0])) } else { .Some("") }
+    }
+}
+
+test "static package gate allows local ffi and platform packages and refuses pure and external packages" {
+    let base = fx_env([], fx_sig([], blood.SigNode.Test { params: [] }))
+    assert static_pkg_err(base) is .Some(_)
+    let local_ffi = blood.PkgMeta { id: blood.PackageId.of_root("app"), trust: .User, allow_ffi: true, is_root: true, is_external: false, caps: 0, test_caps: 0, name: "app", root: "app", entry: "" }
+    let local_pure = blood.PkgMeta { allow_ffi: false, ..local_ffi.clone() }
+    let ext_ffi = blood.PkgMeta { is_root: false, is_external: true, ..local_ffi.clone() }
+    let std_pkg = blood.PkgMeta { trust: .Std, allow_ffi: false, ..local_ffi.clone() }
+    assert static_pkg_err(Env { pkg: .Some(local_ffi), ..base.clone() }) is .None
+    assert static_pkg_err(Env { pkg: .Some(local_pure), ..base.clone() }) is .Some(msg)
+        && msg.contains("ffi: Ffi {}") && msg.contains("allow_ffi: true") && !msg.contains(".Some { value:")
+    assert static_pkg_err(Env { pkg: .Some(ext_ffi), ..base.clone() }) is .Some(msg)
+        && msg.contains("ffi: Ffi {}") && msg.contains("external dependencies") && !msg.contains(".Some { value:")
+    assert static_pkg_err(Env { pkg: .Some(std_pkg), ..base.clone() }) is .None
+    assert static_pkg_err(Env { trust: .Some(.Std), ..base }) is .None
+}
+
+test "static parse forces bare private and rejects pub, bad align, and mismatched zeroed" {
+    let ok_src = "namespace s;\n@static let A: u64 = 1\n@static(zeroed: true) priv let B: [u8; 4096]\n@static(align: 4096, zeroed: true) priv let PT: [u64; 512]\n@static(zeroed: true, align: 64) let C: [u64; 8]\n"
+    let surf = blood.parse(ok_src)?
+    assert surf.items.len() == 4
+    for it in surf.items {
+        assert it.private_item && it.vis is .Private && it.kind is blood.SurfaceItemKind.Static
+    }
+    for bad in [
+        "namespace s; @static pub let P: u64 = 1",
+        "namespace s; @static priv let G<T>: u64 = 1",
+        "namespace s; priv let L: u64 = 1",
+        "namespace s; @static fn f() {}",
+    ] {
+        assert (try blood.parse(bad)).is_err()
+    }
+}
+
+test "static LLVM unit rows emit mutable global with exact alignment and never mirror" {
+    let sym = compiler.unit_sym("@__b2_static_0123456789abcdef0123456789abcdef")?
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Array { elem: 0, len: 512 },
+    ]
+    let zero_in = compiler.ConstUnitInput {
+        target: "x86_64-unknown-linux-gnu", sym: sym.clone(), zeroed: true, ty: 1, types: types.clone(),
+        structs: [], enums: [], align: 4096, bytes: [], ptrs: [], side: [], strings: [],
+        storage: compiler.ConstStorage.Static,
+    }
+    let zrows = compiler.unit_const_rows(zero_in, "owner")?
+    assert zrows[zrows.len() - 1].text == "@__b2_static_0123456789abcdef0123456789abcdef = hidden global [512 x i64] zeroinitializer, align 4096\n"
+    assert compiler.unit_const_mirror_line(zero_in) is .None
+
+    let init_in = compiler.ConstUnitInput {
+        target: "x86_64-unknown-linux-gnu", sym: sym.clone(), zeroed: false, ty: 0, types: types.clone(),
+        structs: [], enums: [], align: 8, bytes: [7u8, 0, 0, 0, 0, 0, 0, 0], ptrs: [], side: [], strings: [],
+        storage: compiler.ConstStorage.Static,
+    }
+    let irows = compiler.unit_const_rows(init_in, "owner")?
+    assert irows[irows.len() - 1].text.starts_with("@__b2_static_0123456789abcdef0123456789abcdef = hidden global [8 x i8] ")
+    assert irows[irows.len() - 1].text.ends_with(", align 8\n")
+    assert compiler.unit_const_mirror_line(init_in) is .None
+
+    // All-zero initialized static lowers to zeroinitializer so it lands in .bss.
+    let all_zero = compiler.ConstUnitInput {
+        target: "x86_64-unknown-linux-gnu", sym, zeroed: false, ty: 0, types,
+        structs: [], enums: [], align: 64, bytes: [0u8, 0, 0, 0, 0, 0, 0, 0], ptrs: [], side: [], strings: [],
+        storage: compiler.ConstStorage.Static,
+    }
+    let arows = compiler.unit_const_rows(all_zero, "owner")?
+    assert arows[arows.len() - 1].text == "@__b2_static_0123456789abcdef0123456789abcdef = hidden global i64 zeroinitializer, align 64\n"
+}
+
+priv struct StaticDiag {
+    priv code: blood.Code
+    priv text: str
+}
+
+priv enum StaticCheckResult {
+    Clean
+    Rejected { diag: StaticDiag }
+    OtherFault { why: str }
+}
+
+priv struct StaticSession {
+    priv by_name: Map<str, blood_core.DefId>
+    priv session: blood.query.QuerySession
+}
+
+priv fn static_diag_text(d: blood.Diag) -> str {
+    let out = ""
+    for a in d.args {
+        if a is blood.DiagArg.Word { text } {
+            if out.len() != 0 { out.push("; ") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv fn static_first_fault(cs: blood.query.QuerySession) -> StaticCheckResult {
+    for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+        if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(f) {
+            if f.why is blood.drive.Why.Rejected { diags } && diags.len() != 0 {
+                return .Rejected { diag: StaticDiag { code: diags[0].code, text: static_diag_text(diags[0]) } }
+            }
+            return .OtherFault { why: f.item.clone() }
+        }
+    }
+    .OtherFault { why: "unclean without fault payload" }
+}
+
+priv fn static_std_stubs() -> Vec<(str, str)> {
+    let core_src = """
+namespace std;
+@prelude pub trait std.Copy {}
+@prelude pub trait std.Clone {}
+@prelude pub trait std.Discard {}
+pub service std.Unsafe {}
+pub service std.r#test.Asserts { fn check(site: u64, ok: bool); }
+pub layer std.r#test.RecordAsserts: std.r#test.Asserts { fn check(site: u64, ok: bool) = @intrinsic("test_check"); }
+"""
+    let atomic_src = """
+namespace std.sync;
+@derive(std.Copy)
+pub enum Ordering { Relaxed, Acquire, Release, AcqRel, SeqCst }
+@interior_mut
+@prelude
+pub struct Atomic<T> { priv cell: T }
+pub fn Atomic.new<T: std.Copy>(move v: T) -> Atomic<T> { Atomic<T> { cell: v } }
+pub fn Atomic.load<T: std.Copy>(a: Atomic<T>, order: Ordering) -> T = @intrinsic("atomic_load");
+"""
+    let ptr_src = """
+namespace std.ffi;
+@derive(std.Copy)
+@repr(transparent)
+pub struct MutPtr<T> { priv addr: u64 }
+pub fn MutPtr.from_static<T: ?Discard>(_x: T) -> MutPtr<T> needs { std.Unsafe } { MutPtr { addr: 0 } }
+"""
+    [("copy.blood", core_src), ("sync.blood", atomic_src), ("ptr.blood", ptr_src)]
+}
+
+priv fn static_run_session_in(app_src: str, targets: Vec<(str, blood_core.Phase)>) -> StaticSession needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, blood.drive.ImportFault, blood.query.QueryFault, NotFound } {
+    std.sys.Fs.make_dir_all("/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip("/store")?
+    let all_caps = blood.Cap.Unsafe.bit() | blood.Cap.Ffi.bit()
+    let std_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: true, is_root: true,
+        is_external: false, caps: all_caps, test_caps: all_caps, name: "std", root: "std", entry: "",
+    }
+    let app_meta = blood.PkgMeta {
+        id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: true, is_root: true,
+        is_external: false, caps: all_caps, test_caps: all_caps, name: "app", root: "src", entry: "",
+    }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_meta.id, "std")
+    names.insert(app_meta.id, "app")
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for (leaf, text) in static_std_stubs() {
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "std/$leaf", batch: "std", text: text.clone() } })
+    }
+    ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: "src/app.blood", batch: "app", text: app_src.clone() } })
+    let delta = blood.ingest.IngestDelta { pkgs: [std_meta.clone(), app_meta.clone()], ops }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = blood.query.ingest_k2(mut owner, move edits)?
+    let by_name = Map.new<str, blood_core.DefId>()
+    for row in owner.admit_catalog()? {
+        by_name.insert(blood.ingest.vis_label(blood.declared_join(row.name.ns, row.name.label)), row.id)
+    }
+    let roots: Vec<blood_core.Product> = []
+    for (name, phase) in targets {
+        let id = by_name.get_cloned(name) ?? fail NotFound {}
+        roots.push(blood.query.member_product(id, phase))
+    }
+    let req = blood.drive.evidence_request()
+    req.cache_dir = "/cache"
+    req.scope = .Roots(roots)
+    req.index = .Selection
+    req.workers = 1
+    req.mode = .Cold
+    req.copy_answers = false
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }))
+    req.parameters.insert(blood.query.pkg_meta_key("std"), blood_core.packed(std_meta))
+    req.parameters.insert(blood.query.pkg_meta_key("app"), blood_core.packed(app_meta))
+    let session = blood.query.QuerySession.check(move owner, req)?
+    StaticSession { by_name, session }
+}
+
+priv fn static_session_check(app_src: str, entry: str, phase: blood_core.Phase) -> StaticCheckResult fails { std.sys.IoError, blood.store_v2.DiskFault, blood.drive.ImportFault, blood.query.QueryFault, NotFound } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let run = static_run_session_in(app_src, [(entry.clone(), phase)])?
+            defer run.session.close()
+            if run.session.is_clean() { .Clean } else { static_first_fault(run.session) }
+        }
+    }
+}
+
+test "static access soundness: Unsafe gate, atomics, non-Copy moves, from_static, and nopad align" {
+    let header = """
+namespace app;
+@static priv let X: u64 = 1
+@static priv let A: std.sync.Atomic<u64> = std.sync.Atomic.new(2)
+@repr(C, nopad) pub struct Pair { pub a: u64, pub b: std.sync.Atomic<u64> }
+priv fn take_atomic(move _a: std.sync.Atomic<u64>) {}
+priv fn run_thunk(f: () -> u64) -> u64 { f() }
+"""
+    // Non-atomic read, write, and closure read are refused without std.Unsafe.
+    for body in [
+        "pub fn probe() -> u64 { X }",
+        "pub fn probe() { X = 3 }",
+        "pub fn probe() -> u64 { run_thunk() { X } }",
+    ] {
+        let got = static_session_check("$header\n$body\n", "app.probe", .Access)?
+        assert got is .Rejected { diag } && diag.code is blood.Code.UnsupportedType && diag.text.contains("std.Unsafe")
+    }
+    // Non-atomic read and write are accepted with std.Unsafe.
+    assert static_session_check("$header\npub fn probe() -> u64 needs { std.Unsafe } { X = 4; X }\n", "app.probe", .Access)? is .Clean
+    // Atomic load is accepted without std.Unsafe (directly and inside a closure).
+    assert static_session_check("$header\npub fn probe() -> u64 { A.load(std.sync.Ordering.Relaxed) }\n", "app.probe", .Access)? is .Clean
+    assert static_session_check("$header\npub fn probe() -> u64 { run_thunk() { A.load(std.sync.Ordering.Relaxed) } }\n", "app.probe", .Access)? is .Clean
+    // Moving an Atomic static out is refused even when std.Unsafe is held.
+    let mv = static_session_check("$header\npub fn probe() needs { std.Unsafe } { take_atomic(move A) }\n", "app.probe", .Access)?
+    assert mv is .Rejected { diag } && diag.code is blood.Code.LinearCopy && diag.text.contains("non-Copy")
+    // MutPtr.from_static refuses a parameter (even with std.Unsafe), requires std.Unsafe, and accepts a @static.
+    let bad_ptr = static_session_check("$header\npub fn probe(x: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_static(x) }\n", "app.probe", .Access)?
+    assert bad_ptr is .Rejected { diag } && diag.code is blood.Code.InvalidPlace && diag.text.contains("from_static")
+    assert static_session_check("$header\npub fn probe() -> std.ffi.MutPtr<u64> { std.ffi.MutPtr.from_static(X) }\n", "app.probe", .Access)? is .Rejected
+    assert static_session_check("$header\npub fn probe() -> std.ffi.MutPtr<u64> needs { std.Unsafe } { std.ffi.MutPtr.from_static(X) }\n", "app.probe", .Access)? is .Clean
+    // @repr(C, nopad) keeps its natural field alignment (8), never 1.
+    let bad_align = static_session_check("$header\n@static(align: 1) priv let Y: Pair = Pair { a: 1, b: std.sync.Atomic.new(2) }\n", "app.Y", .Check)?
+    assert bad_align is .Rejected { diag } && diag.code is blood.Code.UnsupportedType && diag.text.contains("natural alignment 8")
+    assert static_session_check("$header\n@static(align: 8) priv let Y: Pair = Pair { a: 1, b: std.sync.Atomic.new(2) }\n", "app.Y", .Check)? is .Clean
+    // Scoped Access on a zeroed @static header still demands @repr(C, nopad) padding validation.
+    let bad_nopad = static_session_check("$header\n@repr(C, nopad) pub struct Padded { pub a: u8, pub b: u64 }\n@static(zeroed: true) priv let Z: Padded\n", "app.Z", .Access)?
+    assert bad_nopad is .Rejected { diag } && diag.code is blood.Code.InvalidRepr
+}
+
+test "static K2 test tier: pure stays Pure while tests reaching @static are HostEffectful" {
+    let app_src = """
+namespace app;
+@static priv let X: u64 = 1
+@static priv let A: std.sync.Atomic<u64> = std.sync.Atomic.new(2)
+test "t_pure" { assert 1u64 == 1 }
+test "t_read" { provide { std.Unsafe } { assert X == 1 } }
+test "t_atomic" { assert A.load(std.sync.Ordering.Relaxed) == 2 }
+test "t_ptr" { provide { std.Unsafe } { let _ = std.ffi.MutPtr.from_static(X); assert true } }
+"""
+    let cases: Vec<(str, blood.query.TestTier)> = [
+        ("app.t_pure", .Pure),
+        ("app.t_read", .HostEffectful),
+        ("app.t_atomic", .HostEffectful),
+        ("app.t_ptr", .HostEffectful),
+    ]
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let targets: Vec<(str, blood_core.Phase)> = [(name.clone(), .Test) for (name, _) in cases]
+            let run = static_run_session_in(app_src, targets)?
+            defer run.session.close()
+            assert run.session.is_clean()
+            for (tname, want) in cases {
+                let tid = run.by_name.get_cloned(tname) ?? fail NotFound {}
+                let link = run.session.selected_link(blood.query.member_product(tid, .Test))?
+                assert link.cones.len() == 1 && link.cones[0].tier == want
+            }
+        }
+    }
+}

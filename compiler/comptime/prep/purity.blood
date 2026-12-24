@@ -141,6 +141,7 @@ priv fn prep_nondet_const_op(op: compiler.BirOp) -> Option<str> {
     match op {
         .BufPushWithinCap { .. } => Option.Some("op BufPushWithinCap: capacity-dependent push is not deterministic at comptime"),
         .CpuHas { .. } => Option.Some("op CpuHas: runtime CPU feature probe is not deterministic at comptime"),
+        .StaticAddr { .. } => .Some("op StaticAddr: mutable @static storage is not allowed at comptime"),
         _ => Option.None,
     }
 }
@@ -172,7 +173,7 @@ priv fn prep_op_disallowed(m: compiler.BirModule, memo: compiler.AbiMemo, f: com
         .WallNs { .. } => if is_trusted_rt { Option.None } else { Option.Some("op WallNs: clocks are not allowed at comptime") },
         .Park { .. } => if is_trusted_rt { Option.None } else { Option.Some("op Park: fiber parking is not allowed at comptime") },
         .PerfCounter { .. } => Option.Some("op PerfCounter: performance counters are not supported in native comptime yet"),
-        .BufPushWithinCap { .. } | .CpuHas { .. } => prep_nondet_const_op(op),
+        .BufPushWithinCap { .. } | .CpuHas { .. } | .StaticAddr { .. } => prep_nondet_const_op(op),
         .TestCheck { .. } => Option.Some("op TestCheck: test assertions are not supported in native comptime yet"),
         .InterruptTake { .. } => Option.Some("op InterruptTake: interruption is not allowed at comptime"),
         // Only trusted runtime bodies trap. Their site word is a folded VM integer, which a

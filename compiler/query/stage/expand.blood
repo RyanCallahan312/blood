@@ -167,6 +167,7 @@ fn reflect_declaration(own: MemberInput, move def: blood.Def) -> Reflection fail
             }
         }
         .Const { origin, ty, budget, export_name, .. } => .Const { origin, ty, budget, value: end, export_name }
+        .Static { origin, ty, zeroed, align, .. } => .Static { origin, ty, init: if zeroed { .None } else { .Some(end) }, zeroed, align }
         // Reflection sees a service's interface, never its method bodies.
         .Service { origin, ops, shareable, default_layer, defaults: .Some(_), attrs } => {
             .Service { origin, ops, shareable, default_layer, defaults: .None, attrs }
@@ -597,7 +598,7 @@ priv fn derive_impl<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core
         let .Some(row) = got else { continue }
         // Value paths can reach constants and tests. They are
         // signature dependencies, not declarations in the schema.
-        if row.sig.node is .Const | .Test {
+        if row.sig.node is .Const | .Static | .Test {
             try {
                 let name = inst_binding(mut ctx, current)?
                 world.names.by_hash.insert(sig_identity(current), [display_name(name)])

@@ -5224,17 +5224,17 @@ priv fn wave_skip_const_bake(mut cache: Cache, mut owner: blood.store_v2.Session
 
 priv fn wave_is_const_member(mut cache: Cache, wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } {
     if wave.shared_front.signatures.get_view(id) is .Some(pair) {
-        return pair.1.row.sig.node is .Const
+        return pair.1.row.sig.node is .Const | .Static
     }
     if wave.memo.signatures.get_view(id) is .Some(hot) {
-        return hot.row.row.sig.node is .Const
+        return hot.row.row.sig.node is .Const | .Static
     }
     let contract = member_product(id, .Contract)
     if wave.computed.get_view(contract) is .Some(outs) {
         for out in outs.view_of() {
             if out.facet is .Signature && out.answer is .Ready(bytes) {
                 return match (try signature_row_bytes(id, bytes.view_of())).ok() {
-                    .Some(shell) => shell.row.sig.node is .Const
+                    .Some(shell) => shell.row.sig.node is .Const | .Static
                     .None => false
                 }
             }
@@ -5247,7 +5247,7 @@ priv fn wave_is_const_member(mut cache: Cache, wave: Wave, id: blood_core.DefId)
                 if (try read_blob(mut cache, output_key(contract, cached.facet), cached.blob)).ok() is .Some(out) {
                     if out.answer is .Ready(bytes) {
                         return match (try signature_row_bytes(id, bytes.view_of())).ok() {
-                            .Some(shell) => shell.row.sig.node is .Const
+                            .Some(shell) => shell.row.sig.node is .Const | .Static
                             .None => false
                         }
                     }

@@ -84,6 +84,139 @@ pub fn sn_lanes_is(mut lanes: Option<u32>, n: u32) -> bool {
     }
 }
 
+/// Whether a `@static` begins as all-zero bytes or with an evaluated initializer.
+@derive(Copy, Eq)
+pub enum StaticInit { Initialized, Zeroed }
+
+/// Check that a `@static` item's storage type contains only plain bits and `std.sync.Atomic`
+/// cells (with no heap owner, non-`@repr(C)` struct, ZST, linear non-atomic struct, slice, or
+/// function pointer), admits all-zero bytes when `init` is `.Zeroed`, and is not under-aligned
+/// by `req_align` (`0` means omitted).
+pub fn sn_static_ty(deps: blood.Sigs, types: blood.Types, ty: blood.TyId, init: StaticInit, req_align: u32) fails { blood.Rejected } {
+    if !sn_static_ok(deps, std.u32.MAX, types, ty, init, 0u64) {
+        let why = match init {
+            .Zeroed => "a `@static(zeroed: true)` holds a non-zero-sized scalar, `bool`, `[T; N]`, `std.sync.Atomic<T>` over an integer or `bool`, or a non-linear `@repr(C)` struct (or `Copy` `@repr(C, union)`) of those with no `priv` field (zeroed bytes must not forge a sealed value)"
+            .Initialized => "a `@static` holds non-zero-sized plain bits with no owner or drop: a scalar, `bool`, `[T; N]`, `std.sync.Atomic<T>` over an integer or `bool`, a non-linear `@repr(C)` struct of those, or a `Copy` enum of those (use `@static(zeroed: true)` for a `Copy` `@repr(C, union)`)"
+        }
+        fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.UnsupportedType, args: [blood.DiagArg.Word { text: why }] }] }
+    }
+    if req_align != 0u32 {
+        let nat = sn_static_align(deps, std.u32.MAX, types, ty, 0u64)
+        if req_align < nat {
+            fail blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.UnsupportedType, args: [blood.DiagArg.Word { text: "`@static(align: ${req_align})` is smaller than the natural alignment ${nat} of its type" }] }] }
+        }
+    }
+}
+
+/// Recursive storage-type check over `deps`, following `row_from` across nested `@repr(C)` fields.
+/// Fails closed on unknown rows, cycles (depth >= 32), ZSTs, and generics other than `Atomic`.
+priv fn sn_static_ok(deps: blood.Sigs, start: u32, types: blood.Types, ty: blood.TyId, init: StaticInit, depth: u64) -> bool {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() || depth >= 32u64 { return false }
+    match types.nodes[i] {
+        blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => true
+        blood.TyNode.Array { elem, len } => len > 0u32 && sn_static_ok(deps, start, types, elem, init, depth + 1u64)
+        blood.TyNode.Named { slot, args } => {
+            let .Some(r) = blood.row_from(deps, start, slot) else { return false }
+            let ri = r.to_u64()
+            if ri >= deps.sig_count() { return false }
+            let row = deps.sig_view(ri)
+            match row.node {
+                blood.SigNode.Struct { origin, fields, ownership, repr, interior_mut, .. } => {
+                    if origin == blood.STD_SYNC_ATOMIC_ORIGIN {
+                        return ownership is blood.DeclOwnership.Affine && interior_mut && fields.len() == 1u64
+                            && args.len() == 1u64 && blood.Ordinal.index(args[0]) < types.nodes.len()
+                            && (types.nodes[blood.Ordinal.index(args[0])] is blood.TyNode.Int | blood.TyNode.Bool)
+                    }
+                    if args.len() != 0u64 || fields.len() == 0u64 || interior_mut || blood.is_interior_mut_origin(origin) { return false }
+                    let kind_ok = match repr {
+                        blood.StructRepr.C { .. } => ownership is blood.DeclOwnership.Copy | blood.DeclOwnership.Affine
+                        blood.StructRepr.Union => init is .Zeroed && ownership is blood.DeclOwnership.Copy
+                        blood.StructRepr.Default | blood.StructRepr.Transparent => false
+                    }
+                    if !kind_ok { return false }
+                    let is_zeroed = init is .Zeroed
+                    for f in fields {
+                        if (is_zeroed && f.private) || !sn_static_ok(deps, r, row.types, f.ty, init, depth + 1u64) { break false }
+                    } else { true }
+                }
+                blood.SigNode.Enum { variants, ownership, .. } => {
+                    !(init is .Zeroed) && args.len() == 0u64 && variants.len() > 0u64 && ownership is blood.DeclOwnership.Copy
+                        && for v in variants {
+                            if !(for f in v.fields {
+                                if !sn_static_ok(deps, r, row.types, f.ty, .Initialized, depth + 1u64) { break false }
+                            } else { true }) { break false }
+                        } else { true }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn sn_max_u32(a: u32, b: u32) -> u32 { if a >= b { a } else { b } }
+
+priv fn sn_int_repr_align(r: blood.IntRepr) -> u32 {
+    match r {
+        .U8 | .I8 => 1u32
+        .U16 | .I16 => 2u32
+        .U32 | .I32 => 4u32
+        .U64 | .I64 => 8u32
+    }
+}
+
+/// Natural ABI alignment in bytes of a validated `@static` storage type.
+pub fn sn_static_align(deps: blood.Sigs, start: u32, types: blood.Types, ty: blood.TyId, depth: u64) -> u32 {
+    let i = blood.Ordinal.index(ty)
+    if i >= types.nodes.len() || depth >= 32u64 { return 1u32 }
+    match types.nodes[i] {
+        blood.TyNode.Bool => 1u32
+        blood.TyNode.Int { bits, .. } | blood.TyNode.Float { bits } => if bits >= 8u8 { (bits / 8u8).to_u32() } else { 1u32 }
+        blood.TyNode.Array { elem, .. } => sn_static_align(deps, start, types, elem, depth + 1u64)
+        blood.TyNode.Named { slot, args } => {
+            let .Some(r) = blood.row_from(deps, start, slot) else { return 1 }
+            let ri = r.to_u64()
+            if ri >= deps.sig_count() { return 1u32 }
+            let row = deps.sig_view(ri)
+            match row.node {
+                blood.SigNode.Struct { origin, fields, align, .. } => {
+                    if origin == blood.STD_SYNC_ATOMIC_ORIGIN && args.len() == 1u64 {
+                        return sn_static_align(deps, start, types, args[0], depth + 1u64)
+                    }
+                    let out = sn_max_u32(1, align)
+                    for f in fields {
+                        let fa = sn_static_align(deps, r, row.types, f.ty, depth + 1)
+                        out = sn_max_u32(out, sn_max_u32(fa, f.align))
+                    }
+                    out
+                }
+                blood.SigNode.Enum { variants, repr, align, .. } => {
+                    let tag_a = match repr {
+                        blood.EnumRepr.Default => match compiler.tag_scalar(variants.len()) {
+                            .U8 => 1
+                            .U16 => 2
+                            .U32 => 4
+                            _ => 8
+                        }
+                        blood.EnumRepr.Int { int } | blood.EnumRepr.C { int } => sn_int_repr_align(int)
+                    }
+                    let out = sn_max_u32(tag_a, align)
+                    for v in variants {
+                        for f in v.fields {
+                            let fa = sn_static_align(deps, r, row.types, f.ty, depth + 1)
+                            out = sn_max_u32(out, sn_max_u32(fa, f.align))
+                        }
+                    }
+                    out
+                }
+                _ => 1u32
+            }
+        }
+        _ => 1u32
+    }
+}
+
 /// Whether an atomic row reads `node` at a width it knows: an integer, `bool` or type parameter.
 pub fn sn_atom_node(node: blood.TyNode) -> bool {
     match node { blood.TyNode.Int { signed: _, bits: _ } | blood.TyNode.Bool | blood.TyNode.Param { index: _ } => true, _ => false }

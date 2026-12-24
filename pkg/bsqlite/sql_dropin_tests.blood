@@ -655,6 +655,17 @@ test "dropin audit D14 printf bounds and specials" {
         assert (try db.exec("SELECT printf('%.*f', 67108864, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%.*f', 67108865, 1.0)")) is .Err(.ResourceLimit)
         assert (try db.exec("SELECT printf('%9999999999d', 1)")) is .Err(.ResourceLimit)
+        let buf = std.bytes.Bytes.new()
+        let e4 = FloatFormat {
+            conv: 'e', precision: MAX_BUFFERED_RECORD - 5, alt: false, alt2: false,
+        }
+        assert (try render_float(e4, 1.0, mut buf)) is .Err(.ResourceLimit)
+        let e5 = FloatFormat {
+            conv: 'e', precision: MAX_BUFFERED_RECORD - 6, alt: false, alt2: false,
+        }
+        assert (try render_float(e5, 1.0e100, mut buf)) is .Err(.ResourceLimit)
+        assert (try render_float(e5, 1.0e-100, mut buf)) is .Err(.ResourceLimit)
+        assert buf.len() == 0
     }
 }
 
@@ -966,7 +977,7 @@ test "dropin json5 line terminators null arg evaluation unicode and soundex pari
         assert (try drop_sql("SELECT json_type(NULL, abs(-9223372036854775808))")) is .Err(.IntegerOverflow)
         assert (try drop_sql("SELECT json_array_length(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert drop_sql("SELECT quote(json_remove('[1,2]', NULL)), quote(json_remove('[1,2]', '$[0]', NULL, 'badpath'))")? == "NULL\tNULL\n"
-        assert (try drop_sql("SELECT json_remove('[1,2]', NULL, json('bad'))")) is .Err(.Sql { .. })
+        assert (try drop_sql("SELECT json_remove('[1,2]', NULL, json('bad'))")) is .Err(.Sql)
         assert (try drop_sql("SELECT json_remove(NULL, json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_remove('{\"a\":1}', '$', json('{bad}'))")) is .Err(.Sql { .. })
         assert (try drop_sql("SELECT json_extract('{\"a\":1}', NULL, json('{bad}'))")) is .Err(.Sql { .. })

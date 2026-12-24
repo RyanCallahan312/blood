@@ -519,7 +519,8 @@ priv fn dt_apply_modifier(st: DtState, zone_offset_s: i64, mod: str) -> Option<D
         // Match SQLite date.c signed truncating division/remainder for pre-epoch dates.
         let wd: i64 = ((ijd + 129_600_000) / DT_MS_DAY) % 7
         let advance = if target >= wd { target - wd } else { target - wd + 7 }
-        // SQLite checks the spelling for a minus sign, including weekday -0.
+        // SQLite 3.55 checks `strchr(z + 8, '-') != 0`, so `weekday -0` and
+        // negative exponents such as `weekday 2e-0` step backward.
         if advance != 0 && std.bytes.find_byte(s, 8, s.len(), '-') < s.len() { advance -= 7 }
         let .Some(next_ms) = dt_add_bounded(base_ms, advance * DT_MS_DAY) else { return .None }
         let next = st

@@ -661,7 +661,11 @@ priv struct FloatFormat {
 
 /// Returns whether the magnitude rounded to zero. The significant digit
 /// limit does not limit the requested fractional padding.
-priv fn render_float(spec: FloatFormat, mag: f64, mut out: std.bytes.Bytes) -> bool fails { Error } {
+priv fn render_float(
+    spec: FloatFormat,
+    mag: f64,
+    mut out: std.bytes.Bytes,
+) -> bool fails { Error } {
     let general = spec.conv == 'g' || spec.conv == 'G'
     let precision = if general { std.num.max(spec.precision, 1) } else { spec.precision }
     let round = if general { precision.to_i64() }
@@ -686,7 +690,11 @@ priv fn render_float(spec: FloatFormat, mag: f64, mut out: std.bytes.Bytes) -> b
     }
     let whole = std.num.max(1, point).to_u64()
     let dot = fraction > 0 || spec.alt
-    if whole + fraction + (if dot { 1 } else { 0 }) > MAX_BUFFERED_RECORD { fail .ResourceLimit }
+    let suffix: u64 = if !scientific { 0 } else if exp <= -100 || exp >= 100 { 5 } else { 4 }
+    let fixed = whole + (if dot { 1 } else { 0 }) + suffix
+    if fixed > MAX_BUFFERED_RECORD || fraction > MAX_BUFFERED_RECORD - fixed {
+        fail .ResourceLimit
+    }
     let split = std.num.min(n, std.num.max(0, point).to_u64())
     out.push_bytes(digits[..split])
     push_repeat_byte(mut out, '0', whole - split)
@@ -865,7 +873,8 @@ priv fn eval_printf(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.B
             } else if std.f64.is_infinite(x) && !zero {
                 body.push_str("Inf")
             } else {
-                let spec = FloatFormat { conv, precision: if has_prec { prec } else { 6 }, alt, alt2 }
+                let precision = if has_prec { prec } else { 6 }
+                let spec = FloatFormat { conv, precision, alt, alt2 }
                 let rounded_zero = render_float(spec, std.f64.abs(x), mut body)?
                 if rounded_zero && conv == 'f' && alt && sign is .None { neg = false }
                 if comma && (conv == 'f' || conv == 'g' || conv == 'G') {

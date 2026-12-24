@@ -75,6 +75,13 @@ test "date modifiers preserve whitespace outside the unit separator" {
         assert drop_sql("SELECT date('2024-01-01','weekday  2.0'), quote(date('2024-01-01','weekday 2.5'))")? == "2024-01-02\tNULL\n"
         assert drop_sql("SELECT date('2024-01-01','weekday  -0'), date('2024-01-01','weekday -2'), date('2024-01-01','weekday -1')")? ==
             "2023-12-31\t2023-12-26\t2024-01-01\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday 2e-0')")? == "2023-12-26\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday 20e-1')")? == "2023-12-26\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday +2e-0')")? == "2023-12-26\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday 0e-1')")? == "2023-12-31\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday -0e-1')")? == "2023-12-31\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday 2e+0')")? == "2024-01-02\n"
+        assert drop_sql("SELECT date('2024-01-01','weekday 1e-0')")? == "2024-01-01\n"
         assert drop_sql("SELECT quote(date(0,' auto')), quote(date(0,'unixepoch ')), quote(date('2024-01-01','start of year '))")? ==
             "NULL\tNULL\tNULL\n"
     }

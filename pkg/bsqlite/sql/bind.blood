@@ -1198,3 +1198,104 @@ priv fn resident_slots(q: Query, t: TableRef) -> Vec<bool> {
     }
     slots
 }
+
+/// Whether `load_row` packs an overflowing value of `serial` at `slot` into `rowbuf`.
+@inline
+priv fn slot_loaded(q: Query, slot: u64, serial: u64) -> bool {
+    if slot >= q.resident.len() || !q.resident[slot] { return false }
+    !(serial_is_blob(serial) && slot < q.blob_len_only.len() && q.blob_len_only[slot])
+}
+
+/// Mark physical slots whose only evaluated references are the direct argument
+/// of `length(col)`. Overflowing BLOB values in those slots need only their
+/// serial type from the record header; TEXT and numeric values are still loaded.
+priv fn blob_len_only_slots(q: Query, t: TableRef) -> Vec<bool> {
+    if q.need_cmp == 0 || q.sources.len() != 1 || has_win(q) || q.needs_sample ||
+        q.has_per_row_sub || query_uses_generated(t, q) {
+        return []
+    }
+    let n = q.exprs.len()
+    let len_arg = Vec.filled(n, false)
+    let any_len = false
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Length && c.count == 1 {
+            let a = q.args[c.first.to_u64()]
+            if q.exprs[a.raw].kind is .Col(_) {
+                len_arg[a.raw] = true
+                any_len = true
+            }
+        }
+    }
+    if !any_len { return [] }
+    let bare = Vec.filled(n, false)
+    if q.stream {
+        for c in q.cols { bare[c.expr.raw] = true }
+    } else {
+        for c in q.cols { len_arg[c.expr.raw] = false }
+    }
+    if q.filter is .Some(e) { len_arg[e.raw] = false }
+    if q.defer_filter is .Some(e) { len_arg[e.raw] = false }
+    if q.having is .Some(e) { len_arg[e.raw] = false }
+    for e in q.group_by { len_arg[e.raw] = false }
+    for o in q.order { len_arg[o.expr.raw] = false }
+    for spec in q.agg_args {
+        if spec.arg is .Some(e) { len_arg[e.raw] = false }
+        if spec.separator is .Some(e) { len_arg[e.raw] = false }
+        if spec.filter is .Some(e) { len_arg[e.raw] = false }
+    }
+    let need_full = Vec.filled(q.need_cmp, false)
+    for node in q.exprs {
+        match node.kind {
+            .Extension(_) => return [],
+            .Alias(a) => { bare[a.raw] = false; len_arg[a.raw] = false }
+            .Neg(a) | .Not(a) | .Positive(a) => len_arg[a.raw] = false,
+            .Bin(b) => { len_arg[b.lhs.raw] = false; len_arg[b.rhs.raw] = false }
+            .And(a, b) | .Or(a, b) => { len_arg[a.raw] = false; len_arg[b.raw] = false }
+            .IsNull(b) => len_arg[b.operand.raw] = false,
+            .InList(x) => {
+                len_arg[x.operand.raw] = false
+                let base = x.first.to_u64()
+                for k in 0..x.count.to_u64() { len_arg[q.args[base + k].raw] = false }
+            }
+            .SetTest(x) => len_arg[x.probe.raw] = false,
+            .Between(x) => {
+                len_arg[x.operand.raw] = false
+                len_arg[x.lo.raw] = false
+                len_arg[x.hi.raw] = false
+            }
+            .Like(x) => {
+                len_arg[x.operand.raw] = false
+                len_arg[x.pattern.raw] = false
+                if x.escape is .Some(e) { len_arg[e.raw] = false }
+            }
+            .Call(c) => {
+                if !(c.func is .Length && c.count == 1) {
+                    let base = c.first.to_u64()
+                    for k in 0..c.count.to_u64() { len_arg[q.args[base + k].raw] = false }
+                }
+            }
+            .CmpCol(cc) => {
+                if cc.col != ROWID_COL {
+                    let end = tree_slot(t, cc.col)
+                    if end > 0 && end <= q.need_cmp { need_full[end - 1] = true }
+                }
+            }
+            .Lit(_) | .Col(_) | .Rowid | .Star | .Truth(_) | .Agg(_) | .Win(_) | .Name(_) => (),
+        }
+    }
+    let only = Vec.filled(q.need_cmp, false)
+    for i in 0..n {
+        if q.exprs[i].kind is .Col(ci) {
+            let end = tree_slot(t, ci)
+            if end == 0 || end > q.need_cmp { continue }
+            if len_arg[i] { only[end - 1] = true }
+            else if !bare[i] { need_full[end - 1] = true }
+        }
+    }
+    let any_only = false
+    for s in 0..q.need_cmp {
+        if need_full[s] { only[s] = false }
+        else if only[s] { any_only = true }
+    }
+    if any_only { only } else { [] }
+}

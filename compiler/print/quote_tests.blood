@@ -248,18 +248,18 @@ test "print quote keeps explicit definition splices on Method so kind, target, a
     let opt_hash = names.bindings.get("demo.Opt")?
     let opt_get_hash = names.bindings.get("demo.Opt.get")?
     let cases: Vec<(str, str, str, QuoteCallKind, str, Option<blood.Hash>, u64)> = [
-        ("demo", "Rate.basis(..$$args)", "$$(Rate).basis(..$$args)", .Method, "basis", .Some(rate_hash), 0u64),
-        ("gen", "demo.Rate.basis(..$$args)", "$$(demo.Rate).basis(..$$args)", .Method, "basis", .Some(rate_hash), 0u64),
-        ("demo", "E.M(..$$args)", "$$(E).M(..$$args)", .Method, "M", .Some(e_hash), 0u64),
-        ("demo", "$$(E).m(..$$args)", "$$(E).m(..$$args)", .Method, "m", .Some(e_hash), 0u64),
-        ("demo", "$$(URL).get(..$$args)", "$$(URL).get(..$$args)", .Method, "get", .Some(url_hash), 0u64),
-        ("demo", "$$(Rate<u64>).m(..$$args)", "$$(Rate<u64>).m(..$$args)", .Method, "m", .Some(rate_hash), 1u64),
-        ("demo", "$$(Make).basis(..$$args)", "$$(demo.Make).basis(..$$args)", .Method, "basis", .None, 0u64),
+        ("demo", "Rate.basis(..$$args)", "$$(Rate).basis(..$$args)", .Method, "basis", .Some(rate_hash), 0),
+        ("gen", "demo.Rate.basis(..$$args)", "$$(demo.Rate).basis(..$$args)", .Method, "basis", .Some(rate_hash), 0),
+        ("demo", "E.M(..$$args)", "$$(E).M(..$$args)", .Method, "M", .Some(e_hash), 0),
+        ("demo", "$$(E).m(..$$args)", "$$(E).m(..$$args)", .Method, "m", .Some(e_hash), 0),
+        ("demo", "$$(URL).get(..$$args)", "$$(URL).get(..$$args)", .Method, "get", .Some(url_hash), 0),
+        ("demo", "$$(Rate<u64>).m(..$$args)", "$$(Rate<u64>).m(..$$args)", .Method, "m", .Some(rate_hash), 1),
+        ("demo", "$$(Make).basis(..$$args)", "$$(demo.Make).basis(..$$args)", .Method, "basis", .None, 0),
         // Collision: demo.Opt and companion function demo.Opt.get are both bound.
-        ("demo", "$$(Opt).get(..$$args)", "$$(Opt).get(..$$args)", .Method, "get", .Some(opt_hash), 0u64),
-        ("demo", "Opt.get(..$$args)", "Opt.get(..$$args)", .Call, "", .Some(opt_get_hash), 0u64),
-        ("gen", "$$(demo.Opt).get(..$$args)", "$$(demo.Opt).get(..$$args)", .Method, "get", .Some(opt_hash), 0u64),
-        ("gen", "demo.Opt.get(..$$args)", "demo.Opt.get(..$$args)", .Call, "", .Some(opt_get_hash), 0u64),
+        ("demo", "$$(Opt).get(..$$args)", "$$(Opt).get(..$$args)", .Method, "get", .Some(opt_hash), 0),
+        ("demo", "Opt.get(..$$args)", "Opt.get(..$$args)", .Call, "", .Some(opt_get_hash), 0),
+        ("gen", "$$(demo.Opt).get(..$$args)", "$$(demo.Opt).get(..$$args)", .Method, "get", .Some(opt_hash), 0),
+        ("gen", "demo.Opt.get(..$$args)", "demo.Opt.get(..$$args)", .Call, "", .Some(opt_get_hash), 0),
     ]
     for (src_ns, written, want, want_kind, want_member, want_hash, want_targs) in cases {
         let src = "namespace ${src_ns}; fn Make(b: u64, args: u64) { quote { ${written} } }"

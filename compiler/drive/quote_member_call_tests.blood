@@ -7,26 +7,26 @@ namespace blood.drive
 test "named nominal member calls in quote expand and execute end to end" {
     provide { std.os.Libc } {
         let rates_src = """
-namespace qmc;
+namespace qmc
 
 pub trait Rate {
-    fn basis(x: Self) -> u64;
+    fn basis(x: Self) -> u64
 }
 
 impl Rate for u64 {
-    fn basis(x: u64) -> u64 { x * 10u64 }
+    fn basis(x: u64) -> u64 { x * 10 }
 }
 
 pub trait Seed {
-    fn seed() -> Self;
+    fn seed() -> Self
 }
 
 impl Seed for u64 {
-    fn seed() -> u64 { 7u64 }
+    fn seed() -> u64 { 7 }
 }
 
 @deriver(qmc.derive_with_use, uses: [qmc.Rate])
-pub trait WithUse { fn run(x: Self) -> u64; }
+pub trait WithUse { fn run(x: Self) -> u64 }
 
 pub fn derive_with_use(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -36,7 +36,7 @@ pub fn derive_with_use(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.me
 }
 
 @deriver(qmc.derive_qualified, uses: [qmc.Rate])
-pub trait Qualified { fn run(x: Self) -> u64; }
+pub trait Qualified { fn run(x: Self) -> u64 }
 
 pub fn derive_qualified(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -46,7 +46,7 @@ pub fn derive_qualified(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.m
 }
 
 @deriver(qmc.derive_no_use)
-pub trait NoUse { fn run(x: Self) -> u64; }
+pub trait NoUse { fn run(x: Self) -> u64 }
 
 pub fn derive_no_use(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -56,7 +56,7 @@ pub fn derive_no_use(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta
 }
 
 @deriver(qmc.derive_seed)
-pub trait ZeroArg { fn run(x: Self) -> u64; }
+pub trait ZeroArg { fn run(x: Self) -> u64 }
 
 pub fn derive_seed(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -66,7 +66,7 @@ pub fn derive_seed(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 }
 
 @deriver(qmc.derive_spliced, uses: [qmc.Rate])
-pub trait Spliced { fn run(x: Self) -> u64; }
+pub trait Spliced { fn run(x: Self) -> u64 }
 
 pub fn derive_spliced(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -77,7 +77,7 @@ pub fn derive_spliced(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
 }
 
 @deriver(qmc.derive_variant)
-pub trait WrapVal { fn run(x: Self) -> std.Option<u64>; }
+pub trait WrapVal { fn run(x: Self) -> std.Option<u64> }
 
 pub fn derive_variant(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -87,10 +87,10 @@ pub fn derive_variant(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.met
 }
 """
         let app_src = """
-namespace qmc_app;
+namespace qmc_app
 
 @deriver(qmc_app.derive_cross)
-pub trait Cross { fn run(x: Self) -> u64; }
+pub trait Cross { fn run(x: Self) -> u64 }
 
 pub fn derive_cross(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
@@ -103,8 +103,8 @@ pub fn derive_cross(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.
 pub struct Item { pub n: u64 }
 
 pub fn main() -> u8 {
-    let it = Item { n: 2u64 }
-    let w = match qmc.WrapVal.run(it) { .Some(v) => v, .None => 0u64 }
+    let it = Item { n: 2 }
+    let w = match qmc.WrapVal.run(it) { .Some(v) => v, .None => 0 }
     let total = qmc.WithUse.run(it) + qmc.Qualified.run(it) + qmc.NoUse.run(it) + qmc.ZeroArg.run(it) + qmc.Spliced.run(it) + w + qmc_app.Cross.run(it)
     // 40 + 30 + 21 + 7 + 10 + 5 + 60 = 173
     total.to_u8()

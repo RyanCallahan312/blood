@@ -198,9 +198,9 @@ priv fn quote_def_fixture(body: str) -> QuoteDefFixture fails { blood.Rejected, 
     for i in 0..full.len() { blood.Names.bind(mut names, full[i], blood.Hash { a: i + 1, b: 0, c: 0, d: 0 }) }
     let src = "namespace app; fn make(mut b: std.meta.Builder, args: std.Vec<std.meta.CallArg>) -> std.meta.Expr { quote { $body } }"
     let parsed = blood.parse(src)?
-    let d = blood.resolve.resolve_items_at(parsed, [0u32], names, "app.blood")?[0u64].draft.def.clone()
+    let d = blood.resolve.resolve_items_at(parsed, [0], names, "app.blood")?[0].draft.def.clone()
     let quote_id = for i in 0..d.exprs.len() {
-        if d.exprs[i] is .Quote { .. } { break i }
+        if d.exprs[i] is .Quote { break i }
     } else { fail missing(.Whole, .Quote) }
     let .Quote { quote: q } = d.exprs[quote_id].clone() else { fail missing(.Whole, .Quote) }
     let dep = fx_sig([.Unit], .Fn { params: [], ret: blood.Ordinal.of(0), needs: [], fails: [], has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [] })
@@ -214,9 +214,9 @@ priv fn quote_def_fixture(body: str) -> QuoteDefFixture fails { blood.Rejected, 
     let text = ty(mut s, .Str, .Whole)?
     let builder = new_local(mut s, u, .Mut)
     let _ = new_local(mut s, u, .View)
-    s.param_count = 2u32
+    s.param_count = 2
     let types = QuoteTypes { expr: u, ty: u, def: u, text, args: u, fields: u, arms: u, stmts: u }
-    let req = Request { expr: fx_e(quote_id), scope: [], ctx: ordinary(.None, .Whole), provided: [] }
+    let req = Request { expr: fx_e(quote_id), scope: [], ctx: ordinary(.None, .Whole) }
     QuoteDefFixture { names, env, state: s, types, req, builder, tree: q.tree, builders: q.builders }
 }
 
@@ -225,8 +225,8 @@ priv enum QuoteCheckMode { Walk, Emit }
 
 priv fn quote_def_verdict(body: str, mode: QuoteCheckMode) -> str fails { blood.Unsupported } {
     let fx = try { quote_def_fixture(body)? } catch {
-        blood.Rejected { .. } => return "rejected-before-check"
-        err => fail err
+        blood.Rejected => return "rejected-before-check"
+        _ => ?
     }
     let target_id: u64 = match fx.tree {
         .Call { callee, .. } => callee.id
@@ -289,10 +289,10 @@ test "direct-definition quote member calls refuse builtin copy and clone names" 
 test "named nominal member call lowers to QuoteDef and QuoteOp.Method" {
     let fx = quote_def_fixture("Rate.basis(..$$args)")?
     let owner_hash = fx.names.bindings.get("app.Rate")?
-    let owner_slot = for i in 0..fx.env.d.slots.len() {
-        if fx.env.d.slots[i].target == owner_hash { break i.to_u16() }
-    } else { std.u16.MAX }
-    assert owner_slot != std.u16.MAX
+    let found_slot: Option<u16> = for i in 0..fx.env.d.slots.len() {
+        if fx.env.d.slots[i].target == owner_hash { break .Some(i.to_u16()) }
+    } else { .None }
+    let .Some(owner_slot) = found_slot else { assert false; return }
     let method_slot = quote_external_ref(fx.env, fx.builders[QuoteOp.Method.wire_ordinal()], .Whole)?
     let call_slot = quote_external_ref(fx.env, fx.builders[QuoteOp.Call.wire_ordinal()], .Whole)?
 

@@ -193,7 +193,7 @@ priv fn quote_tree_in(env: Env, mut s: State, r: Request, t: QuoteTypes, tree: s
         }
         std.meta.QuoteTree.Binary { lhs, rhs, .. } => { quote_tree_in(env, mut s, r, t, lhs, mut scope, mut out, depth + 1)?; quote_tree_in(env, mut s, r, t, rhs, mut scope, mut out, depth + 1)? }
         std.meta.QuoteTree.Field { base, field } => {
-            if quote_member_def(env, mut s, base, field, at)? is .Some(_) { return }
+            if quote_member_def(env, mut s, base, field, at)? is .Some { return }
             quote_tree_in(env, mut s, r, t, base, mut scope, mut out, depth + 1)?
             if field is .Splice { expr: e } { out.push(flow_operand(env, mut s, r, e, t.text)?) }
         }
@@ -221,8 +221,8 @@ priv fn quote_tree_in(env: Env, mut s: State, r: Request, t: QuoteTypes, tree: s
 }
 
 /// The direct `ExprNode.Def` splice under an identifier member (`E.V` or `Rate.m(..$args)`), if any.
-pub fn quote_member_splice(env: Env, base: std.meta.QuoteTree, member: std.meta.QuoteName) -> Option<std.meta.Expr> {
-    if base is .Splice { expr } && member is .Ident { .. } && expr.id < env.d.exprs.len() && env.d.exprs[expr.id] is .Def { .. } { .Some(expr) } else { .None }
+priv fn quote_member_splice(env: Env, base: std.meta.QuoteTree, member: std.meta.QuoteName) -> Option<std.meta.Expr> {
+    if base is .Splice { expr } && member is .Ident && expr.id < env.d.exprs.len() && env.d.exprs[expr.id] is .Def { .Some(expr) } else { .None }
 }
 
 /// Validate and visit a direct `ExprNode.Def` splice under an identifier member, rejecting type

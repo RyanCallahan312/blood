@@ -20,9 +20,9 @@ pub fn expr_quote_node(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId, at: 
 /// definition, which check builds with `std.meta.enum_unit` over the reach handle (b3376).
 pub fn expr_quote_variant(mut c: Ctx, parts: Vec<str>, at: blood.TextSpan) -> std.meta.QuoteTree fails { blood.Rejected, blood.Unsupported } {
     match expr_quote_lookup(mut c, parts, at)? {
-        .Def { target } => .Splice { expr: target }
-        .Member { target, name } => .Field { base: .Splice { expr: target }, field: .Ident { name } }
-        .SelfMember => fail gap(at, .Construct { what: .Quote })
+        .Def { target } => .Splice(target)
+        .Member { target, name } => .Field { base: .Splice(target), field: .Ident(name) }
+        .SelfMember => fail gap(at, .Construct(.Quote))
     }
 }
 
@@ -99,7 +99,7 @@ priv enum QuoteLookup {
 }
 
 /// Diagnostic message for calling a self-owned member (`Make.member(...)`) by name inside `quote`.
-priv fn quote_self_member_call_msg(owner: Vec<str>, name: str) -> str {
+priv fn quote_self_member_call_message(owner: Vec<str>, name: str) -> str {
     let raw_owner = std.text.join(owner, ".")
     let owner_path = blood.print.escape_path(raw_owner)
     let full = blood.print.escape_path("${raw_owner}.${name}")
@@ -116,18 +116,18 @@ priv fn quote_self_member_call_msg(owner: Vec<str>, name: str) -> str {
 /// external slots.
 priv fn expr_quote_lookup(mut c: Ctx, parts: Vec<str>, at: blood.TextSpan) -> QuoteLookup fails { blood.Rejected, blood.Unsupported } {
     let r = lookup(c, Scope {}, parts, at)?
-    if r.rest.len() != 0 { fail gap(at, .Construct { what: .Quote }) }
+    if r.rest.len() != 0 { fail gap(at, .Construct(.Quote)) }
     match r.meaning {
-        .Def { .. } => {
+        .Def => {
             let target = meaning_ref_synth(mut c, r.meaning, at)?
-            .Def { target: def_expr(mut c, target) }
+            .Def(def_expr(mut c, target))
         }
         .Member { name, self_owner: false, .. } => {
             let target = meaning_ref_synth(mut c, r.meaning, at)?
             .Member { target: def_expr(mut c, target), name: name.clone() }
         }
         .Member { self_owner: true, .. } => .SelfMember
-        _ => fail gap(at, .Construct { what: .Quote })
+        .SelfRef | .Param | .Local => fail gap(at, .Construct(.Quote))
     }
 }
 
@@ -179,7 +179,7 @@ pub fn expr_quote_tree_inner(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -
                 }
                 blood.SurfaceExprKind.Path { name } => {
                     let .Def { target: callee_ref } = expr_quote_lookup(mut c, [name.clone()], head.span)? else {
-                        fail gap(head.span, .Construct { what: .Quote })
+                        fail gap(head.span, .Construct(.Quote))
                     }
                     std.meta.QuoteTree.Call { callee: callee_ref, args: expr(mut c, scope, list)? }
                 }
@@ -195,13 +195,13 @@ pub fn expr_quote_tree_inner(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId) -
                 return match hit {
                     .Def { target } => .Call { callee: target, args: expr(mut c, scope, list)? }
                     .Member { target, name } => .Method {
-                        base: .Splice { expr: target },
-                        member: .Ident { name },
+                        base: .Splice(target),
+                        member: .Ident(name),
                         args: expr(mut c, scope, list)?,
                     }
                     .SelfMember => {
                         parts.truncate(parts.len() - 1)
-                        fail word_reject(.NotBuiltYet, x.span, quote_self_member_call_msg(parts, member))
+                        fail word_reject(.NotBuiltYet, x.span, quote_self_member_call_message(parts, member))
                     }
                 }
             }

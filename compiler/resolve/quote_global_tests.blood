@@ -338,6 +338,6 @@ test "named nominal member calls ignore generator locals and accept uppercase me
 
     assert try { let _ = quote_global_def("namespace gen; fn Make(mut b: std.meta.Builder) -> std.meta.Expr { quote { Make.Unit } }")?; false } catch {
         blood.Unsupported { feature, .. } => feature is .Construct { what: .Quote }
-        blood.Rejected { .. } => false
+        blood.Rejected => false
     }
 }

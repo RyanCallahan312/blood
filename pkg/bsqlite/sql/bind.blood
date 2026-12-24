@@ -1118,6 +1118,18 @@ priv fn comparison_coll(q: Query, a: ExprId, b: ExprId) -> Collation {
     x.declared ?? (y.declared ?? Collation.Binary)
 }
 
+/// Return the left-side affinity `eff` such that `compare(a, eff, b, .None, ...)`
+/// equals `compare(a, col_aff, b, lit_aff, ...)` for all values `a` and `b`.
+priv fn folded_comparison_affinity(col_aff: Affinity, lit_aff: Affinity) -> Option<Affinity> {
+    if lit_aff is .None { return .Some(col_aff) }
+    match col_aff {
+        .Blob => if lit_aff is .Blob | .Text { .Some(.Blob) } else { .None },
+        .None => if lit_aff is .Blob { .Some(.None) } else { .None },
+        .Text => if lit_aff is .Text | .Blob { .Some(.Blob) } else { .None },
+        .Integer | .Real | .Numeric => .Some(col_aff),
+    }
+}
+
 priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> {
     if bn.op < CMP_EQ || bn.op > CMP_GE { return .None }
     let lk: ExprKind = q.exprs[bn.lhs.raw].kind
@@ -1132,11 +1144,15 @@ priv fn fold_comparison(q: Query, t: TableRef, bn: ExprBin) -> Option<ExprKind> 
     }
     let lit_node: ExprNode = q.exprs[lit_id.raw]
     let .Lit(lit) = lit_node.kind else { return .None }
-    if !(q.facts[lit_id.raw].aff is .None) { return .None }
     // Keep subquery targets unfolded so provenance checks retain the target link and hint.
     if (lit_node.hint & EXPR_HINT_SCALAR_SUB) != 0 || find_sub_by_target(q, lit_id) is .Some { return .None }
     let ci: u32 = match col { .Col(c) => c, .Rowid => ROWID_COL, _ => return .None }
-    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff: column_affinity(t, ci), coll: comparison_coll(q, bn.lhs, bn.rhs) }))
+    let col_aff = column_affinity(t, ci)
+    let .Some(aff) = folded_comparison_affinity(col_aff, q.facts[lit_id.raw].aff) else {
+        return .None
+    }
+    let coll = comparison_coll(q, bn.lhs, bn.rhs)
+    .Some(ExprKind.CmpCol(CmpCol { col: ci, op, lit, aff, coll }))
 }
 
 priv fn record_need(mut q: Query, e: ExprId, sample: bool) {

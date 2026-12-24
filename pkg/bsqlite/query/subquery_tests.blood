@@ -168,6 +168,58 @@ test "set_index_entry and lookup_row_scalar bounds-check SET_ERR_BIT across eval
     assert tmp.len() == 3
 }
 
+/// Run `sql` with one synthetic `o.k` outer binding and return its chosen `Plan`.
+priv fn inner_plan_with_outer(
+    mut db: Database,
+    sql: str,
+    aff: Affinity,
+    move val: OwnedVal,
+) -> Plan needs { std.sys.Fs } fails { Error } {
+    fresh_catalog(mut db.session)?
+    let .Some(cat) = db.session.catalog else { fail .Corrupt }
+    let q = statement_with_key(sql, [], db.session.hash_key)?
+    let col = result_column("k", aff, .Binary, 0)
+    q.outer = .Some(OuterScope {
+        name: "o",
+        cols: [move col],
+        vals: [move val],
+        rowid: 1,
+        without_rowid: true,
+    })
+    let env = Scope {
+        tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key,
+    }
+    let rel = relation()
+    let out = Output.memory()
+    let mode = Run { destination: .Typed, depth: 1, trusted_indexes: db.session.trusted }
+    let res = run_query(mut db.session.pager, mut q, cat.schema, mut env, mode, mut rel, mut out)?
+    res.plan
+}
+
+priv fn sq_plan_tag(p: Plan) -> str {
+    match p {
+        .IndexEq => "IndexEq",
+        .IndexRange => "IndexRange",
+        .IndexScan => "IndexScan",
+        .TableScan => "TableScan",
+        .RowidSeek(k) => "RowidSeek($k)",
+        .RowidRange => "RowidRange",
+        _ => "Other",
+    }
+}
+
+/// Assert `inner_plan_with_outer` picks the expected access plan shape.
+priv fn assert_plan(
+    mut db: Database,
+    sql: str,
+    aff: Affinity,
+    move val: OwnedVal,
+    want: Plan,
+) needs { std.sys.Fs } fails { Error } {
+    let got = inner_plan_with_outer(mut db, sql, aff, move val)?
+    assert sq_plan_tag(got) == sq_plan_tag(want)
+}
+
 test "outer-only aggregate in correlated subquery returns Unsupported" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/sq_outer_agg", "")?
@@ -324,5 +376,116 @@ test "derived, CTE, and view REAL columns promote compound integers" {
             let big_q = "${big_cte}SELECT typeof(r) FROM w WHERE r = 9007199254740992"
             assert tp_rows(mut db, big_q) == "real"
         }
+    }
+}
+
+test "correlated subquery folds safe affinity-bearing outer comparisons for index seeks" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/sq_corr_idx", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE xi(k INT, v INT); CREATE INDEX xik ON xi(k);")?
+        let _ = db.exec("CREATE TABLE xr(k REAL, v INT); CREATE INDEX xrk ON xr(k);")?
+        let _ = db.exec("CREATE TABLE xt(k TEXT, v INT); CREATE INDEX xtk ON xt(k);")?
+        let _ = db.exec("CREATE TABLE xb(k BLOB, v INT); CREATE INDEX xbk ON xb(k);")?
+        let _ = db.exec("CREATE TABLE xn(k, v INT); CREATE INDEX xnk ON xn(k);")?
+        let _ = db.exec("CREATE TABLE xp(id INTEGER PRIMARY KEY, v INT);")?
+        let _ = db.exec("CREATE TABLE xnc(k TEXT COLLATE NOCASE, v INT);")?
+        let _ = db.exec("CREATE INDEX xnck ON xnc(k);")?
+        let _ = db.exec("INSERT INTO xi VALUES(1,1),(1,10),(2,20);")?
+        let _ = db.exec("INSERT INTO xr VALUES(1.0,10),(1.5,15),(2.0,20);")?
+        let _ = db.exec("INSERT INTO xt VALUES('01',10),('1',20),('abc',30);")?
+        let _ = db.exec("INSERT INTO xb VALUES(1,10),('1',20),('01',30);")?
+        let _ = db.exec("INSERT INTO xn VALUES(1,10),('1',20),('01',30);")?
+        let _ = db.exec("INSERT INTO xp VALUES(1,1),(2,20);")?
+        let _ = db.exec("INSERT INTO xnc VALUES('Abc',99);")?
+
+        let s_i = "SELECT xi.v FROM xi WHERE xi.k = o.k AND xi.v = o.k"
+        assert_plan(mut db, s_i, .Integer, .Int(1), .IndexEq)?
+        assert_plan(mut db, s_i, .Real, .Real(1.0), .IndexEq)?
+        assert_plan(mut db, s_i, .Text, .Text(own_bytes(b"01")), .IndexEq)?
+        let s_r = "SELECT xr.v FROM xr WHERE xr.k = o.k AND xr.v > 0"
+        assert_plan(mut db, s_r, .Integer, .Int(1), .IndexEq)?
+        let s_b = "SELECT xb.v FROM xb WHERE xb.k = o.k AND xb.v > 0"
+        assert_plan(mut db, s_b, .Blob, .Int(1), .IndexEq)?
+        assert_plan(mut db, s_b, .Text, .Text(own_bytes(b"1")), .IndexEq)?
+        assert_plan(mut db, s_b, .Integer, .Int(1), .TableScan)?
+        // Untyped column `xn.k` carries BLOB affinity in SQLite, so TEXT outer is safe.
+        let s_n = "SELECT xn.v FROM xn WHERE xn.k = o.k AND xn.v > 0"
+        assert_plan(mut db, s_n, .Blob, .Int(1), .IndexEq)?
+        assert_plan(mut db, s_n, .Text, .Text(own_bytes(b"1")), .IndexEq)?
+        assert_plan(mut db, s_n, .Integer, .Int(1), .TableScan)?
+        assert folded_comparison_affinity(.None, .None) == .Some(.None)
+        assert folded_comparison_affinity(.None, .Blob) == .Some(.None)
+        assert folded_comparison_affinity(.None, .Text) is .None
+        assert folded_comparison_affinity(.None, .Integer) is .None
+        assert folded_comparison_affinity(.Text, .Integer) is .None
+        assert folded_comparison_affinity(.Text, .Text) == .Some(.Blob)
+        let s_t = "SELECT xt.v FROM xt WHERE xt.k = o.k AND xt.v > 0"
+        assert_plan(mut db, s_t, .Text, .Text(own_bytes(b"abc")), .IndexEq)?
+        assert_plan(mut db, s_t, .Blob, .Int(1), .IndexEq)?
+        assert_plan(mut db, s_t, .Integer, .Int(1), .TableScan)?
+        let s_p = "SELECT xp.v FROM xp WHERE xp.id = o.k AND xp.v = o.k"
+        assert_plan(mut db, s_p, .Integer, .Int(2), .RowidSeek(2))?
+        let s_rng = "SELECT xi.v FROM xi WHERE xi.k BETWEEN o.k AND o.k"
+        assert_plan(mut db, s_rng, .Integer, .Int(1), .IndexRange)?
+        let s_nc1 = "SELECT xnc.v FROM xnc WHERE xnc.k = o.k AND xnc.v > 0"
+        assert_plan(mut db, s_nc1, .Text, .Text(own_bytes(b"abc")), .IndexEq)?
+        let s_nc2 = "SELECT xnc.v FROM xnc WHERE o.k = xnc.k AND xnc.v > 0"
+        assert_plan(mut db, s_nc2, .Text, .Text(own_bytes(b"abc")), .TableScan)?
+        let s_eq_ord1 = "SELECT xt.v FROM xt WHERE xt.k > o.k AND xt.k = '1'"
+        assert_plan(mut db, s_eq_ord1, .Text, .Text(own_bytes(b"0")), .IndexEq)?
+        let s_eq_ord2 = "SELECT xt.v FROM xt WHERE xt.k > '0' AND xt.k = o.k"
+        assert_plan(mut db, s_eq_ord2, .Text, .Text(own_bytes(b"1")), .IndexEq)?
+
+        // End-to-end correlated affinity and collation parity with SQLite (two outer refs).
+        let _ = db.exec("CREATE TABLE oi(k INT); INSERT INTO oi VALUES(1),(2);")?
+        let _ = db.exec("CREATE TABLE ot(k TEXT); INSERT INTO ot VALUES('01'),('1'),('abc');")?
+        let _ = db.exec("CREATE TABLE ob(k BLOB); INSERT INTO ob VALUES(1),('1'),('01');")?
+        let _ = db.exec("CREATE TABLE or1(k REAL); INSERT INTO or1 VALUES(1.0),(1.5),(2.0);")?
+        let _ = db.exec("CREATE TABLE xibig(k INT, v INT); CREATE INDEX xibigk ON xibig(k);")?
+        let _ = db.exec("INSERT INTO xibig VALUES(9007199254740992,1),(9007199254740993,2);")?
+        let _ = db.exec("CREATE TABLE orbig(k REAL);")?
+        let _ = db.exec("INSERT INTO orbig VALUES(9007199254740992.0);")?
+
+        let q0 = "SELECT oi.k, (SELECT xi.v FROM xi WHERE xi.k = oi.k AND xi.v = oi.k) "
+        assert tp_rows(mut db, "${q0}FROM oi ORDER BY oi.k") == "1,1;2,NULL"
+        let q1 = "SELECT ot.k, (SELECT xt.v FROM xt WHERE xt.k = ot.k AND ot.k IS NOT NULL) "
+        assert tp_rows(mut db, "${q1}FROM ot ORDER BY ot.k") == "01,10;1,20;abc,30"
+        let q2a = "SELECT xi.v FROM xi WHERE xi.k = ot.k AND ot.k IS NOT NULL ORDER BY xi.v"
+        assert tp_rows(mut db, "SELECT ot.k, ($q2a) FROM ot ORDER BY ot.k") ==
+            "01,1;1,1;abc,NULL"
+        let q3a = "SELECT xt.v FROM xt WHERE xt.k = oi.k AND oi.k IS NOT NULL ORDER BY xt.v"
+        assert tp_rows(mut db, "SELECT oi.k, ($q3a) FROM oi ORDER BY oi.k") == "1,10;2,NULL"
+        let q4a = "SELECT count(*) FROM xb WHERE xb.k = oi.k AND oi.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT oi.k, ($q4a) FROM oi ORDER BY oi.k") == "1,3;2,0"
+        let q5a = "SELECT count(*) FROM xb WHERE xb.k = ot.k AND ot.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ot.k, ($q5a) FROM ot ORDER BY ot.k") == "01,1;1,1;abc,0"
+        let q6a = "SELECT count(*) FROM xb WHERE xb.k = ob.k AND ob.k IS NOT NULL"
+        let q6b = "SELECT ob.k, typeof(ob.k), ($q6a) FROM ob ORDER BY typeof(ob.k), ob.k"
+        assert tp_rows(mut db, q6b) == "1,integer,1;01,text,1;1,text,1"
+        let q7a = "SELECT count(*) FROM xn WHERE xn.k = oi.k AND oi.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT oi.k, ($q7a) FROM oi ORDER BY oi.k") == "1,3;2,0"
+        let q7b = "SELECT count(*) FROM xn WHERE xn.k = ot.k AND ot.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ot.k, ($q7b) FROM ot ORDER BY ot.k") == "01,1;1,1;abc,0"
+        let q8a = "SELECT xr.v FROM xr WHERE xr.k = oi.k AND oi.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT oi.k, ($q8a) FROM oi ORDER BY oi.k") == "1,10;2,20"
+        let q9a = "SELECT xr.v FROM xr WHERE xr.k = ot.k AND ot.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ot.k, ($q9a) FROM ot ORDER BY ot.k") == "01,10;1,10;abc,NULL"
+        let q10a = "SELECT xi.v FROM xi WHERE xi.k = or1.k AND or1.k IS NOT NULL ORDER BY xi.v"
+        assert tp_rows(mut db, "SELECT ($q10a) FROM or1 ORDER BY or1.k") == "1;NULL;20"
+        let q11a = "SELECT xnc.v FROM xnc WHERE xnc.k = ot.k AND ot.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ot.k, ($q11a) FROM ot ORDER BY ot.k") ==
+            "01,NULL;1,NULL;abc,99"
+        let q12a = "SELECT xnc.v FROM xnc WHERE ot.k = xnc.k AND ot.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ot.k, ($q12a) FROM ot ORDER BY ot.k") ==
+            "01,NULL;1,NULL;abc,NULL"
+        let q13a = "SELECT count(*) FROM xt WHERE xt.k = w.k AND w.k IS NOT NULL"
+        let q13b = "SELECT ($q13a) FROM (SELECT k FROM ot UNION ALL SELECT 1) w"
+        assert tp_rows(mut db, q13b) == "1;1;1;0"
+        let q14a = "SELECT count(*) FROM xt WHERE xt.k = w.k AND xt.k = '1' AND w.k IS NOT NULL"
+        let q14b = "SELECT ($q14a) FROM (SELECT k FROM ot UNION ALL SELECT 1) w"
+        assert tp_rows(mut db, q14b) == "0;1;0;0"
+        let q15a = "SELECT count(*) FROM xibig WHERE xibig.k = orbig.k AND orbig.k IS NOT NULL"
+        assert tp_rows(mut db, "SELECT ($q15a) FROM orbig") == "1"
     }
 }

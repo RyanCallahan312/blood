@@ -34,7 +34,7 @@ pub fn SchemaElement.with_logical(move e: SchemaElement, logical: LogicalType) -
         e.scale = .Some(scale)
     }
     e.is_unsigned = logical is .Integer { signed: false, .. }
-    e.is_non_lex_bytes = logical is .Decimal { .. } | .Uuid | .Float16 | .Geometry(_) | .Geography { .. } | .Unrecognized
+    e.is_non_lex_bytes = logical is .Decimal { .. } | .Uuid | .Float16 | .Geometry(_) | .Geography { .. } | .Interval | .Unrecognized
     e.logical_type = if logical is .Interval | .Unrecognized { .None } else { .Some(logical.clone()) }
     e
 }

@@ -12,7 +12,8 @@ pub enum PageVersion {
 @derive(Copy, Eq, Show)
 pub struct ColumnOptions {
     pub codec: CompressionCodec = .Snappy,
-    /// Encoding for values outside a dictionary. `.None` means PLAIN.
+    /// Encoding for values outside a dictionary. `.None` means PLAIN. `RleDictionary` keeps the dictionary even
+    /// when it doesn't help, and `PlainDictionary` does the same under the encoding's deprecated name.
     pub encoding: Option<Encoding> = .None,
     /// Try dictionary encoding, falling back when the dictionary grows too large or doesn't help.
     pub dictionary: bool = true,
@@ -41,7 +42,14 @@ pub struct WriteOptions {
     pub max_bound_bytes: u64 = 64,
     /// Order floating-point bounds by IEEE 754 totalOrder. Readers that don't know it ignore them.
     pub float_total_order: bool = false,
+    /// Store the levels of V1 pages in the deprecated `BIT_PACKED` encoding, for old readers. PyArrow 27.0.0 and
+    /// DuckDB 2.0.1 misread such levels, because they don't unpack them in the order the format gives.
+    pub bit_packed_levels: bool = false,
     pub created_by: str = "blood-parquet",
+    /// Number stored as the file's version. The format asks writers for 1, whatever features they use.
+    pub file_version: i32 = 1,
+    /// Bytes for the footer's binary protocol extension, which other readers skip.
+    pub footer_extension: Option<Vec<u8>> = .None,
     pub key_value_metadata: Vec<KeyValue> = [],
     /// How the caller sorted the rows. The writer records it without checking.
     pub sorting_columns: Vec<SortingColumn> = [],

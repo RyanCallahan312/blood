@@ -90,13 +90,33 @@ priv fn encode_values(e: Encoding, v: Values, from: u64, to: u64, mut out: Vec<u
     }
 }
 
-/// Append levels as RLE and count each one in `histogram`.
-priv fn encode_levels(levels: [u16], max_level: u64, with_length: bool, mut histogram: [i64], mut out: Vec<u8>) {
+/// Append levels most significant bit first, without a length, as the deprecated `BIT_PACKED` does.
+priv fn encode_levels_bit_packed(levels: [u32], width: u64, mut out: Vec<u8>) {
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for level in levels {
+        acc = acc << width | level.to_u64()
+        bits += width
+        while bits >= 8 {
+            bits -= 8
+            out.push_byte((acc >> bits & 255).to_u8())
+        }
+        acc = acc & ((1u64 << bits) - 1)
+    }
+    if bits > 0 { out.push_byte((acc << (8 - bits) & 255).to_u8()) }
+}
+
+/// Append levels in `encoding`, which is RLE or `BIT_PACKED`, and count each one in `histogram`.
+priv fn encode_levels(levels: [u16], max_level: u64, encoding: Encoding, with_length: bool, mut histogram: [i64], mut out: Vec<u8>) {
     let wide: Vec<u32> = []
     wide.reserve(levels.len())
     for level in levels {
         histogram[level.to_u64()] += 1
         wide.push(level.to_u32())
+    }
+    if encoding == .BitPacked {
+        encode_levels_bit_packed(wide, level_bit_width(max_level), mut out)
+        return
     }
     let at: u64 = out.len()
     if with_length { out.push_u32_le(0) }
@@ -178,6 +198,11 @@ priv fn write_chunk(
     let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
     let asks_dictionary: bool = column.encoding is .Some(.RleDictionary) | .Some(.PlainDictionary)
     let encoding: Encoding = if asks_dictionary { .Plain } else { column.encoding ?? .Plain }
+    // The older name labels both the dictionary page and the pages that use it.
+    let is_old_name: bool = column.encoding == .Some(.PlainDictionary)
+    let coded: Encoding = if is_old_name { .PlainDictionary } else { .RleDictionary }
+    let entry_encoding: Encoding = if is_old_name { .PlainDictionary } else { .Plain }
+    let level_encoding: Encoding = if options.bit_packed_levels && options.page_version == .V1 { .BitPacked } else { .Rle }
     let try_dictionary: bool = (column.dictionary || asks_dictionary) && leaf.phys_type != .Boolean && c.values.len() > 0
     let dictionary = new_dictionary(leaf.phys_type, c.values.width)
     let data: Vec<u8> = []
@@ -211,7 +236,7 @@ priv fn write_chunk(
                 let width: u64 = std.num.max(1, bits_needed(std.num.max(1, dictionary.keys.len()) - 1))
                 values.push_byte(width.to_u8())
                 encode_rle(indices, width, mut values)
-                page_encoding = .RleDictionary
+                page_encoding = coded
                 // Drop a dictionary that already costs more than plain values would.
                 if first_page && !asks_dictionary && present > 0 && dictionary.size + values.len() >= plain_size(c.values, span.values) {
                     try_dictionary = false
@@ -224,19 +249,19 @@ priv fn write_chunk(
             }
         }
         first_page = false
-        if page_encoding != .RleDictionary { encode_values(encoding, c.values, span.values.start, span.values.end, mut values)? }
-        if page_encoding == .RleDictionary { dictionary_pages += 1 } else { other_pages += 1 }
+        if page_encoding != coded { encode_values(encoding, c.values, span.values.start, span.values.end, mut values)? }
+        if page_encoding == coded { dictionary_pages += 1 } else { other_pages += 1 }
         let rep: Vec<i64> = Vec.filled(leaf.max_rep + 1, 0)
         let def: Vec<i64> = Vec.filled(leaf.max_def + 1, 0)
         let is_v1: bool = options.page_version == .V1
         if leaf.max_rep > 0 {
-            encode_levels(c.rep_levels.view_of()[span.slots.start..span.slots.end], leaf.max_rep, is_v1, mut rep, mut levels)
+            encode_levels(c.rep_levels.view_of()[span.slots.start..span.slots.end], leaf.max_rep, level_encoding, is_v1, mut rep, mut levels)
         } else {
             rep[0] = slots.to_i64()
         }
         let rep_len: u64 = levels.len()
         if leaf.max_def > 0 {
-            encode_levels(c.def_levels.view_of()[span.slots.start..span.slots.end], leaf.max_def, is_v1, mut def, mut levels)
+            encode_levels(c.def_levels.view_of()[span.slots.start..span.slots.end], leaf.max_def, level_encoding, is_v1, mut def, mut levels)
         } else {
             def[0] = slots.to_i64()
         }
@@ -263,7 +288,7 @@ priv fn write_chunk(
                 compress_page(column.codec, levels, mut scratch, mut packed)?
             }
             hdr.data_v1 = .Some(DataPageHeader {
-                num_values: page_size_i32(slots)?, encoding: page_encoding, def_level_encoding: .Rle, rep_level_encoding: .Rle,
+                num_values: page_size_i32(slots)?, encoding: page_encoding, def_level_encoding: level_encoding, rep_level_encoding: level_encoding,
             })
         } else {
             packed.push_bytes(levels)
@@ -343,24 +368,24 @@ priv fn write_chunk(
             compressed_page_size: page_size_i32(packed.len())?,
             crc: if options.page_crc { .Some(std.hash.crc32(packed).to_i32()) } else { .None },
             data_v1: .None, data_v2: .None,
-            dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: .Plain, is_sorted: is_sorted_dictionary(dictionary, order) }),
+            dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: entry_encoding, is_sorted: is_sorted_dictionary(dictionary, order) }),
         }
         let plain: Vec<u8> = []
         write_page_header(mut plain, hdr, .None)
         push_part(cipher, mut nonces, MODULE_DICTIONARY_HEADER, plain, mut bytes)?
         uncompressed += bytes.len() + values.len()
         bytes.push_bytes(packed)
-        encodings.push(.RleDictionary)
-        encodings.push(.Plain)
-        stats.push(PageEncodingStats { page_type: .DictionaryPage, encoding: .Plain, count: 1 })
+        encodings.push(coded)
+        if entry_encoding != coded { encodings.push(entry_encoding) }
+        stats.push(PageEncodingStats { page_type: .DictionaryPage, encoding: entry_encoding, count: 1 })
     }
     let data_type: PageType = if options.page_version == .V1 { .DataPage } else { .DataPageV2 }
-    if dictionary_pages > 0 { stats.push(PageEncodingStats { page_type: data_type, encoding: .RleDictionary, count: dictionary_pages }) }
+    if dictionary_pages > 0 { stats.push(PageEncodingStats { page_type: data_type, encoding: coded, count: dictionary_pages }) }
     if other_pages > 0 {
         stats.push(PageEncodingStats { page_type: data_type, encoding, count: other_pages })
         if !encodings.contains(encoding) { encodings.push(encoding) }
     }
-    if (leaf.max_def > 0 || leaf.max_rep > 0) && !encodings.contains(.Rle) { encodings.push(.Rle) }
+    if (leaf.max_def > 0 || leaf.max_rep > 0) && !encodings.contains(level_encoding) { encodings.push(level_encoding) }
     let first_data: u64 = bytes.len()
     for loc in mut offsets.page_locations { loc.offset += first_data.to_i64() }
     bytes.append_move(move data)

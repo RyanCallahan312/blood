@@ -241,23 +241,38 @@ priv fn pkg_git_local_commit(mirror: str, spec: str) -> Option<str> needs { std.
     if pkg_git_is_commit_sha(out) { .Some(out) } else { .None }
 }
 
-priv fn pkg_git_local_resolve_ref(mirror: str, rev: str) -> Option<str> needs { std.os.Libc } {
-    if pkg_git_is_commit_sha(rev) || rev == "HEAD" || rev.starts_with("refs/") {
-        return pkg_git_local_commit(mirror, rev)
-    }
-    if pkg_git_local_commit(mirror, "refs/tags/$rev") is .Some(sha) { return .Some(sha) }
-    if pkg_git_local_commit(mirror, "refs/heads/$rev") is .Some(sha) { return .Some(sha) }
-    pkg_git_local_commit(mirror, rev)
-}
-
-/// Returns `.Some(sha)` when `sha` is contained by a branch or tag ref in `mirror`.
-priv fn pkg_git_local_on_a_ref(mirror: str, sha: str) -> Option<str> needs { std.os.Libc } {
-    if !pkg_git_is_commit_sha(sha) { return .None }
-    let out = try {
-        pkg_cache_git(["--git-dir", mirror.clone(), "for-each-ref", "--count=1", "--contains=$sha", "--", "refs/heads", "refs/tags"], .None)?
+/// Resolves an exact `refs/...` name in `mirror` without Git's `rev-parse` prefix expansion
+/// (so `refs/tags/x` cannot fall back to `refs/refs/tags/x`), then peels it to a commit.
+priv fn pkg_git_local_exact_ref(mirror: str, full_ref: str) -> Option<str> needs { std.os.Libc } {
+    if !full_ref.starts_with("refs/") { return .None }
+    let oid = try {
+        pkg_cache_git(["--git-dir", mirror.clone(), "show-ref", "--verify", "--hash", "--", full_ref.clone()], .None)?
     } catch {
         PkgFault => return .None
     }
+    if !pkg_git_is_commit_sha(oid) { return .None }
+    pkg_git_local_commit(mirror, oid)
+}
+
+priv fn pkg_git_local_resolve_ref(mirror: str, rev: str) -> Option<str> needs { std.os.Libc } {
+    if rev.starts_with("refs/") {
+        return pkg_git_local_exact_ref(mirror, rev)
+    }
+    if pkg_git_is_commit_sha(rev) || rev == "HEAD" {
+        return pkg_git_local_commit(mirror, rev)
+    }
+    if pkg_git_local_exact_ref(mirror, "refs/tags/$rev") is .Some(sha) { return .Some(sha) }
+    if pkg_git_local_exact_ref(mirror, "refs/heads/$rev") is .Some(sha) { return .Some(sha) }
+    pkg_git_local_commit(mirror, rev)
+}
+
+/// Returns `.Some(sha)` when `sha` is contained by a `refs/heads/` or `refs/tags/` ref in
+/// `mirror`, `.None` when `sha` is absent from `mirror` or on no such ref, and fails with
+/// `PkgFault` if the containment query itself fails on a present commit.
+priv fn pkg_git_local_on_a_ref(mirror: str, sha: str) -> Option<str> needs { std.os.Libc } fails { PkgFault } {
+    if !pkg_git_is_commit_sha(sha) { return .None }
+    if pkg_git_local_commit(mirror, sha) is .None { return .None }
+    let out = pkg_cache_git(["--git-dir", mirror.clone(), "for-each-ref", "--count=1", "--contains=$sha", "--", "refs/heads/", "refs/tags/"], .None)?
     if out != "" { .Some(sha.clone()) } else { .None }
 }
 
@@ -310,7 +325,7 @@ priv fn pkg_git_lookup_mirror_shared(
     let found: Option<str> = match query {
         .Ref(r) => pkg_git_local_resolve_ref(mirror, r)
         .Commit(c) => pkg_git_local_commit(mirror, c)
-        .OnRef(s) => pkg_git_local_on_a_ref(mirror, s)
+        .OnRef(s) => pkg_git_local_on_a_ref(mirror, s)?
     }
     match found {
         .Some(sha) => PkgGitMirrorLookup.Hit(sha)
@@ -426,11 +441,11 @@ priv fn pkg_git_commit_on_a_ref(
     let lock_fd = pkg_git_lock_acquire(pkg_git_mirror_lock(cache, url))?
     defer pkg_git_lock_release(move lock_fd)
     pkg_git_clone_mirror_locked(git_root, mirror, url, proto)?
-    if pkg_git_local_on_a_ref(mirror, sha) is .Some { return true }
+    if pkg_git_local_on_a_ref(mirror, sha)? is .Some { return true }
     pkg_git_verify_origin(mirror, url)?
     if proto is .Https { pkg_git_check_no_redirect_override(mirror, url)? }
     let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--prune", "--no-tags", "--refmap=", "--", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], proto)?
-    pkg_git_local_on_a_ref(mirror, sha) is .Some
+    pkg_git_local_on_a_ref(mirror, sha)? is .Some
 }
 
 priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc } fails { PkgFault } {
@@ -439,7 +454,7 @@ priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs {
         return
     }
     if fetch_ref.starts_with("refs/") {
-        if pkg_git_local_commit(mirror, fetch_ref) is .Some(cur) && cur == sha { return }
+        if pkg_git_local_exact_ref(mirror, fetch_ref) is .Some(cur) && cur == sha { return }
         let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", fetch_ref.clone(), sha.clone()], PkgGitProto.None)?
     }
 }

@@ -100,10 +100,29 @@ priv fn store_table(mut env: Scope, move rel: Relation) -> u64 fails { Error } {
     id
 }
 
+/// Promote integral values to `REAL` in materialized derived, CTE, and view
+/// columns carrying `REAL` affinity, matching SQLite's `OP_RealAffinity` when
+/// reading a subquery or view without altering top-level or scalar compounds.
+priv fn apply_relation_real_affinity(mut rel: Relation) {
+    let has_real = for c in rel.cols {
+        if c.affinity is .Real { break true }
+    } else { false }
+    if !has_real { return }
+    for row in mut rel.rows {
+        let n = std.num.min(row.vals.len(), rel.cols.len())
+        for k in 0..n {
+            if rel.cols[k].affinity is .Real && row.vals[k] is .Int(v) {
+                row.vals[k] = .Real(v.to_f64())
+            }
+        }
+    }
+}
+
 priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q: Query) -> Relation needs { std.sys.Fs } fails { Error } {
     let rel: Relation = relation()
     let sink = Output.memory()
     let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth }, mut rel, mut sink)?
+    apply_relation_real_affinity(mut rel)
     rel
 }
 

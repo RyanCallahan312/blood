@@ -241,3 +241,88 @@ test "outer-only aggregate in correlated subquery returns Unsupported" {
         assert tp_rows(mut db, "SELECT v FROM log") == "3"
     }
 }
+
+test "derived, CTE, and view REAL columns promote compound integers" {
+    provide { std.sys.MemFs } {
+        for fp in ["1", "0"] {
+            let db = Database.open_writer("/sq_union_real_$fp", "")?
+            defer Database.close(move db)
+            db.session.pager.fast_paths = fp == "1"
+            let _ = db.exec("CREATE TABLE rf(x REAL); INSERT INTO rf VALUES(1.5);")?
+            let _ = db.exec("CREATE TABLE rf2(x REAL); INSERT INTO rf2 VALUES(2);")?
+            let _ = db.exec("CREATE TABLE ri(y INT); INSERT INTO ri VALUES(2);")?
+            let _ = db.exec("CREATE TABLE rn(n); INSERT INTO rn VALUES(4);")?
+            let _ = db.exec("CREATE VIEW vw AS SELECT x AS r FROM rf UNION ALL SELECT 2;")?
+
+            let cte_sql = "WITH w(r) AS (SELECT x FROM rf UNION SELECT 2) "
+            let cte = db.query("${cte_sql}SELECT r, typeof(r) FROM w ORDER BY r")?
+            assert cte.rows.len() == 2
+            assert cte.rows[1].vals[0] is .Real(v0) && v0 == 2.0
+            assert tp_rows(mut db, "${cte_sql}SELECT typeof(r) FROM w ORDER BY r") == "real;real"
+
+            let der_src = "(SELECT x AS r FROM rf UNION ALL SELECT y FROM ri)"
+            let der = db.query("SELECT r, typeof(r) FROM $der_src ORDER BY r")?
+            assert der.rows.len() == 2
+            assert der.rows[1].vals[0] is .Real(v1) && v1 == 2.0
+            assert tp_rows(mut db, "SELECT typeof(r) FROM $der_src ORDER BY r") == "real;real"
+
+            let div = db.query("SELECT r / 4 FROM $der_src ORDER BY r")?
+            assert div.rows[1].vals[0] is .Real(dv) && dv == 0.5
+
+            let rev_src = "(SELECT y AS r FROM ri UNION ALL SELECT x FROM rf)"
+            let none_src = "(SELECT x AS r FROM rf UNION ALL SELECT n FROM rn)"
+            let sub_src = "(SELECT x AS r FROM rf UNION ALL SELECT (SELECT 2))"
+            let lit_first = "(SELECT 2 AS r UNION ALL SELECT x FROM rf)"
+            let cases: [(str, str)] = [
+                ("SELECT typeof(r) FROM vw ORDER BY r", "real;real"),
+                ("SELECT typeof(r) FROM $lit_first ORDER BY r", "real;real"),
+                ("SELECT typeof(r) FROM (SELECT x AS r FROM rf2 UNION SELECT y FROM ri)", "real"),
+                ("SELECT typeof(r) FROM (SELECT x AS r FROM rf2 INTERSECT SELECT y FROM ri)",
+                    "real"),
+                ("SELECT typeof(r) FROM $rev_src ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM $none_src ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM (SELECT x AS r FROM rf UNION ALL SELECT '2') ORDER BY r",
+                    "real;text"),
+                ("SELECT typeof(r) FROM $sub_src ORDER BY r", "real;integer"),
+                ("SELECT typeof(r) FROM (SELECT x + 0 AS r FROM rf UNION ALL SELECT 2) ORDER BY r",
+                    "real;integer"),
+                ("SELECT typeof((SELECT x FROM rf UNION ALL SELECT 2 LIMIT 1 OFFSET 1))",
+                    "integer"),
+            ]
+            for (sql, want) in cases {
+                assert tp_rows(mut db, sql) == want
+            }
+
+            let mat_cte = "WITH w(r) AS MATERIALIZED (SELECT x FROM rf UNION ALL SELECT 2) "
+            assert tp_rows(mut db, "${mat_cte}SELECT typeof(r) FROM w ORDER BY r") == "real;real"
+            let null_first = "SELECT NULL AS r UNION ALL SELECT x FROM rf UNION ALL SELECT 2"
+            assert tp_rows(mut db, "SELECT typeof(r) FROM ($null_first) ORDER BY r") ==
+                "null;real;real"
+            let mix_txt = "SELECT x AS r FROM rf UNION ALL SELECT 2 UNION ALL SELECT '3'"
+            assert tp_rows(mut db, "SELECT typeof(r) FROM ($mix_txt) ORDER BY r") ==
+                "real;integer;text"
+            let lit_src = "(SELECT x AS r FROM rf UNION ALL SELECT 2)"
+            let sub_der = "SELECT typeof((SELECT r FROM $lit_src LIMIT 1 OFFSET 1))"
+            assert tp_rows(mut db, sub_der) == "real"
+            let j_sql = "SELECT typeof(w.r) FROM $lit_src w JOIN ri ON w.r = ri.y"
+            assert tp_rows(mut db, j_sql) == "real"
+            let g_sql = "SELECT typeof(w.r), count(*) FROM $lit_src w GROUP BY w.r ORDER BY w.r"
+            assert tp_rows(mut db, g_sql) == "real,1;real,1"
+            let c_sql = "SELECT (SELECT typeof(w.r)) FROM $lit_src w ORDER BY w.r"
+            assert tp_rows(mut db, c_sql) == "real;real"
+
+            // Top-level compound rows keep their integer storage class.
+            let _ = db.exec("CREATE TABLE out_u(a);")?
+            let _ = db.exec("INSERT INTO out_u SELECT x FROM rf UNION ALL SELECT y FROM ri;")?
+            assert tp_rows(mut db, "SELECT typeof(a) FROM out_u ORDER BY a") == "real;integer"
+            let raw = db.query("SELECT x FROM rf UNION ALL SELECT y FROM ri ORDER BY 1")?
+            assert raw.rows[1].vals[0] is .Int(ri_v) && ri_v == 2
+
+            // Large integers round to REAL consistently on materialized CTE reads.
+            let big_src = "SELECT x FROM rf UNION ALL SELECT 9007199254740993"
+            let big_cte = "WITH w(r) AS MATERIALIZED ($big_src) "
+            let big_q = "${big_cte}SELECT typeof(r) FROM w WHERE r = 9007199254740992"
+            assert tp_rows(mut db, big_q) == "real"
+        }
+    }
+}

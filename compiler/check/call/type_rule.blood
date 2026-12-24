@@ -134,7 +134,33 @@ priv fn blocker_decl(env: Env, bc: BlockerContext, ownership: blood.DeclOwnershi
     else { Option.None }
 }
 
+/// `std.sync.SingleFlight` stores in-flight `Flight<K, V, E>` addresses as raw `u64` entries inside
+/// `Shared<Mutex<Map<FlightName, ()>>>`, so its type arguments do not appear in its fields.
+priv const STD_SYNC_SINGLE_FLIGHT_ORIGIN: blood.NominalOrigin = blood.NominalOrigin { a: 0x69612bc0b045d23a, b: 0x02c8016715357b42 }
+
+/// Whether `origin` stores or hands out values of its type arguments behind an opaque integer handle
+/// rather than a typed field. `Guard` and `SharedCell` cover `Shared`, `Channel`, `Sink`, and
+/// `Receiver` (plus `Mutex` and `Atomic`, whose fields already name `T`); `SingleFlight` takes
+/// three type arguments and stays outside the single-argument `nominal_crossing` variants.
+priv fn has_opaque_payload(origin: blood.NominalOrigin) -> bool {
+    blood.own.nominal_crossing(origin) is .Guard | .SharedCell
+        || origin == STD_SYNC_SINGLE_FLIGHT_ORIGIN
+}
+
+priv fn blocker_opaque_args(env: Env, mut s: State, mut bc: BlockerContext, fi: u64) -> Option<CopyBlocker> fails { blood.Unsupported } {
+    let argc = bc.frames[fi].args.len()
+    for i in 0..argc {
+        let arg: blood.TyId = bc.frames[fi].args[i]
+        if blocker_walk(env, mut s, mut bc, 0, arg)? is .Some(inner) {
+            break .Some(.Element { inner })
+        }
+    } else { .None }
+}
+
 priv fn blocker_sig(env: Env, mut s: State, mut bc: BlockerContext, fi: u64, sig: blood.Sig) -> Option<CopyBlocker> fails { blood.Unsupported } {
+    if bc.rule is .NoReferences | .NoSite && sig.node is .Struct { origin, .. } && origin == blood.STD_SITE_ORIGIN {
+        return .Some(.Site)
+    }
     // A negative field witness needs its path. Such rows (and any with a
     // reference, linear child or open argument) are never installed as shells.
     if bc.frames[fi].row is .Some(row) && env.sigs.shell(row.to_u64()) is .Some(facts) {
@@ -144,10 +170,7 @@ priv fn blocker_sig(env: Env, mut s: State, mut bc: BlockerContext, fi: u64, sig
         }
         let shell_im = facts.has(blood.SHELL_INLINE_CELL) || (facts.packet & 3u8) == 2u8 || (facts.has(blood.SHELL_NOT_CLONE) && !facts.has(blood.SHELL_LINEAR))
         match sig.node {
-            .Struct { origin, ownership, interior_mut, .. } => {
-                if origin == blood.STD_SITE_ORIGIN && bc.rule is .NoReferences | .NoSite { return .Some(.Site) }
-                return blocker_decl(env, bc, ownership, interior_mut || shell_im)
-            }
+            blood.SigNode.Struct { ownership, interior_mut, .. } => return blocker_decl(env, bc, ownership, interior_mut || shell_im)
             blood.SigNode.Enum { ownership, .. } => return blocker_decl(env, bc, ownership, shell_im)
             _ => fail missing(bc.at, blood.Construct.Malformed)
         }
@@ -157,10 +180,13 @@ priv fn blocker_sig(env: Env, mut s: State, mut bc: BlockerContext, fi: u64, sig
             Option.Some(value) => Option.Some(value)
             .None => if bc.rule is .NoReferences && blood.own.is_scope_ref_origin(origin) {
                 .Some(.Reference)
-            } else if origin == blood.STD_SITE_ORIGIN && bc.rule is .NoReferences | .NoSite {
-                .Some(.Site)
             } else {
-                blocker_fields(env, mut s, mut bc, fi, fields, "")?
+                match blocker_fields(env, mut s, mut bc, fi, fields, "")? {
+                    .Some(value) => .Some(value)
+                    .None => if bc.rule is .NoReferences | .NoSite && has_opaque_payload(origin) {
+                        blocker_opaque_args(env, mut s, mut bc, fi)?
+                    } else { .None }
+                }
             }
         }
         blood.SigNode.Enum { variants, ownership } => match blocker_decl(env, bc, ownership, false) {

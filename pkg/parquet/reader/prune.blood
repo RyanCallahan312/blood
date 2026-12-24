@@ -1,0 +1,365 @@
+/// Skipping row groups, pages and rows that can't satisfy a condition.
+namespace parquet
+
+/// A test on one leaf column. Values are PLAIN bytes without a length prefix, so an `INT32` takes four
+/// little-endian bytes. In a repeated column, a row passes when any of its values does.
+@derive(Eq, Show)
+pub enum Condition {
+    /// Compare each value in the column's order. Nulls never pass. NaN passes only `Ne`, and -0 equals +0.
+    Compare { column: u64, op: CmpOp, value: Vec<u8> },
+    /// Pass values equal to any of these.
+    In { column: u64, values: Vec<Vec<u8>> },
+    IsNull { column: u64 },
+    IsNotNull { column: u64 },
+}
+
+pub fn Condition.column(c: Condition) -> u64 {
+    match c {
+        .Compare { column, .. } | .In { column, .. } | .IsNull { column } | .IsNotNull { column } => column,
+    }
+}
+
+/// Fail unless a condition names a column and values that the column can be compared with.
+pub fn Condition.check(c: Condition, meta: FileMetaData) fails { Error } {
+    if c.column() >= meta.leaves.len() { fail .InvalidArgument { msg: "a condition names no such column" } }
+    let leaf = meta.leaves[c.column()]
+    match c {
+        .Compare { op, value, .. } => {
+            check_literal(leaf, value)?
+            if op != .Eq && op != .Ne && SortOrder.of(leaf.phys_type, leaf.logical_type) == .Undefined {
+                fail .InvalidArgument { msg: "${leaf.dotted_path()} has no order to compare by" }
+            }
+        },
+        .In { values, .. } => for v in values { check_literal(leaf, v)? },
+        .IsNull { .. } | .IsNotNull { .. } => {},
+    }
+}
+
+priv fn check_literal(leaf: LeafColumn, value: [u8]) fails { Error } {
+    let width: u64 = Values.new(leaf.phys_type, leaf.type_length).width
+    let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
+    let ok: bool = if order == .Undefined {
+        leaf.phys_type == .ByteArray || SortOrder.Bytes.fits(value, leaf.phys_type, width)
+    } else {
+        order.fits(value, leaf.phys_type, width)
+    }
+    if !ok { fail .InvalidArgument { msg: "a value for ${leaf.dotted_path()} has the wrong length" } }
+}
+
+/// What statistics say about a run of values.
+@derive(Eq, Show)
+priv struct Zone {
+    priv min: Option<Vec<u8>> = .None,
+    priv max: Option<Vec<u8>> = .None,
+    priv nulls: Option<u64> = .None,
+    priv nans: Option<u64> = .None,
+    /// Values and nulls together.
+    priv slots: Option<u64> = .None,
+}
+
+/// Bounds are only as good as the order they were computed in.
+priv fn bounds_order(leaf: LeafColumn) -> SortOrder {
+    let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
+    match leaf.order {
+        .Undefined => .Undefined,
+        .TypeDefined => if order == .Int96 { .Undefined } else { order },
+        .Ieee754Total => if order == .Float { order } else { .Undefined },
+        .Int96Timestamp => if order == .Int96 { order } else { .Undefined },
+    }
+}
+
+priv fn count_of(n: Option<i64>) -> Option<u64> {
+    let v: i64 = n?
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+priv fn zone_of(st: Statistics, leaf: LeafColumn, slots: u64) -> Zone {
+    let z = Zone { nulls: count_of(st.null_count), nans: count_of(st.nan_count), slots: .Some(slots) }
+    if st.has_min_value && st.has_max_value {
+        z.min = .Some(st.min_value.clone())
+        z.max = .Some(st.max_value.clone())
+    }
+    z
+}
+
+/// Replace -0 with +0, so that comparing sort keys follows IEEE 754 equality.
+priv fn plain_zero(order: SortOrder, value: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(value)
+    if order == .Float && out.len() > 0 && out[out.len() - 1] == 0x80 {
+        let rest: u8 = 0
+        for k in 0..out.len() - 1 { rest |= out[k] }
+        if rest == 0 { out[out.len() - 1] = 0 }
+    }
+    out
+}
+
+priv fn is_nan(order: SortOrder, value: [u8]) -> bool {
+    order == .Float && is_nan_bits(float_bits(value), value.len())
+}
+
+/// Whether some value in a zone may satisfy a condition. A `true` proves nothing.
+priv fn zone_may_match(z: Zone, c: Condition, leaf: LeafColumn, width: u64) -> bool {
+    let only_nulls: bool = z.nulls.is_some() && z.nulls == z.slots
+    if c is .IsNull { .. } { return z.nulls != .Some(0) }
+    if only_nulls { return false }
+    let order = bounds_order(leaf)
+    let .Some(min) = z.min else { return true }
+    let .Some(max) = z.max else { return true }
+    if !order.fits(min, leaf.phys_type, width) || !order.fits(max, leaf.phys_type, width) { return true }
+    // NaN bounds mean nothing, except in total order, where they show that every value is NaN.
+    if is_nan(order, min) || is_nan(order, max) { return true }
+    let low = plain_zero(order, min)
+    let high = plain_zero(order, max)
+    if order.compare(low, high) == .Greater { return true }
+    match c {
+        .Compare { op, value, .. } => bounds_may_match(order, low, high, op, value, z.nans),
+        .In { values, .. } => {
+            for v in values {
+                if bounds_may_match(order, low, high, .Eq, v, z.nans) { return true }
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+priv fn bounds_may_match(order: SortOrder, low: [u8], high: [u8], op: CmpOp, value: [u8], nans: Option<u64>) -> bool {
+    if is_nan(order, value) { return op == .Ne }
+    let x = plain_zero(order, value)
+    let to_low = order.compare(x, low)
+    let to_high = order.compare(x, high)
+    match op {
+        .Eq => to_low != .Less && to_high != .Greater,
+        // Bounds leave out NaN, which differs from everything.
+        .Ne => !(to_low == .Equal && to_high == .Equal) || (order == .Float && nans != .Some(0)),
+        .Lt => to_low == .Greater,
+        .Le => to_low != .Less,
+        .Gt => to_high == .Less,
+        .Ge => to_high != .Greater,
+    }
+}
+
+/// Whether statistics leave open that a row group holds rows for which every condition holds.
+pub fn row_group_may_match(meta: FileMetaData, row_group: u64, conditions: [Condition]) -> bool fails { Error } {
+    if row_group >= meta.row_groups.len() { fail .InvalidArgument { msg: "no such row group" } }
+    if meta.row_groups[row_group].num_rows == 0 { return false }
+    for c in conditions {
+        c.check(meta)?
+        let leaf = meta.leaves[c.column()]
+        let .Some(m) = meta.row_groups[row_group].columns[c.column()].meta_data else { continue }
+        let .Some(st) = m.statistics else { continue }
+        let width: u64 = Values.new(leaf.phys_type, leaf.type_length).width
+        if !zone_may_match(zone_of(st, leaf, std.num.max(m.num_values, 0).to_u64()), c, leaf, width) { return false }
+    }
+    true
+}
+
+/// Rows of the pages that may hold a match for one condition, going by the column's page indexes.
+pub fn pages_may_match(
+    meta: FileMetaData,
+    row_group: u64,
+    c: Condition,
+    index: ColumnIndex,
+    offsets: OffsetIndex,
+) -> Vec<RowRange> fails { Error } {
+    c.check(meta)?
+    if row_group >= meta.row_groups.len() { fail .InvalidArgument { msg: "no such row group" } }
+    let n: u64 = offsets.page_locations.len()
+    if index.null_pages.len() != n { fail .InvalidIndex }
+    let leaf = meta.leaves[c.column()]
+    let width: u64 = Values.new(leaf.phys_type, leaf.type_length).width
+    let num_rows: u64 = std.num.max(meta.row_groups[row_group].num_rows, 0).to_u64()
+    let out: Vec<RowRange> = []
+    for i in 0..n {
+        let z = Zone {}
+        if !index.null_counts.is_empty() { z.nulls = count_of(.Some(index.null_counts[i])) }
+        if !index.nan_counts.is_empty() { z.nans = count_of(.Some(index.nan_counts[i])) }
+        let keep: bool = if index.null_pages[i] {
+            c is .IsNull { .. }
+        } else {
+            z.min = .Some(index.min_values[i].clone())
+            z.max = .Some(index.max_values[i].clone())
+            zone_may_match(z, c, leaf, width)
+        }
+        if !keep { continue }
+        let (start, end) = page_rows(offsets, i, num_rows)?
+        out.push(RowRange { start, end })
+    }
+    join_ranges(out)
+}
+
+/// First row of page `i` and of the page after it.
+priv fn page_rows(offsets: OffsetIndex, i: u64, num_rows: u64) -> (u64, u64) fails { Error } {
+    let start: u64 = offsets.page_locations[i].first_row_index.to_u64()
+    let end: u64 = if i + 1 < offsets.page_locations.len() {
+        offsets.page_locations[i + 1].first_row_index.to_u64()
+    } else {
+        num_rows
+    }
+    if end <= start || end > num_rows { fail .InvalidIndex }
+    (start, end)
+}
+
+priv fn join_ranges(ranges: Vec<RowRange>) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    for r in ranges {
+        let last: u64 = out.len()
+        if last > 0 && out[last - 1].end == r.start { out[last - 1].end = r.end } else { out.push(r) }
+    }
+    out
+}
+
+/// Rows in both lists. Each has to be sorted, without overlaps.
+pub fn intersect_rows(a: [RowRange], b: [RowRange]) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let start: u64 = std.num.max(a[i].start, b[j].start)
+        let end: u64 = std.num.min(a[i].end, b[j].end)
+        if start < end { out.push(RowRange { start, end }) }
+        if a[i].end < b[j].end { i += 1 } else { j += 1 }
+    }
+    out
+}
+
+/// Whether a bloom filter leaves open that its column chunk holds a match.
+pub fn bloom_may_match(meta: FileMetaData, c: Condition, filter: BloomFilter) -> bool fails { Error } {
+    c.check(meta)?
+    let leaf = meta.leaves[c.column()]
+    match c {
+        .Compare { op, value, .. } => op != .Eq || value_may_exist(leaf, value, filter),
+        .In { values, .. } => {
+            for v in values {
+                if value_may_exist(leaf, v, filter) { return true }
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+priv fn value_may_exist(leaf: LeafColumn, value: [u8], filter: BloomFilter) -> bool {
+    let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
+    // Equal decimals can have different bytes when their length varies.
+    if order == .BigEndian && leaf.phys_type == .ByteArray { return true }
+    if is_nan(order, value) { return false }
+    let x = plain_zero(order, value)
+    if filter.may_contain(BloomFilter.hash(x)) { return true }
+    // The filter hashes bytes, so -0 and +0 are separate entries.
+    let zero: bool = order == .Float
+    for b in x { zero = zero && b == 0 }
+    if !zero { return false }
+    x[x.len() - 1] = 0x80
+    filter.may_contain(BloomFilter.hash(x))
+}
+
+/// Whether one value satisfies a condition.
+priv fn value_matches(c: Condition, order: SortOrder, x: [u8]) -> bool {
+    match c {
+        .Compare { op, value, .. } => compare_matches(order, op, x, value),
+        .In { values, .. } => {
+            for v in values {
+                if compare_matches(order, .Eq, x, v) { return true }
+            }
+            false
+        },
+        .IsNull { .. } => false,
+        .IsNotNull { .. } => true,
+    }
+}
+
+priv fn compare_matches(order: SortOrder, op: CmpOp, x: [u8], value: [u8]) -> bool {
+    if is_nan(order, x) || is_nan(order, value) { return op == .Ne }
+    let result = if order == .Float {
+        order.compare(plain_zero(order, x), plain_zero(order, value))
+    } else {
+        order.compare(x, value)
+    }
+    match op {
+        .Eq => result == .Equal,
+        .Ne => result != .Equal,
+        .Lt => result == .Less,
+        .Le => result != .Greater,
+        .Gt => result == .Greater,
+        .Ge => result != .Less,
+    }
+}
+
+/// Which values satisfy a condition.
+priv fn matching_values(c: Condition, leaf: LeafColumn, v: Values) -> Vec<bool> {
+    let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
+    let is_bytes: bool = v.phys_type == .ByteArray || v.phys_type == .FixedLenByteArray || v.phys_type == .Int96
+    let scratch: Vec<u8> = []
+    let out: Vec<bool> = []
+    for i in 0..v.len() {
+        if is_bytes {
+            out.push(value_matches(c, order, v.bytes_at(i)))
+        } else {
+            scratch.clear()
+            encode_plain(v, i, i + 1, mut scratch)
+            out.push(value_matches(c, order, scratch))
+        }
+    }
+    out
+}
+
+/// Whether a dictionary that covers a whole column chunk holds a match. Get one from
+/// `read_dictionary`.
+pub fn dictionary_may_match(meta: FileMetaData, c: Condition, dictionary: Values) -> bool fails { Error } {
+    c.check(meta)?
+    if c is .IsNull { .. } | .IsNotNull { .. } { return true }
+    matching_values(c, meta.leaves[c.column()], dictionary).contains(true)
+}
+
+/// Rows of a decoded column that satisfy a condition, counted from its first row. Pass them as
+/// `ReadOptions.rows` to read other columns only where the condition holds.
+pub fn matching_rows(meta: FileMetaData, c: Condition, column: Column) -> Vec<RowRange> fails { Error } {
+    c.check(meta)?
+    let leaf = meta.leaves[c.column()]
+    if column.values.phys_type != leaf.phys_type || column.max_def != leaf.max_def {
+        fail .InvalidArgument { msg: "the data isn't from the condition's column" }
+    }
+    let hits = matching_values(c, leaf, column.values)
+    let wants_null: bool = c is .IsNull { .. }
+    let out: Vec<RowRange> = []
+    let row: u64 = 0
+    let value: u64 = 0
+    let top: u16 = column.max_def.to_u16()
+    for i in 0..column.num_slots() {
+        if i > 0 && (column.max_rep == 0 || column.rep_levels[i] == 0) { row += 1 }
+        let present: bool = column.max_def == 0 || column.def_levels[i] == top
+        let hit: bool = if present { hits[value] } else { wants_null }
+        if present { value += 1 }
+        if !hit { continue }
+        let last: u64 = out.len()
+        if last > 0 && out[last - 1].end >= row {
+            out[last - 1].end = row + 1
+        } else {
+            out.push(RowRange { start: row, end: row + 1 })
+        }
+    }
+    out
+}
+
+/// Condition for a `Predicate` of the query functions.
+pub fn Predicate.to_condition(p: Predicate, meta: FileMetaData) -> Condition fails { Error } {
+    if p.col_index >= meta.leaves.len() { fail .InvalidArgument { msg: "a predicate names no such column" } }
+    let value: Vec<u8> = []
+    match (meta.leaves[p.col_index].phys_type, p.value) {
+        (.Int32, .Int { v }) => {
+            let fits: bool = if meta.leaves[p.col_index].is_unsigned { v >= 0 && v <= 4294967295 } else { v >= -2147483648 && v <= 2147483647 }
+            if !fits { fail .InvalidQuery { msg: "the value doesn't fit the column's type" } }
+            value.push_u32_le(v.to_u32())
+        },
+        (.Int64, .Int { v }) => value.push_u64_le(v.to_u64()),
+        (.Float, .Float { v }) => value.push_u32_le(v.to_f32().to_bits()),
+        (.Double, .Float { v }) => value.push_u64_le(v.to_bits()),
+        (.ByteArray, .Bytes { v }) | (.FixedLenByteArray, .Bytes { v }) | (.Int96, .Bytes { v }) | (.Boolean, .Bytes { v }) => {
+            value.push_bytes(v)
+        },
+        _ => fail .InvalidQuery { msg: "the value's type doesn't fit the column" },
+    }
+    .Compare { column: p.col_index, op: p.op, value: move value }
+}

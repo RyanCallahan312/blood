@@ -38,6 +38,27 @@ pub fn std.rt.temp_nonce(pid: i32, hint: str) -> u64 {
     std.rt.temp_nonce_bytes(pid, hint)
 }
 
+/// Appends `value` in lowercase base36 (`0-9a-z`), keeping a full 64-bit value to at most 13 bytes
+/// and safe on case-insensitive filesystems.
+pub fn std.rt.push_base36_u64(mut out: str, value: u64) {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let buf = [0u8; 13]
+    let rem = value
+    let count = 0
+    while true {
+        buf[count] = (rem % 36).to_u8()
+        count += 1
+        rem = rem / 36
+        if rem == 0 { break }
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let d = buf[i].to_u64()
+        out.push(digits[d..d + 1])
+    }
+}
+
 /// The `n`th sibling temp path beside `leaf` in `dir` under `flavor`:
 /// `<dir><sep>.<leaf>.blood-tmp-<pid>-<n>`, trimming `leaf` at a UTF-8 boundary so the entry
 /// never exceeds `NAME_MAX` (255 bytes) and joining with flavor-appropriate separators.

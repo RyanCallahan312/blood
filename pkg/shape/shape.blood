@@ -156,7 +156,8 @@ pub enum Error {
     UnsupportedScript(Script),
     /// Direction is not yet supported.
     UnsupportedDirection(Direction),
-    /// An active unsupported `GSUB`/`GPOS` feature, flag, value format, Device, or AAT table.
+    /// An active unsupported `GSUB`/`GPOS` feature, flag, value format, Device, legacy `kern`
+    /// table or mark, or AAT table.
     UnsupportedFeature(font.Tag),
     /// A glyph, feature, lookup, subtable, text-length, work-budget, or `i32` metric limit was hit.
     LimitExceeded,

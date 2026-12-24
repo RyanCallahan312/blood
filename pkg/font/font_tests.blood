@@ -909,31 +909,42 @@ priv fn make_fmt14_aliased() -> Vec<u8> {
     b.into_vec()
 }
 
+priv fn push_kern_sub(
+    mut out: std.bytes.Bytes,
+    subtable_version: u16,
+    coverage: u16,
+    pairs: [(u16, u16, i16)],
+) {
+    let count = pairs.len()
+    let length = (14 + count * 6).to_u16()
+    let search_range: u16 = 0
+    let selector: u16 = 0
+    let range_shift: u16 = 0
+    if count > 0 {
+        let power: u16 = 1
+        while (power * 2).to_u64() <= count {
+            power = power * 2
+            selector += 1
+        }
+        search_range = power * 6
+        range_shift = (count * 6).to_u16() - search_range
+    }
+    out.push_u16_be(subtable_version)
+    out.push_u16_be(length)
+    out.push_u16_be(coverage)
+    out.push_u16_be(count.to_u16())
+    out.push_u16_be(search_range)
+    out.push_u16_be(selector)
+    out.push_u16_be(range_shift)
+    for pair in pairs {
+        out.push_u16_be(pair.0)
+        out.push_u16_be(pair.1)
+        out.push_u16_be(pair.2.to_u16())
+    }
+}
+
 priv fn make_kern_sub(mut b: std.bytes.Bytes, cov: u16, pairs: [(u16, u16, i16)]) {
-    let n = pairs.len()
-    let length = (14 + n * 6).to_u16()
-    let p2: u16 = 1
-    let sel: u16 = 0
-    while (p2 * 2).to_u64() <= n {
-        p2 = p2 * 2
-        sel += 1
-    }
-    let search = p2 * 6
-    let shift = (n * 6).to_u16() - search
-    b.push_u16_be(0)
-    b.push_u16_be(length)
-    b.push_u16_be(cov)
-    b.push_u16_be(n.to_u16())
-    b.push_u16_be(search)
-    b.push_u16_be(sel)
-    b.push_u16_be(shift)
-    let i: u64 = 0
-    while i < n {
-        b.push_u16_be(pairs[i].0)
-        b.push_u16_be(pairs[i].1)
-        b.push_u16_be(pairs[i].2.to_u16())
-        i += 1
-    }
+    push_kern_sub(mut b, 0, cov, pairs)
 }
 
 priv fn utf16_ascii(s: str) -> Vec<u8> {
@@ -3975,16 +3986,6 @@ priv fn build_kern_status_font(move kern_body: Option<Vec<u8>>) -> Vec<u8> {
     pack_sfnt(TAG_TTF_V1, tables)
 }
 
-priv fn push_empty_kern_v0_sub(mut out: std.bytes.Bytes, coverage: u16) {
-    out.push_u16_be(0)
-    out.push_u16_be(14)
-    out.push_u16_be(coverage)
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-}
-
 priv fn make_kern_v0_one(
     subtable_version: u16,
     coverage: u16,
@@ -3993,18 +3994,7 @@ priv fn make_kern_v0_one(
     let out = std.bytes.Bytes.new()
     out.push_u16_be(0)
     out.push_u16_be(1)
-    out.push_u16_be(subtable_version)
-    out.push_u16_be((14 + pairs.len() * 6).to_u16())
-    out.push_u16_be(coverage)
-    out.push_u16_be(pairs.len().to_u16())
-    out.push_u16_be(6)
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-    for pair in pairs {
-        out.push_u16_be(pair.0)
-        out.push_u16_be(pair.1)
-        out.push_u16_be(pair.2.to_u16())
-    }
+    push_kern_sub(mut out, subtable_version, coverage, pairs)
     out.into_vec()
 }
 
@@ -4025,7 +4015,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     let empty_sub = std.bytes.Bytes.new()
     empty_sub.push_u16_be(0)
     empty_sub.push_u16_be(1)
-    push_empty_kern_v0_sub(mut empty_sub, 0x0001)
+    make_kern_sub(mut empty_sub, 0x0001, [])
     let empty_raw = build_kern_status_font(.Some(empty_sub.into_vec()))
     let empty_face = Face.from_bytes(empty_raw.view_of())?
     assert empty_face.kern_status() == .Supported
@@ -4052,7 +4042,7 @@ test "Face.kern_status reports Absent and Supported for handled horizontal kern 
     at_limit.push_u16_be(0)
     at_limit.push_u16_be(64)
     for _ in 0..64 {
-        push_empty_kern_v0_sub(mut at_limit, 0x0001)
+        make_kern_sub(mut at_limit, 0x0001, [])
     }
     let at_limit_raw = build_kern_status_font(.Some(at_limit.into_vec()))
     let at_limit_face = Face.from_bytes(at_limit_raw.view_of())?
@@ -4156,7 +4146,7 @@ test "Face.kern_status reports Unsupported for skipped, malformed, or excess ker
     over_limit.push_u16_be(65)
     make_kern_sub(mut over_limit, 0x0001, [(1, 2, -12)])
     for _ in 0..64 {
-        push_empty_kern_v0_sub(mut over_limit, 0x0001)
+        make_kern_sub(mut over_limit, 0x0001, [])
     }
     let over_raw = build_kern_status_font(.Some(over_limit.into_vec()))
     let over_face = Face.from_bytes(over_raw.view_of())?

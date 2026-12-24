@@ -188,12 +188,7 @@ priv struct FeatureSlot { priv tag: u32, priv slot: u16, priv offset: u32 }
 priv struct LookupRef { priv index: u16, priv order: u32, priv feature_tag: u32 }
 
 @derive(Copy)
-priv struct PlanBudget {
-    priv lookups_left: u64,
-    priv subtables_left: u64,
-    priv work_left: u64,
-    priv has_gpos_kern: bool,
-}
+priv struct PlanBudget { priv lookups_left: u64, priv subtables_left: u64, priv work_left: u64 }
 
 priv struct FeatureSelection {
     priv lookups: Vec<LookupRef>,
@@ -1042,15 +1037,19 @@ priv fn push_planned_lookup(
     }
 }
 
-priv fn plan_layout_table(
-    mut plan: Plan,
-    mut budget: PlanBudget,
+priv struct SelectedLayout {
+    priv lookup_list: u32,
+    priv lookup_count: u64,
+    priv selection: FeatureSelection,
+}
+
+priv fn select_layout_table(
     table: [u8],
-    kind: LayoutTable,
     script: Script,
     language: Option<font.Tag>,
     features: [Feature],
-) fails { Error } {
+    mut work_left: u64,
+) -> Option<SelectedLayout> fails { Error } {
     let header = parse_layout_header(table)?
     let list_offset = header.lookup_list.to_u64()
     let lookup_count: u64 = 0
@@ -1058,23 +1057,33 @@ priv fn plan_layout_table(
         lookup_count = std.bytes.load_u16_be(table, list_offset).to_u64()
         require_span(table.len(), list_offset + 2, lookup_count * 2)?
     }
-    if header.script_list == 0 { return }
+    if header.script_list == 0 { return .None }
     let .Some(script_offset) = select_script_offset(table, header.script_list.to_u64(), script)?
-        else { return }
+        else { return .None }
     let .Some(lang_sys_offset) = select_lang_sys_offset(table, script_offset, language)?
-        else { return }
-    let selection = select_features(table, header, lang_sys_offset, features, mut budget.work_left)?
-    if selection.fraction_feature is .Some(tag) {
+        else { return .None }
+    let selection = select_features(table, header, lang_sys_offset, features, mut work_left)?
+    .Some(SelectedLayout { lookup_list: header.lookup_list, lookup_count, selection })
+}
+
+priv fn push_selected_lookups(
+    mut plan: Plan,
+    mut budget: PlanBudget,
+    table: [u8],
+    kind: LayoutTable,
+    selected: SelectedLayout,
+) fails { Error } {
+    if selected.selection.fraction_feature is .Some(tag) {
         record_fraction_tag(mut plan.fraction_feature, tag)
     }
-    if kind is .Gpos && selection.has_kern { budget.has_gpos_kern = true }
-    if selection.lookups.is_empty() { return }
-    if header.lookup_list == 0 { fail font_error(.InvalidTable, 8) }
+    if selected.selection.lookups.is_empty() { return }
+    if selected.lookup_list == 0 { fail font_error(.InvalidTable, 8) }
+    let list_offset = selected.lookup_list.to_u64()
     let subtable_offsets: Vec<u32> = Vec.new()
-    for entry in selection.lookups {
+    for entry in selected.selection.lookups {
         push_planned_lookup(
             mut plan, mut budget, mut subtable_offsets, table, kind,
-            list_offset, lookup_count, entry,
+            list_offset, selected.lookup_count, entry,
         )?
     }
 }
@@ -1093,7 +1102,6 @@ priv fn build_plan(
         lookups_left: MAX_LOOKUPS.to_u64(),
         subtables_left: MAX_SUBTABLES.to_u64(),
         work_left: MAX_PLAN_WORK,
-        has_gpos_kern: false,
     }
     let gdef_class_def: Option<ClassDefRef> = match face.table_bytes(font.Tag.from_u32(TAG_GDEF)) {
         .Some(gdef) => parse_gdef_class_def(gdef, mut budget.work_left)?,
@@ -1110,12 +1118,20 @@ priv fn build_plan(
         use_legacy_kern: false,
     }
     if face.table_bytes(font.Tag.from_u32(TAG_GSUB)) is .Some(gsub) {
-        plan_layout_table(mut plan, mut budget, gsub, .Gsub, script, language, features)?
+        let chosen = select_layout_table(gsub, script, language, features, mut budget.work_left)?
+        if chosen is .Some(selected) {
+            push_selected_lookups(mut plan, mut budget, gsub, .Gsub, selected)?
+        }
     }
+    let has_gpos_kern = false
     if face.table_bytes(font.Tag.from_u32(TAG_GPOS)) is .Some(gpos) {
-        plan_layout_table(mut plan, mut budget, gpos, .Gpos, script, language, features)?
+        let chosen = select_layout_table(gpos, script, language, features, mut budget.work_left)?
+        if chosen is .Some(selected) {
+            has_gpos_kern = selected.selection.has_kern
+            push_selected_lookups(mut plan, mut budget, gpos, .Gpos, selected)?
+        }
     }
-    if !is_feature_disabled(features, TAG_KERN) && !budget.has_gpos_kern {
+    if !is_feature_disabled(features, TAG_KERN) && !has_gpos_kern {
         plan.use_legacy_kern = match face.kern_status() {
             .Absent => false,
             .Supported => true,

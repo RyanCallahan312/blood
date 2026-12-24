@@ -129,7 +129,7 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 | `InvalidSize` | Non-finite or negative `size_points`, or invalid `Shaper.Fixed` metrics |
 | `UnsupportedScript(Script)` | Normalized script is not `Latin`, `Common`, or `Inherited` |
 | `UnsupportedDirection(Direction)` | Direction is `RightToLeft` or `TopToBottom` |
-| `UnsupportedFeature(Tag)` | Active unsupported `GSUB`/`GPOS` lookup, flag, Device, or AAT table |
+| `UnsupportedFeature(Tag)` | Active unsupported `GSUB`/`GPOS`, legacy `kern` table/mark, or AAT |
 | `LimitExceeded` | Any cap below, `text.len() > u32.MAX`, work budget, or `i32` overflow |
 | `Font(font.Error)` | Malformed layout table (`at` is table-relative) or unsupported variation |
 

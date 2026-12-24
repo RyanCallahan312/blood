@@ -585,23 +585,31 @@ priv fn build_single_feature_layout(
     build_single_script_layout(script_tag, NO_REQUIRED_FEATURE, [move feature], [move lookup])
 }
 
-priv fn build_legacy_kern(pairs: [(u16, u16, i16)]) -> Vec<u8> {
+priv fn build_kern_v0_single(
+    subtable_version: u16,
+    coverage: u16,
+    pairs: [(u16, u16, i16)],
+) -> Vec<u8> {
     let count = pairs.len()
     let length = (14 + count * 6).to_u16()
-    let power: u16 = 1
+    let search_range: u16 = 0
     let selector: u16 = 0
-    while (power * 2).to_u64() <= count {
-        power = power * 2
-        selector += 1
+    let range_shift: u16 = 0
+    if count > 0 {
+        let power: u16 = 1
+        while (power * 2).to_u64() <= count {
+            power = power * 2
+            selector += 1
+        }
+        search_range = power * 6
+        range_shift = (count * 6).to_u16() - search_range
     }
-    let search_range = power * 6
-    let range_shift = (count * 6).to_u16() - search_range
     let out = std.bytes.Bytes.new()
     out.push_u16_be(0)
     out.push_u16_be(1)
-    out.push_u16_be(0)
+    out.push_u16_be(subtable_version)
     out.push_u16_be(length)
-    out.push_u16_be(1)
+    out.push_u16_be(coverage)
     out.push_u16_be(count.to_u16())
     out.push_u16_be(search_range)
     out.push_u16_be(selector)
@@ -612,6 +620,10 @@ priv fn build_legacy_kern(pairs: [(u16, u16, i16)]) -> Vec<u8> {
         push_i16_be(mut out, pair.2)
     }
     out.into_vec()
+}
+
+priv fn build_legacy_kern(pairs: [(u16, u16, i16)]) -> Vec<u8> {
+    build_kern_v0_single(0, 1, pairs)
 }
 
 priv fn sentinel_glyph() -> Glyph {
@@ -2458,29 +2470,6 @@ test "combines required-only GPOS kern with legacy kern fallback" {
     assert out.glyphs[0].x_advance == 560
     assert out.glyphs[1].flags.contains(.UnsafeToBreak)
     assert matches_general_path(mut engine, face, face_id, av, 0, 2, kern_off[0..1])?
-}
-
-priv fn build_kern_v0_single(
-    subtable_version: u16,
-    coverage: u16,
-    pairs: [(u16, u16, i16)],
-) -> Vec<u8> {
-    let out = std.bytes.Bytes.new()
-    out.push_u16_be(0)
-    out.push_u16_be(1)
-    out.push_u16_be(subtable_version)
-    out.push_u16_be((14 + pairs.len() * 6).to_u16())
-    out.push_u16_be(coverage)
-    out.push_u16_be(pairs.len().to_u16())
-    out.push_u16_be(if pairs.is_empty() { 0 } else { 6 })
-    out.push_u16_be(0)
-    out.push_u16_be(0)
-    for pair in pairs {
-        out.push_u16_be(pair.0)
-        out.push_u16_be(pair.1)
-        out.push_u16_be(pair.2.to_u16())
-    }
-    out.into_vec()
 }
 
 priv fn build_apple_kern_v1(left: u16, right: u16, value: i16) -> Vec<u8> {

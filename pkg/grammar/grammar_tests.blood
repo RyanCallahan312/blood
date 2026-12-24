@@ -10082,3 +10082,83 @@ test "bounded number accepts -0 and -0.0 outside xgrammar when zero is in range"
     }
 }
 
+/// Check whether compiling `pat` via `impl_compile_regex` yields a complete match for `input`.
+priv fn raw_rx_matches(vh: u64, pat: [u8], input: [u8]) -> bool {
+    let err: [i32; 1] = [0]
+    let gh = impl_compile_regex(vh, pat, 0, mut err)
+    assert gh != 0
+    assert err[0] == BG_OK
+    defer impl_grammar_free(gh)
+    let mh = impl_matcher_new(gh)
+    assert mh != 0
+    defer impl_matcher_free(mh)
+    impl_matcher_accept_bytes(mh, input) == 1 && impl_matcher_is_complete(mh) == 1
+}
+
+test "raw regex dot and negated class match whole utf-8 scalars across dialects" {
+    let a_e: [u8; 3] = ['a', 0xc3, 0xa9]
+    let a_cjk: [u8; 4] = ['a', 0xe4, 0xb8, 0xad]
+    let a_emoji: [u8; 5] = ['a', 0xf0, 0x9f, 0x98, 0x80]
+    let a_trunc: [u8; 2] = ['a', 0xc3]
+    let a_cont: [u8; 2] = ['a', 0x80]
+    let a_over: [u8; 3] = ['a', 0xc0, 0xaf]
+    let a_surr: [u8; 4] = ['a', 0xed, 0xa0, 0x80]
+    let a_hi: [u8; 5] = ['a', 0xf4, 0x90, 0x80, 0x80]
+    let a_extra: [u8; 4] = ['a', 0xc3, 0xa9, 0xa9]
+    let a_two_e: [u8; 5] = ['a', 0xc3, 0xa9, 0xc3, 0xa9]
+    let b_e: [u8; 3] = ['b', 0xc3, 0xa9]
+    let b_cjk: [u8; 4] = ['b', 0xe4, 0xb8, 0xad]
+    let b_emoji: [u8; 5] = ['b', 0xf0, 0x9f, 0x98, 0x80]
+    let b_trunc: [u8; 2] = ['b', 0xc3]
+    let b_surr: [u8; 4] = ['b', 0xed, 0xa0, 0x80]
+    let b_over: [u8; 3] = ['b', 0xc0, 0xaf]
+    let b_hi: [u8; 5] = ['b', 0xf4, 0x90, 0x80, 0x80]
+    let e_c: [u8; 3] = [0xc3, 0xa9, 'c']
+    let e_only: [u8; 2] = [0xc3, 0xa9]
+    let surr_only: [u8; 3] = [0xed, 0xa0, 0x80]
+    let max_cp: [u8; 4] = [0xf4, 0x8f, 0xbf, 0xbf]
+    let min_2b: [u8; 2] = [0xc2, 0x80]
+
+    for d in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = make_rich_test_vocab(d)
+        defer impl_vocab_free(vh)
+
+        assert raw_rx_matches(vh, b"a.", b"ab")
+        assert raw_rx_matches(vh, b"a.", a_e)
+        assert raw_rx_matches(vh, b"a.", a_cjk)
+        assert raw_rx_matches(vh, b"a.", a_emoji)
+        assert !raw_rx_matches(vh, b"a.", a_trunc)
+        assert !raw_rx_matches(vh, b"a.", a_cont)
+        assert !raw_rx_matches(vh, b"a.", a_hi)
+        assert !raw_rx_matches(vh, b"a.", a_extra)
+        assert raw_rx_matches(vh, b"a.{2}", a_two_e)
+        assert !raw_rx_matches(vh, b"a.{2}", a_e)
+        assert raw_rx_matches(vh, b".c", e_c)
+
+        assert raw_rx_matches(vh, b"b[^a]", b"bb")
+        assert !raw_rx_matches(vh, b"b[^a]", b"ba")
+        assert raw_rx_matches(vh, b"b[^a]", b"b\n")
+        assert raw_rx_matches(vh, b"b[^a]", b_e)
+        assert raw_rx_matches(vh, b"b[^a]", b_cjk)
+        assert raw_rx_matches(vh, b"b[^a]", b_emoji)
+        assert !raw_rx_matches(vh, b"b[^a]", b_trunc)
+        assert !raw_rx_matches(vh, b"[^\\x00-\\x7f]", b"a")
+        assert raw_rx_matches(vh, b"[^\\x00-\\x7f]", e_only)
+        assert raw_rx_matches(vh, b"[^\\x00-\\x7f]", min_2b)
+        assert raw_rx_matches(vh, b"[^\\x00-\\x7f]", max_cp)
+        assert raw_rx_matches(vh, b"[^\\D]", b"5")
+        assert !raw_rx_matches(vh, b"[^\\D]", e_only)
+
+        if d != DIALECT_XGRAMMAR {
+            assert !raw_rx_matches(vh, b"a.", b"a\n")
+            assert !raw_rx_matches(vh, b"a.", b"a\r")
+            assert !raw_rx_matches(vh, b"a.", a_over)
+            assert !raw_rx_matches(vh, b"a.", a_surr)
+            assert !raw_rx_matches(vh, b"b[^a]", b_over)
+            assert !raw_rx_matches(vh, b"b[^a]", b_surr)
+            assert !raw_rx_matches(vh, b"b[^a]", b_hi)
+            assert !raw_rx_matches(vh, b"[^\\x00-\\x7f]", surr_only)
+        }
+        assert compile_raw_regex_dfa(b"[^\\D\\d]", d) is .None
+    }
+}

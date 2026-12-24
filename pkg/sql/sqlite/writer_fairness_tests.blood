@@ -1,0 +1,609 @@
+/// Tests for FIFO single-writer handoff, fairness, cancellation, and cleanup in `sql.sqlite`.
+namespace sql.sqlite
+
+@derive(Copy, Eq, Show, sql.Row)
+priv struct ItemCountRow {
+    priv total: i64,
+}
+
+priv fn sleep_flag_ms(ms: u64) {
+    let flag = std.sync.WaitFlag.new()
+    let _ = flag.wait_timeout(ms.saturating_mul(NS_PER_MS))
+    std.sync.WaitFlag.close(move flag)
+}
+
+priv fn writer_waiter_count(pool: Pool) -> u64 {
+    std.sync.Mutex.with<WriterState, u64>(pool.writer, { state => state.waiter_count })
+}
+
+priv fn writer_reserved_for(pool: Pool) -> u64 {
+    std.sync.Mutex.with<WriterState, u64>(pool.writer, { state => state.reserved_for })
+}
+
+priv fn writer_next_waiter_id(pool: Pool) -> u64 {
+    std.sync.Mutex.with<WriterState, u64>(pool.writer, { state => state.next_waiter_id })
+}
+
+priv fn writer_has_conn(pool: Pool) -> bool {
+    std.sync.Mutex.with<WriterState, bool>(pool.writer, { state => state.conn is .Some })
+}
+
+priv fn writer_is_closed(pool: Pool) -> bool {
+    std.sync.Mutex.with<WriterState, bool>(pool.writer, { state => state.closed })
+}
+
+priv fn wait_for_writer_waiters(pool: Pool, want: u64) {
+    let deadline = std.perf.now_ns().saturating_add(5_000 * NS_PER_MS)
+    loop {
+        if writer_waiter_count(pool) >= want {
+            return
+        }
+        assert std.perf.now_ns() < deadline
+        sleep_flag_ms(1)
+    }
+}
+
+priv fn acquire_writer_err(pool: Pool) -> Option<sql.Error> needs { std.sys.Fs } {
+    match move (try acquire_writer(pool)) {
+        .Ok(conn) => {
+            conn_close(move conn)
+            .None
+        }
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn insert_loop_commit_once(hold_ms: u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO commits(actor) VALUES ('loop')")?
+        sleep_flag_ms(hold_ms)
+    }?
+}
+
+priv fn insert_peer_commit_once() needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO commits(actor) VALUES ('peer')")?
+    }?
+}
+
+priv fn commit_worker_item(worker_id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO items(worker) VALUES (${worker_id})")?
+    }?
+}
+
+priv fn rollback_worker_item(worker_id: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO items(worker) VALUES (${worker_id})")?
+        fail sql.Error.Usage
+    }?
+}
+
+priv fn run_mixed_writer_rounds(worker_id: i64, rounds: u64) -> (u64, u64) needs { sql.Db } {
+    let busy_count: u64 = 0
+    let unexpected_count: u64 = 0
+    for _ in 0..rounds {
+        match (try commit_worker_item(worker_id)) {
+            .Ok(_) => (),
+            .Err(.Busy) => busy_count += 1,
+            .Err(_) => unexpected_count += 1,
+        }
+        match (try rollback_worker_item(worker_id)) {
+            .Err(.Usage) => (),
+            .Err(.Busy) => busy_count += 1,
+            _ => unexpected_count += 1,
+        }
+        let auto_res = try sql.exec(
+            "INSERT INTO items(worker) VALUES (?)",
+            [sql.int(worker_id)],
+        )
+        match auto_res {
+            .Ok(_) => (),
+            .Err(.Busy) => busy_count += 1,
+            .Err(_) => unexpected_count += 1,
+        }
+    }
+    (busy_count, unexpected_count)
+}
+
+priv fn query_item_count_batch() -> i64 needs { sql.Db } fails { sql.Error } {
+    let batch = sql.batch()
+    let slot = batch.query_one<ItemCountRow>(sql"SELECT count(*) AS total FROM items")
+    let results = batch.run()?
+    let row = results.one(slot)?
+    row.total
+}
+
+priv fn log_count_in_tx(
+    pool: Pool,
+    tx_id: u64,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let out = pool_run(pool, .In(tx_id), .Query, "SELECT count(*) FROM log", [], 0)?
+    match out {
+        .Rows { rows } => decode_scalar_i64_rows(rows)?,
+        .Exec => fail .Internal,
+    }
+}
+
+priv fn run_cancelled_writer_waiter(
+    pool: Pool,
+    ready_cancel: std.sync.WaitFlag,
+    done_cancel: std.sync.WaitFlag,
+) -> Option<sql.Error> needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let waiter = fork { acquire_writer_err(pool) }
+        assert ready_cancel.wait_timeout(5_000 * NS_PER_MS)
+        token.cancel()
+        done_cancel.notify_all()
+        waiter.join_ok()
+    }
+}
+
+priv fn reserve_first_waiter_after_cancel(
+    pool: Pool,
+    move conn: Conn,
+    ready_cancel: std.sync.WaitFlag,
+    done_cancel: std.sync.WaitFlag,
+) needs { std.sys.Fs } {
+    let pending: Option<Conn> = .Some(move conn)
+    let (waited, notify) = std.sync.Mutex.with<
+        WriterState,
+        (bool, Option<std.sync.Shared<std.sync.WaitFlag>>),
+    >(
+        pool.writer,
+        { mut state =>
+            ready_cancel.notify_all()
+            let ok = done_cancel.wait_timeout(5_000 * NS_PER_MS)
+            std.mem.swap<Option<Conn>>(mut pending, mut state.conn)
+            (ok, reserve_next_writer_waiter(mut state))
+        },
+    )
+    if move pending is .Some(extra) {
+        conn_close(move extra)
+    }
+    if move notify is .Some(flag) {
+        notify_and_release_wait_flag(move flag)
+    }
+    assert waited
+}
+
+priv fn verify_wal_reader_batch_under_waiter(
+    pool: Pool,
+) -> (i64, Option<sql.Error>, i64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { sql.Error }
+{
+    provide { PoolDb(pool) } {
+        sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let _ = sql.exec("INSERT INTO items(name) VALUES ('initial')", [])?
+
+        let snapshot_count: i64 = -1
+        let waiter_err: Option<sql.Error> = .None
+        scope {
+            let tx_id = pool_begin(pool, .Immediate)?
+            let _ = pool_run(
+                pool,
+                .In(tx_id),
+                .Exec,
+                "INSERT INTO items(name) VALUES ('uncommitted')",
+                [],
+                0,
+            )?
+
+            let queued_writer = fork {
+                err_of(try sql.exec("INSERT INTO items(name) VALUES ('queued')", []))
+            }
+            wait_for_writer_waiters(pool, 1)
+
+            let reader = fork { try query_item_count_batch() }
+            let reader_res = reader.join_ok()
+
+            let commit_res = try pool_commit(pool, tx_id)
+            waiter_err = queued_writer.join_ok()
+            commit_res?
+            snapshot_count = reader_res?
+        }
+        let final_count = sql.scalar<i64>("SELECT count(*) FROM items", [])?
+        (snapshot_count, waiter_err, final_count)
+    }
+}
+
+@timeout(ms: 15_000)
+test "looping tx_write does not starve competing writer or trigger Busy" {
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { MemoryWith(busy_ms: 5_000) } {
+            sql.exec_script(
+                "CREATE TABLE commits(id INTEGER PRIMARY KEY AUTOINCREMENT, actor TEXT NOT NULL)",
+            )?
+            let started = std.sync.Latch.new(1)
+            let stop = std.sync.Atomic.new<u8>(0)
+            let loop_res: (u64, u64) = (0, 0)
+            let peer_res: (u64, u64) = (0, 0)
+            scope {
+                let looper = fork {
+                    let busy: u64 = 0
+                    let unexpected: u64 = 0
+                    let first = true
+                    for _ in 0..500 {
+                        if std.sync.Atomic.load(stop, .Acquire) != 0 {
+                            break
+                        }
+                        match (try insert_loop_commit_once(30)) {
+                            .Ok(_) => (),
+                            .Err(.Busy) => busy += 1,
+                            .Err(_) => unexpected += 1,
+                        }
+                        if first {
+                            started.count_down()
+                            first = false
+                        }
+                    }
+                    (busy, unexpected)
+                }
+                let peer = fork {
+                    started.wait()
+                    let busy: u64 = 0
+                    let unexpected: u64 = 0
+                    for _ in 0..6 {
+                        match (try insert_peer_commit_once()) {
+                            .Ok(_) => (),
+                            .Err(.Busy) => busy += 1,
+                            .Err(_) => unexpected += 1,
+                        }
+                    }
+                    std.sync.Atomic.store(stop, 1, .Release)
+                    (busy, unexpected)
+                }
+                peer_res = peer.join_ok()
+                loop_res = looper.join_ok()
+            }
+            assert peer_res == (0, 0)
+            assert loop_res == (0, 0)
+
+            let actors = sql.column<str>(sql"SELECT actor FROM commits ORDER BY id")?
+            let peer_count: u64 = 0
+            let loop_count: u64 = 0
+            let seen_peer = false
+            let current_streak: u64 = 0
+            let max_between_peers: u64 = 0
+            for index in 0..actors.len() {
+                if actors[index] == "peer" {
+                    peer_count += 1
+                    if seen_peer && current_streak > max_between_peers {
+                        max_between_peers = current_streak
+                    }
+                    seen_peer = true
+                    current_streak = 0
+                } else {
+                    loop_count += 1
+                    if seen_peer {
+                        current_streak += 1
+                    }
+                }
+            }
+            assert peer_count == 6
+            assert loop_count >= 1
+            assert max_between_peers <= 8
+        }
+    }
+}
+
+@timeout(ms: 15_000)
+test "queued writers are handed off in strict FIFO order and do not starve" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = pool_open_memory(5_000)?
+        defer pool_close(move pool)
+        pool_exec_script(pool, "CREATE TABLE log(id INTEGER PRIMARY KEY AUTOINCREMENT, val INT)")?
+
+        let order = std.sync.Mutex.new<Vec<u64>>(Vec.new<u64>())
+        defer { let _ = std.sync.Mutex.into_inner<Vec<u64>>(move order) }
+        let held = acquire_writer(pool)?
+        let first_res: Result<i64, sql.Error> = .Err(.Internal)
+        let second_res: Result<sql.BatchOut, sql.Error> = .Err(.Internal)
+        let third_res: Result<(), sql.Error> = .Err(.Internal)
+        scope {
+            let first = fork {
+                try {
+                    let tx_id = pool_begin(pool, .Immediate)?
+                    let count = log_count_in_tx(pool, tx_id)?
+                    std.sync.Mutex.with<Vec<u64>, ()>(order, { mut list => list.push(1) })
+                    pool_rollback(pool, tx_id)?
+                    count
+                }
+            }
+            wait_for_writer_waiters(pool, 1)
+
+            let second = fork {
+                try pool_run(
+                    pool,
+                    .Auto,
+                    .Exec,
+                    "INSERT INTO log(val) VALUES (2)",
+                    [],
+                    0,
+                )
+            }
+            wait_for_writer_waiters(pool, 2)
+
+            let third = fork {
+                try {
+                    let tx_id = pool_begin(pool, .Immediate)?
+                    let _ = pool_run(
+                        pool,
+                        .In(tx_id),
+                        .Exec,
+                        "INSERT INTO log(val) VALUES (3)",
+                        [],
+                        0,
+                    )?
+                    std.sync.Mutex.with<Vec<u64>, ()>(order, { mut list => list.push(3) })
+                    pool_commit(pool, tx_id)?
+                }
+            }
+            wait_for_writer_waiters(pool, 3)
+
+            release_writer(pool, move held, false)
+            first_res = first.join_ok()
+            second_res = second.join_ok()
+            third_res = third.join_ok()
+        }
+        assert first_res? == 0
+        let _ = second_res?
+        third_res?
+        let recorded = std.sync.Mutex.with<Vec<u64>, Vec<u64>>(order, { list => list.clone() })
+        assert recorded.len() == 2 && recorded[0] == 1 && recorded[1] == 3
+        let rows = pool_writer_query(pool, "SELECT val FROM log ORDER BY id")?
+        assert rows.items.len() == 2
+        assert rows.items[0].vals[0] == sql.int(2)
+        assert rows.items[1].vals[0] == sql.int(3)
+        assert writer_waiter_count(pool) == 0
+        assert writer_reserved_for(pool) == 0
+    }
+
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { MemoryWith(busy_ms: 5_000) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, worker INT NOT NULL)")?
+            let total_busy: u64 = 0
+            let total_unexpected: u64 = 0
+            scope {
+                let first = fork { run_mixed_writer_rounds(1, 5) }
+                let second = fork { run_mixed_writer_rounds(2, 5) }
+                let third = fork { run_mixed_writer_rounds(3, 5) }
+                let fourth = fork { run_mixed_writer_rounds(4, 5) }
+                let (b1, u1) = first.join_ok()
+                let (b2, u2) = second.join_ok()
+                let (b3, u3) = third.join_ok()
+                let (b4, u4) = fourth.join_ok()
+                total_busy = b1 + b2 + b3 + b4
+                total_unexpected = u1 + u2 + u3 + u4
+            }
+            assert total_busy == 0
+            assert total_unexpected == 0
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 40
+        }
+    }
+}
+
+@timeout(ms: 10_000)
+test "zero busy_ms fails Busy without barging ahead of queued or reserved waiters" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        let pool = pool_open_memory(0)?
+        defer pool_close(move pool)
+
+        // Waiter IDs start at 1 and skip 0 on u64 wraparound.
+        let (max_id, wrapped_id) = std.sync.Mutex.with<WriterState, (u64, u64)>(
+            pool.writer,
+            { mut state =>
+                state.next_waiter_id = std.u64.MAX
+                let first = next_writer_waiter_id(mut state)
+                let second = next_writer_waiter_id(mut state)
+                (first, second)
+            },
+        )
+        assert max_id == std.u64.MAX
+        assert wrapped_id == 1
+
+        // Held writer fails Busy immediately.
+        let held = acquire_writer(pool)?
+        assert acquire_writer_err(pool) == .Some(.Busy)
+
+        // Queued waiter also blocks zero-wait acquisition without enqueuing a second waiter.
+        let dummy = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let dummy_queued = std.sync.Shared.share<std.sync.WaitFlag>(dummy)
+        std.sync.Mutex.with<WriterState, ()>(pool.writer, { mut state =>
+            push_writer_waiter(mut state, WriterWaiter { id: 77, flag: move dummy_queued })
+        })
+        assert acquire_writer_err(pool) == .Some(.Busy)
+        assert writer_waiter_count(pool) == 1
+        let removed = std.sync.Mutex.with<WriterState, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+            pool.writer,
+            { mut state => remove_writer_waiter(mut state, 77) },
+        )
+        if move removed is .Some(flag) {
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+        }
+        std.sync.Shared.release<std.sync.WaitFlag>(move dummy)
+        release_writer(pool, move held, false)
+
+        // Reserved idle connection cannot be stolen by a zero-wait caller.
+        std.sync.Mutex.with<WriterState, ()>(pool.writer, { mut state =>
+            state.reserved_for = 99
+        })
+        assert acquire_writer_err(pool) == .Some(.Busy)
+        assert writer_has_conn(pool)
+        assert writer_reserved_for(pool) == 99
+
+        std.sync.Mutex.with<WriterState, ()>(pool.writer, { mut state =>
+            state.reserved_for = 0
+        })
+        let conn = acquire_writer(pool)?
+        release_writer(pool, move conn, false)
+    }
+}
+
+@timeout(ms: 10_000)
+test "timed-out waiter unlinks cleanly and leaves writer usable" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = pool_open_memory(50)?
+        defer pool_close(move pool)
+        pool_exec_script(pool, "CREATE TABLE t(x INT)")?
+
+        let held = acquire_writer(pool)?
+        let timed_err: Option<sql.Error> = .None
+        scope {
+            let waiter = fork { acquire_writer_err(pool) }
+            timed_err = waiter.join_ok()
+        }
+        assert timed_err == .Some(.Busy)
+        assert writer_next_waiter_id(pool) == 2
+        assert writer_waiter_count(pool) == 0
+        assert writer_reserved_for(pool) == 0
+
+        release_writer(pool, move held, false)
+        let _ = pool_run(pool, .Auto, .Exec, "INSERT INTO t(x) VALUES (1)", [], 0)?
+        let rows = pool_writer_query(pool, "SELECT count(*) FROM t")?
+        assert decode_scalar_i64_rows(rows)? == 1
+    }
+}
+
+@timeout(ms: 10_000)
+test "close_writer and mark_poisoned wake parked waiters promptly" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Unpoisoned close wakes all parked waiters with Connection.
+        let closed_pool = pool_open_memory(5_000)?
+        defer pool_close(move closed_pool)
+        let held = acquire_writer(closed_pool)?
+        let first_err: Option<sql.Error> = .None
+        let second_err: Option<sql.Error> = .None
+        let started_ns: u64 = 0
+        scope {
+            let first_waiter = fork { acquire_writer_err(closed_pool) }
+            let second_waiter = fork { acquire_writer_err(closed_pool) }
+            wait_for_writer_waiters(closed_pool, 2)
+            started_ns = std.perf.now_ns()
+            close_writer(closed_pool)
+            first_err = first_waiter.join_ok()
+            second_err = second_waiter.join_ok()
+        }
+        assert std.perf.now_ns() - started_ns < 2_000 * NS_PER_MS
+        assert first_err == .Some(.Connection)
+        assert second_err == .Some(.Connection)
+        assert writer_waiter_count(closed_pool) == 0
+        release_writer(closed_pool, move held, false)
+
+        // Poisoned close wakes parked waiter with Transaction.
+        let poisoned_pool = pool_open_memory(5_000)?
+        defer pool_close(move poisoned_pool)
+        let poison_held = acquire_writer(poisoned_pool)?
+        let poison_err: Option<sql.Error> = .None
+        let poison_start_ns: u64 = 0
+        scope {
+            let waiter = fork { acquire_writer_err(poisoned_pool) }
+            wait_for_writer_waiters(poisoned_pool, 1)
+            poison_start_ns = std.perf.now_ns()
+            mark_poisoned(poisoned_pool)
+            poison_err = waiter.join_ok()
+        }
+        assert std.perf.now_ns() - poison_start_ns < 2_000 * NS_PER_MS
+        assert poison_err == .Some(.Transaction)
+        conn_close(move poison_held)
+
+        // pool_close cleanly closes a reserved writer after close_writer.
+        let reserved_pool = pool_open_memory(5_000)?
+        std.sync.Mutex.with<WriterState, ()>(reserved_pool.writer, { mut state =>
+            state.reserved_for = 42
+        })
+        close_writer(reserved_pool)
+        assert writer_is_closed(reserved_pool)
+        assert writer_has_conn(reserved_pool)
+        pool_close(move reserved_pool)
+    }
+}
+
+@timeout(ms: 10_000)
+test "cancelling parked waiter wakes promptly and forwards reservation to next waiter" {
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = pool_open_memory(5_000)?
+        defer pool_close(move pool)
+        pool_exec_script(pool, "CREATE TABLE t(x INT)")?
+
+        // 1. Cancel a lone parked waiter; it wakes promptly with Connection and unlinks cleanly.
+        let held = acquire_writer(pool)?
+        let cancel_err: Option<sql.Error> = .None
+        let cancel_start_ns: u64 = 0
+        scope {
+            let token = std.tasks.scope_token()
+            let waiter = fork { acquire_writer_err(pool) }
+            wait_for_writer_waiters(pool, 1)
+            cancel_start_ns = std.perf.now_ns()
+            token.cancel()
+            cancel_err = waiter.join_ok()
+        }
+        assert std.perf.now_ns() - cancel_start_ns < 2_000 * NS_PER_MS
+        assert cancel_err == .Some(.Connection)
+        assert writer_waiter_count(pool) == 0
+
+        // 2. Cancel while reserved: hold writer mutex across cancel + reservation so waiter 1
+        //    always observes both `reserved_for == my_id` and `scope_cancelled()`, forwarding to 2.
+        let ready_cancel = std.sync.WaitFlag.new()
+        let done_cancel = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready_cancel)
+        defer std.sync.WaitFlag.close(move done_cancel)
+        let first_err: Option<sql.Error> = .None
+        let second_ok = false
+        scope {
+            let first_runner = fork {
+                run_cancelled_writer_waiter(pool, ready_cancel, done_cancel)
+            }
+            wait_for_writer_waiters(pool, 1)
+
+            let second = fork {
+                match move (try acquire_writer(pool)) {
+                    .Ok(conn) => {
+                        release_writer(pool, move conn, false)
+                        true
+                    }
+                    .Err(_) => false,
+                }
+            }
+            wait_for_writer_waiters(pool, 2)
+            reserve_first_waiter_after_cancel(pool, move held, ready_cancel, done_cancel)
+
+            first_err = first_runner.join_ok()
+            second_ok = second.join_ok()
+        }
+        assert first_err == .Some(.Connection)
+        assert second_ok
+        assert writer_waiter_count(pool) == 0
+        assert writer_reserved_for(pool) == 0
+        let _ = pool_run(pool, .Auto, .Exec, "INSERT INTO t(x) VALUES (7)", [], 0)?
+        let rows = pool_writer_query(pool, "SELECT count(*) FROM t")?
+        assert decode_scalar_i64_rows(rows)? == 1
+    }
+}
+
+@timeout(ms: 10_000)
+test "query-only batch completes on WAL reader while writer is held and waiter is queued" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        if !supports_wal_readers() {
+            return
+        }
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-fair")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "fair.db")
+
+        let pool = pool_open(db_path, 1, 5_000)?
+        defer pool_close(move pool)
+        assert pool_reader_count(pool) == 1
+
+        let (snapshot_count, waiter_err, final_count) = verify_wal_reader_batch_under_waiter(pool)?
+        assert snapshot_count == 1
+        assert waiter_err is .None
+        assert final_count == 3
+    }
+}

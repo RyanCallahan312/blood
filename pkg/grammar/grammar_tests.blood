@@ -9927,3 +9927,80 @@ test "w33anyof: anyOf object-sibling merge dereferences ref branch constraints" 
     assert !r3_schema_accepts(vh, s2, -1i32, "{\"a\":1}");
     assert r3_schema_accepts(vh, s2, -1i32, "{\"b\":2}");
 }
+
+test "number integer multipleOf accepts zero-only decimal forms across dialects" {
+    let s_m10: [u8] = b"{\"type\":\"number\",\"multipleOf\":10}"
+    let s_m2f: [u8] = b"{\"type\":\"number\",\"multipleOf\":2.0}"
+    let s_m1: [u8] = b"{\"type\":\"number\",\"multipleOf\":1}"
+    let s_rng: [u8] = b"{\"type\":\"number\",\"minimum\":0,\"maximum\":100,\"multipleOf\":10}"
+    let s_ex_lo: [u8] =
+        b"{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":10,\"multipleOf\":2}"
+    let s_ex_hi: [u8] =
+        b"{\"type\":\"number\",\"minimum\":-10,\"exclusiveMaximum\":0,\"multipleOf\":2}"
+    let s_int: [u8] = b"{\"type\":\"integer\",\"multipleOf\":10}"
+    let s_eq0: [u8] = b"{\"type\":\"number\",\"minimum\":0,\"maximum\":0,\"multipleOf\":2}"
+
+    for d in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = make_rich_test_vocab(d)
+        defer impl_vocab_free(vh)
+        let mw = impl_vocab_mask_words(vh)
+        let xgr = d == DIALECT_XGRAMMAR
+
+        assert_schema_cases(
+            vh, mw, s_m10,
+            ["0", "0.0", "0.000000", "10", "10.0", "10.00", "10.000000", "-10.0"],
+            ["0.", "10.", "1.0", "10.1", "10.01", "10.0.0", "10e1", "-0."],
+        )
+        assert_schema_cases(
+            vh, mw, s_m2f,
+            ["0.0", "2", "2.0", "4.00", "-2.0"],
+            ["2.", "2.5", "3.0"],
+        )
+        assert_schema_cases(
+            vh, mw, s_m1,
+            ["0.0", "1.0", "-3.00"],
+            ["0.5", "1.", "1.5"],
+        )
+        assert_schema_cases(
+            vh, mw, s_rng,
+            ["0", "0.0", "10.0", "100", "100.0", "100.00"],
+            ["0.", "100.", "100.1", "110.0", "-10.0", "5.0"],
+        )
+        assert_schema_cases(
+            vh, mw, s_ex_lo,
+            ["2", "2.0", "10.0"],
+            ["0", "0.0", "-0", "-0.0", "1.0", "12.0"],
+        )
+        assert_schema_cases(
+            vh, mw, s_ex_hi,
+            ["-10.0", "-2", "-2.0"],
+            ["0", "0.0", "-0", "-0.0", "-1.0", "2.0"],
+        )
+        assert_schema_cases(
+            vh, mw, s_int,
+            ["0", "10", "-10"],
+            ["0.0", "10.0", "-10.0"],
+        )
+        assert_schema_cases(
+            vh, mw, s_eq0,
+            ["0", "0.0", "0.000000"],
+            ["0.", "0.1", "2.0", "-2.0"],
+        )
+        if xgr {
+            assert_schema_cases(vh, mw, s_m10, [], ["0.0000000", "10.0000000", "-0", "-0.0"])
+            assert_schema_cases(vh, mw, s_rng, ["100.000000"], ["100.0000000", "-0", "-0.0"])
+        } else {
+            assert_schema_cases(
+                vh, mw, s_m10,
+                ["0.0000000", "10.0000000", "-0", "-0.0", "-0.0000000"],
+                [],
+            )
+            assert_schema_cases(
+                vh, mw, s_rng,
+                ["100.0000000", "-0", "-0.0", "-0.0000000"],
+                [],
+            )
+        }
+    }
+}
+

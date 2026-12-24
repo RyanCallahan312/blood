@@ -44,7 +44,9 @@ fn NativeCode.c_plan(mut c: NativeCode, b: NativeBody, ty: u32, sig: CSignature,
     if ret.sret && c.x86() { p.gp = 1 }
     for i in 0..args.len() {
         let cp = sig.params[i]
-        if args[i] is .ByValue && native_c_needs_place(cp) { fail NativeGap.Call(.CArgNeedsPlace) }
+        if args[i] is .ByValue && c_param_needs_place(cp) {
+            fail NativeGap.Call(.CArgNeedsPlace)
+        }
         let t = native_arg_cell_ty(b.m, b.f, args[i])
         let a = NativeArg { ty: t, shape: native_int(8) }
         let vararg = i >= fixed

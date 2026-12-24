@@ -357,10 +357,10 @@ priv fn c_addr_sig_ok(
             .StructVal { def } => {
                 if !c_addr_struct_val_ok(m, mut abi, def, concrete) { return false }
             }
-            .ScalarPtr { nullable: true }
+            .ScalarPtr { nullable: true, .. }
             | .TargetIntPtr | .SlicePtr | .CStr | .IoVecs | .Argv
             | .HandlePtr | .Callback | .Block => return false
-            .Bool | .ScalarPtr { nullable: false } | .Handle | .Slice
+            .Bool | .ScalarPtr { nullable: false, .. } | .Handle | .Slice
             | .StructPtr | .TargetInt => ()
         }
     }

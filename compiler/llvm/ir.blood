@@ -245,13 +245,16 @@ pub enum RowDef { Text, Data, Fn { def: IrFnDef }, Glue { def: IrGlueDef } }
 /// constructor or cache codec can silently drop ownership.
 pub struct EmitRow { kind: RowKind, key: str, text: str, def: RowDef = RowDef.Text, local: bool = false }
 /// A typed definition in `fns` or `glue` carries its own loop fact. `declares` are the keys whose
-/// row only declares, and `decl_kinds` states the owner each such row's writer wrote. Every field
-/// stays explicitly `pub` (including `module_flags`, read only here) so external packages can still
-/// write `compiler.ShardAssembly {}` struct literals without triggering `priv struct literal`.
+/// row only declares, `decl_kinds` states the owner each such row's writer wrote, and
+/// `data_decl_texts` retains the `ExternalGlobal` declaration text after a data definition wins so
+/// conflicting external globals fail closed in every arrival order. Every field stays explicitly
+/// `pub` (including `module_flags`, read only here) so external packages can still write
+/// `compiler.ShardAssembly {}` struct literals without triggering `priv struct literal`.
 pub struct ShardAssembly {
     pub rows: Map<str, str> = Map.new()
     pub definitions: Set<str> = Set.new()
     pub data_defs: Set<str> = Set.new()
+    pub data_decl_texts: Map<str, str> = Map.new()
     pub debug_units: Vec<str> = []
     pub module_flags: Vec<str> = []
     pub fns: Map<str, IrFnDef> = Map.new()
@@ -289,7 +292,7 @@ pub fn data_def_row(sym: str, move text: str) -> EmitRow {
     EmitRow { kind: .Define, key: sym.clone(), text: row_line(text), def: .Data, local: false }
 }
 
-/// Whether a `RowKind.Define` carries a function body or a data global.
+/// Whether a `RowKind.Define` or `@`-keyed `RowKind.Named` global carries a function or data.
 @derive(Copy, Eq)
 priv enum DefineClass { Fn, Data }
 
@@ -848,6 +851,21 @@ priv fn shard_keep_fresh(mut assembly: ShardAssembly, key: str, row: str) -> boo
     }
 }
 
+/// Retain the `ExternalGlobal` declaration text seen for a defined data symbol `key`, failing
+/// closed when two units emit differing `ExternalGlobal` declarations regardless of arrival order.
+priv fn shard_record_ext_global(
+    mut assembly: ShardAssembly,
+    key: str,
+    text: str,
+) fails { BodyGap } {
+    match assembly.data_decl_texts.index_of_str_opt(key) {
+        .Some(ei) => if assembly.data_decl_texts.values_view()[ei] != text {
+            fail BodyGap { reason: "conflicting shard record: $key" }
+        }
+        .None => assembly.data_decl_texts.insert_str_view(key, text.clone())
+    }
+}
+
 pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap } {
     match row.kind {
         RowKind.DebugUnits => if !assembly.debug_units.contains(row.key) { assembly.debug_units.push(row.key.clone()) }
@@ -858,6 +876,9 @@ pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap 
             } else { .Fn }
             if define_decl_conflict(def_cls, decl_kind) {
                 fail BodyGap { reason: "conflicting shard record: ${row.key}" }
+            }
+            if decl_kind is .ExternalGlobal {
+                shard_record_ext_global(mut assembly, row.key, row.text)?
             }
         } else {
             if assembly.declares.contains_str(row.key) {
@@ -891,6 +912,12 @@ pub fn shard_add_row(mut assembly: ShardAssembly, row: EmitRow) fails { BodyGap 
                         ?? fail BodyGap { reason: "missing shard declaration kind: ${row.key}" }
                     if define_decl_conflict(def_cls, held_kind) {
                         fail BodyGap { reason: "conflicting shard record: ${row.key}" }
+                    }
+                    if held_kind is .ExternalGlobal {
+                        let ri = assembly.rows.index_of_str_opt(row.key)
+                            ?? fail BodyGap { reason: "missing shard declaration: ${row.key}" }
+                        let held_text = assembly.rows.values_view()[ri].clone()
+                        shard_record_ext_global(mut assembly, row.key, held_text)?
                     }
                     let _ = assembly.declares.remove(row.key)
                     let _ = assembly.decl_kinds.remove(row.key)

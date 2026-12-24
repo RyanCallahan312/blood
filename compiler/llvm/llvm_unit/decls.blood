@@ -283,15 +283,10 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
                 }
             }
             .Declare => { let _ = seen_fn.insert(key.clone()) }
-            .Define => {
-                if decls[i].def is .Data {
-                    let _ = seen_data.insert(key.clone())
-                } else {
-                    let _ = seen_fn.insert(key.clone())
-                }
-            }
-            .Named => {
-                if key.starts_with("@") { let _ = seen_data.insert(key.clone()) }
+            .Define | .Named => match row_define_class(decls[i]) {
+                .Some(.Data) => { let _ = seen_data.insert(key.clone()) }
+                .Some(.Fn) => { let _ = seen_fn.insert(key.clone()) }
+                .None => ()
             }
             .DebugUnits | .ModuleFlags | .Used | .CompilerUsed => ()
         }

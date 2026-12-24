@@ -37,9 +37,6 @@ priv fn extern_cparam_at(sig: compiler.CSignature, index: u64) -> Option<compile
     } else { Option.None }
 }
 
-priv fn lower_cparam_needs_place(cp: compiler.CParam) -> bool {
-    compiler.c_param_needs_place(cp)
-}
 
 @derive(Copy)
 priv enum ErrnoReturn {

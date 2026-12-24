@@ -2100,8 +2100,8 @@ test "@c_symbol pins std.ffi pointer origins, refuses spoofed origins, and refus
     assert raw_sig.addr_sig is .None
     let f_env = env.clone()
     let f_svc_tys: Vec<blood.TyNode> = [
-        blood.TyNode.Unit,
-        blood.TyNode.Closure { params: [], ret: fo_ty(0), forwards_fails: true },
+        .Unit,
+        .Closure { params: [], ret: fo_ty(0), forwards_fails: true },
         fo_named(2, [fo_ty(1)]),
     ]
     let f_svc = fo_sig(move f_svc_tys, blood.SigNode.Service {
@@ -2828,7 +2828,7 @@ test "foreign_cb_record_paths and foreign_call_sig resolve by-value records in C
     }, 0)
     let svc_tys: Vec<blood.TyNode> = [
         fo_named(1, []),
-        blood.TyNode.Fn { params: [fo_p(.Move, 0)], ret: fo_ty(0) },
+        .Fn { params: [fo_p(.Move, 0)], ret: fo_ty(0) },
         fo_named(0, [fo_ty(1)]),
     ]
     let op_a = fo_op("c_symbol:id_rec", [], 2, false)
@@ -2849,7 +2849,7 @@ test "foreign_cb_record_paths and foreign_call_sig resolve by-value records in C
     let lay = compiler.BirRef.Layout { id: compiler.LayoutHash { a: 5, b: 6, c: 7, d: 8 } }
     let env = fo_cb_write_env([.Here, fo_cb_slot_ref(1)], [here_ref.clone(), lay.clone()])
     let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0) }
-    g.types = blood.Types { nodes: [blood.TyNode.Unit] }
+    g.types = blood.Types { nodes: [.Unit] }
     g.temps.append(fo_ty(0))
     let call_a = blood.cfg.Op.Call {
         dst: blood.Ordinal.of(0), callee: blood.Callee.Op { slot: 0, op: 0 },

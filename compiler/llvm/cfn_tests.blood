@@ -357,7 +357,7 @@ test "wasm32 @c_symbol emits typed declare for CFn<fn>, void declare for untyped
     let ng_fn_def = text_def_row(
         "@named_glob", "define void @named_glob() {\n  ret void\n}\n", false,
     )
-    let ng_ok: Vec<Vec<EmitRow>> = [[ng.clone(), ng_ext.clone()], [ng_ext, ng.clone()]]
+    let ng_ok: Vec<Vec<EmitRow>> = [[ng.clone(), ng_ext.clone()], [ng_ext.clone(), ng.clone()]]
     for ord in ng_ok {
         let u = ord.clone()
         sort_and_dedup(mut u)?
@@ -378,6 +378,40 @@ test "wasm32 @c_symbol emits typed declare for CFn<fn>, void declare for untyped
         let sh = shard_rows_ir(ord)?
         assert std.text.count(sh, "@named_glob") == 1
         assert sh.contains("@named_glob = global i32 1\n")
+    }
+    // Three-row [def, ext_i8, ext_ptr] rejects all 6 arrival orders in both unit and shard for
+    // both RowKind.Named global_row and RowDef.Data data_def_row; matching ext_i8 rows deduplicate.
+    let ng_ptr = external_global_row("@named_glob", "@named_glob = external global ptr")
+    let ng_data = data_def_row("@named_glob", "@named_glob = global i32 1")
+    let defs3: Vec<EmitRow> = [ng.clone(), ng_data]
+    for d in defs3 {
+        let perms6: Vec<Vec<EmitRow>> = [
+            [d.clone(), ng_ext.clone(), ng_ptr.clone()],
+            [d.clone(), ng_ptr.clone(), ng_ext.clone()],
+            [ng_ext.clone(), d.clone(), ng_ptr.clone()],
+            [ng_ext.clone(), ng_ptr.clone(), d.clone()],
+            [ng_ptr.clone(), d.clone(), ng_ext.clone()],
+            [ng_ptr.clone(), ng_ext.clone(), d.clone()],
+        ]
+        for ord in perms6 {
+            let u = ord.clone()
+            assert try { sort_and_dedup(mut u)?; false } catch { BodyGap { .. } => true }
+            assert try { let _ = shard_rows_ir(ord)?; false } catch { BodyGap { .. } => true }
+        }
+        let perms3: Vec<Vec<EmitRow>> = [
+            [d.clone(), ng_ext.clone(), ng_ext.clone()],
+            [ng_ext.clone(), d.clone(), ng_ext.clone()],
+            [ng_ext.clone(), ng_ext.clone(), d.clone()],
+        ]
+        for ord in perms3 {
+            let u = ord.clone()
+            sort_and_dedup(mut u)?
+            assert u.len() == 1
+            assert u[0].text == "@named_glob = global i32 1\n"
+            let sh = shard_rows_ir(ord)?
+            assert std.text.count(sh, "@named_glob") == 1
+            assert sh.contains("@named_glob = global i32 1\n")
+        }
     }
     // rt_cell_row emits an ExternalGlobal decl, so a differing @c_symbol global fails closed.
     let rt_r = rt_cell_row(.Program, .X86_64Linux, .Root)

@@ -5384,7 +5384,7 @@ test "CCall ABI enforces argument and destination compatibility across CParam an
         symbol: "sym", kind: .Address, params: [], ret: .Handle(false),
         errno: false, variadic_from: .None, callbacks: [bad_e_cb],
     }
-    let bad_e_inst = vt_inst(compiler.BirOp.CCall {
+    let bad_e_inst = vt_inst(.CCall {
         dst: 0, errno: .None, sig: bad_e_sig, args: [],
     })
     let bad_e_term = compiler.BirTerminator.Trap { kind: .AssertionFailed, origin: .None }

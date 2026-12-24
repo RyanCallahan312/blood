@@ -1,5 +1,5 @@
 /// Host-op table and stub-function builder for `std.meta.*` intrinsics inside `eval_run`.
-namespace blood.eval;
+namespace blood.eval
 
 @derive(Copy)
 priv enum BuilderArena { Types, Pats, Exprs }
@@ -169,10 +169,10 @@ priv fn meta_host_op_by_name(name: str) -> Option<MetaHostOp> {
     .None
 }
 
-/// True when `name` is served by the host-op table and may be linked as a signature-only trap stub (Eval v2 PR 4).
+/// True when `name` is served by the host-op table and may be linked as a signature-only trap stub.
 pub fn meta_host_is_stubbed(name: str) -> bool { meta_host_op_by_name(name) is Option.Some }
 
-/// Signature-only trap-body BIR function for a host-table `std.meta.*` callee (Eval v2 PR 4).
+/// Signature-only trap-body BIR function for a host-table `std.meta.*` callee.
 pub fn meta_host_stub_function(def: u32, params: Vec<compiler.BirParam>, slots: Vec<compiler.BirSlot>, return_type: u32) -> compiler.BirFunction {
     let block = compiler.BirBlock { id: 0, label: "stub", insts: [], term: compiler.BirTerminator.Trap { kind: compiler.BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None }
     let slot_rc: Vec<compiler.RcFlags> = [compiler.RcFlags { borrowed: false, needs_zero: false } for _s in slots]
@@ -229,7 +229,7 @@ priv fn meta_map_bytes(keys: u64) -> u64 { seq_cap_mul(keys, heap_cell_bytes(2))
 priv fn meta_str(move v: Val, mut h: Heap, mut clk: EvalClock, f: EvalFrame, extra_bytes: u64, mut flipped: Vec<u32>) -> str fails { Trap, Gap } {
     match move v {
         .Str { s, meta, .. } => {
-            // Mirrors `meta_mark_seen` (`value.blood`): 1-based `meta` sets `h.meta_seen[meta - 1]`.
+            // Mirrors `meta_mark_seen` (`value/observe.blood`): 1-based `meta` sets `h.meta_seen[meta - 1]`.
             if meta != 0 {
                 let idx = meta.to_u64() - 1
                 if idx < h.meta_seen.len() && !h.meta_seen[idx] {
@@ -337,9 +337,13 @@ priv fn meta_refused_val(move field: str, move reason: str, mut h: Heap, mut clk
     let rec = heap_own(mut h, move Cell.Record { fields: [Val.Str { s: field }, Val.Str { s: reason }] }, mut clk, f)?
     meta_enum_val(META_RESULT_ERR, [rec], mut h, mut clk, f)?
 }
-priv fn meta_no_impl_reason(field_len: u64, subj: str, tname: str, derive_hint: bool, clk: EvalClock, f: EvalFrame) -> str fails { Trap, Gap } {
+
+@derive(Copy)
+priv enum DeriveHint { Omit, Suggest }
+
+priv fn meta_no_impl_reason(field_len: u64, subj: str, tname: str, hint: DeriveHint, clk: EvalClock, f: EvalFrame) -> str fails { Trap, Gap } {
     let mid = "` has no `"
-    let tail = if derive_hint { "` impl; derive it or write one" } else { "` impl" }
+    let tail = match hint { .Suggest => "` impl; derive it or write one", .Omit => "` impl" }
     let len = seq_cap_add(1u64, seq_cap_add(subj.len, seq_cap_add(mid.len, seq_cap_add(tname.len, tail.len))))
     meta_refused_check(field_len, len, clk, f)?
     "`${subj}${mid}${tname}${tail}"
@@ -366,21 +370,29 @@ priv fn meta_push_expr_cell(args: Vec<compiler.BirCallArg>, variant: u32, move f
     meta_handle_val(id, mut h, mut clk, f)?
 }
 
+@derive(Copy)
+priv enum MetaBufOrigin { Direct, View }
+
 /// Compact read-only view of a buffer: the bounded `Diff` override map keyed by absolute offset
 /// plus the resolved non-`Diff` root cell. Size and build cost are `O(K)` in the live `Diff`
 /// chain length, independent of the declared buffer length.
 priv struct MetaBufView {
-    len: u64 = 0u64,
-    start: u64 = 0u64,
-    from_view: bool = false,
-    root: CellId = CellId { raw: 0u32 },
-    overrides: Map<u64, CellId> = Map.new(),
+    priv len: u64 = 0,
+    priv start: u64 = 0,
+    priv origin: MetaBufOrigin = .Direct,
+    priv root: CellId = CellId { raw: 0 },
+    priv overrides: Map<u64, CellId> = Map.new(),
 }
 
 /// Resolved head of a buffer: a `View` unwraps to its non-`View` base with an absolute `start`
 /// offset and its logical length bounded by the base's extent.
 @derive(Copy)
-priv struct MetaBufHead { head: CellId, start: u64, from_view: bool, len: u64 }
+priv struct MetaBufHead {
+    priv head: CellId,
+    priv start: u64,
+    priv origin: MetaBufOrigin,
+    priv len: u64,
+}
 
 /// Charge one step for a `Diff` hop and fail closed once the hop limit is exhausted.
 @inline
@@ -399,21 +411,21 @@ priv fn meta_buf_head(h: Heap, buf: Val) -> MetaBufHead fails { Gap } {
             let live = heap_check_view_base(h, base_id)? ?? fail Gap { what: "buffer view over a non-buffer cell" }
             if len > std.u64.MAX - start { fail Gap { what: "buffer span overflow" } }
             if start > live || len > live - start { fail Gap { what: "buffer view outside its bank" } }
-            MetaBufHead { head: base_id, start, from_view: true, len }
+            MetaBufHead { head: base_id, start, origin: .View, len }
         }
         .Prefix { bank, kind } => {
             let n = heap_prefix_checked_len(h, bank, kind)?.1
-            MetaBufHead { head: id, start: 0, from_view: false, len: n }
+            MetaBufHead { head: id, start: 0, origin: .Direct, len: n }
         }
         .Bytes { bank, len } => {
             let n = heap_bytes_checked_len(h, bank, len)?.1
-            MetaBufHead { head: id, start: 0, from_view: false, len: n }
+            MetaBufHead { head: id, start: 0, origin: .Direct, len: n }
         }
-        .Diff { len, .. } => MetaBufHead { head: id, start: 0, from_view: false, len },
+        .Diff { len, .. } => MetaBufHead { head: id, start: 0, origin: .Direct, len },
         .Plain { cell } => match cell {
-            .Record { fields } => MetaBufHead { head: id, start: 0, from_view: false, len: fields.len() },
-            .Buf { items } => MetaBufHead { head: id, start: 0, from_view: false, len: items.len() },
-            .Bytes { bytes } => MetaBufHead { head: id, start: 0, from_view: false, len: bytes.len() },
+            .Record(fields) => MetaBufHead { head: id, start: 0, origin: .Direct, len: fields.len() },
+            .Buf(items) => MetaBufHead { head: id, start: 0, origin: .Direct, len: items.len() },
+            .Bytes(bytes) => MetaBufHead { head: id, start: 0, origin: .Direct, len: bytes.len() },
             .Enum { .. } | .Closure { .. } | .StackClosure { .. } =>
                 fail Gap { what: "buffer view over a non-buffer cell" },
         },
@@ -422,11 +434,11 @@ priv fn meta_buf_head(h: Heap, buf: Val) -> MetaBufHead fails { Gap } {
 
 /// Validate the non-`Diff` tip of a buffer chain behind a `Diff` hop. Bank indices are checked
 /// before any bank read.
-priv fn meta_buf_check_tip(h: Heap, tip: CellId, from_view: bool) fails { Gap } {
+priv fn meta_buf_check_tip(h: Heap, tip: CellId, origin: MetaBufOrigin) fails { Gap } {
     match h.cells[tip.raw.to_u64()] {
         .Plain { cell } => match cell {
             .Record { .. } => (),
-            .Buf { .. } | .Bytes { .. } => if from_view { fail Gap { what: "buffer view over a non-buffer cell" } },
+            .Buf | .Bytes => if origin is .View { fail Gap { what: "buffer view over a non-buffer cell" } },
             .Enum { .. } | .Closure { .. } | .StackClosure { .. } =>
                 fail Gap { what: "buffer view over a non-buffer cell" },
         },
@@ -442,7 +454,7 @@ priv enum MetaBufVisit {
     Collect { extra_keys: u64 },
 }
 
-priv struct MetaBufWalk { tip: CellId, hit: Option<CellId>, overrides: Map<u64, CellId> }
+priv struct MetaBufWalk { priv tip: CellId, priv hit: Option<CellId>, priv overrides: Map<u64, CellId> }
 
 /// The one bounded `Diff` walk: charges one step per hop up to the cell-count limit, keeps the
 /// first override per key in `.Collect` mode, and validates a tip reached through a hop.
@@ -480,7 +492,7 @@ priv fn meta_buf_walk(h: Heap, head: MetaBufHead, visit: MetaBufVisit, mut f: Ev
             .View { .. } => fail Gap { what: "buffer view over a non-buffer cell" },
         }
     }
-    if had_diff { meta_buf_check_tip(h, tip, head.from_view)? }
+    if had_diff { meta_buf_check_tip(h, tip, head.origin)? }
     MetaBufWalk { tip, hit, overrides }
 }
 
@@ -497,16 +509,22 @@ priv fn meta_buf_check_chain(h: Heap, bv: Val, mut f: EvalFrame, mut clk: EvalCl
 priv fn meta_buf_resolve_head(h: Heap, head: MetaBufHead, extra_keys: u64, mut f: EvalFrame, mut clk: EvalClock) -> MetaBufView fails { Trap, Gap } {
     let walk = meta_buf_walk(h, head, .Collect { extra_keys }, mut f, mut clk)?
     let MetaBufWalk { tip, overrides, .. } = move walk
-    MetaBufView { len: head.len, start: head.start, from_view: head.from_view, root: tip, overrides }
+    MetaBufView { len: head.len, start: head.start, origin: head.origin, root: tip, overrides }
 }
 
 /// Read item `i` from a non-`Diff` buffer cell without cloning the whole buffer.
-priv fn meta_buf_cell_at(h: Heap, cell: CellId, i: u64, from_view: bool) -> Val fails { Gap } {
+priv fn meta_buf_cell_at(h: Heap, cell: CellId, i: u64, origin: MetaBufOrigin) -> Val fails { Gap } {
     let cid = heap_check_id(h, cell)?
     match h.cells[cid.raw.to_u64()] {
-        .Prefix { .. } | .Bytes { .. } | .Plain { cell: .Record { .. } } => heap_holder_at(h, cid, i)?,
-        .Plain { cell: .Buf { items } } => if from_view { fail Gap { what: "buffer view over a non-buffer cell" } } else if i < items.len() { items[i].clone() } else { fail Gap { what: "buffer view outside its bank" } },
-        .Plain { cell: .Bytes { bytes } } => if from_view { fail Gap { what: "buffer view over a non-buffer cell" } } else if i < bytes.len() { .Bits { bits: bytes[i].to_u64() } } else { fail Gap { what: "buffer view outside its bank" } },
+        .Prefix | .Bytes | .Plain(.Record) => heap_holder_at(h, cid, i)?,
+        .Plain(.Buf(items)) => {
+            if origin is .View { fail Gap { what: "buffer view over a non-buffer cell" } }
+            if i < items.len() { items[i].clone() } else { fail Gap { what: "buffer view outside its bank" } }
+        }
+        .Plain(.Bytes(bytes)) => {
+            if origin is .View { fail Gap { what: "buffer view over a non-buffer cell" } }
+            if i < bytes.len() { .Bits(bytes[i].to_u64()) } else { fail Gap { what: "buffer view outside its bank" } }
+        }
         .Plain { .. } | .Diff { .. } | .View { .. } => fail Gap { what: "buffer view over a non-buffer cell" },
     }
 }
@@ -518,7 +536,7 @@ priv fn meta_buf_view_at(h: Heap, mv: MetaBufView, i: u64) -> Val fails { Gap } 
     if mv.start > std.u64.MAX - i { fail Gap { what: "buffer span overflow" } }
     let abs = mv.start + i
     if mv.overrides.get_cloned(abs) is .Some(did) { return heap_holder_at(h, did, abs)? }
-    meta_buf_cell_at(h, mv.root, abs, mv.from_view)?
+    meta_buf_cell_at(h, mv.root, abs, mv.origin)?
 }
 
 /// Single-index bounded read over a validated head: walks the `Diff` chain without building the
@@ -529,18 +547,19 @@ priv fn meta_buf_at_head(h: Heap, head: MetaBufHead, i: u64, mut f: EvalFrame, m
     let abs = head.start + i
     let walk = meta_buf_walk(h, head, .Find { target: abs }, mut f, mut clk)?
     if walk.hit is .Some(which) { return heap_holder_at(h, which, abs)? }
-    meta_buf_cell_at(h, walk.tip, abs, head.from_view)?
+    meta_buf_cell_at(h, walk.tip, abs, head.origin)?
 }
 
-priv fn meta_try_def_val(sv: Val, def_id: u64, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
-    let buf = meta_vec_buf(meta_field(sv, 2, h)?, h)?
+priv fn meta_schema_item_at(sv: Val, field: u64, idx: u64, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
+    let buf = meta_vec_buf(meta_field(sv, field, h)?, h)?
     let head = meta_buf_head(h, buf)?
-    if def_id < head.len { .Some(meta_buf_at_head(h, head, def_id, mut f, mut clk)?) } else { .None }
+    if idx < head.len { .Some(meta_buf_at_head(h, head, idx, mut f, mut clk)?) } else { .None }
 }
-priv fn meta_try_ty_val(sv: Val, ty_id: u64, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
-    let buf = meta_vec_buf(meta_field(sv, 3, h)?, h)?
-    let head = meta_buf_head(h, buf)?
-    if ty_id < head.len { .Some(meta_buf_at_head(h, head, ty_id, mut f, mut clk)?) } else { .None }
+priv fn meta_def_val_at(sv: Val, def_id: u64, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
+    meta_schema_item_at(sv, 2, def_id, h, mut f, mut clk)?
+}
+priv fn meta_ty_val_at(sv: Val, ty_id: u64, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
+    meta_schema_item_at(sv, 3, ty_id, h, mut f, mut clk)?
 }
 priv fn meta_other_def_val(mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
     let shape = meta_enum_val(META_SHAPE_OTHER, [], mut h, mut clk, f)?
@@ -548,13 +567,13 @@ priv fn meta_other_def_val(mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val
     heap_own(mut h, move Cell.Record { fields: [Val.Str { s: "" }, Val.Bool { b: false }, shape, Val.Str { s: "" }, Val.Str { s: "" }, type_args, Val.Str { s: "" }] }, mut clk, f)?
 }
 priv fn meta_def_name(sv: Val, def_id: u64, mut h: Heap, mut f: EvalFrame, mut clk: EvalClock, mut flipped: Vec<u32>) -> str fails { Trap, Gap } {
-    match meta_try_def_val(sv, def_id, h, mut f, mut clk)? {
+    match meta_def_val_at(sv, def_id, h, mut f, mut clk)? {
         .Some(dv) => { let fv = meta_def_field(dv, 0, h)?; meta_str(move fv, mut h, mut clk, f, 0, mut flipped)? }
         .None => ""
     }
 }
 priv fn meta_target_shape(sv: Val, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> Cell fails { Trap, Gap } {
-    match meta_try_def_val(sv, meta_handle_id(meta_field(sv, 0, h)?, h)?, h, mut f, mut clk)? {
+    match meta_def_val_at(sv, meta_handle_id(meta_field(sv, 0, h)?, h)?, h, mut f, mut clk)? {
         .Some(target) => {
             let shape_v = meta_def_field(target, 2, h)?
             let tip = meta_unwrap_cell(h, shape_v)?
@@ -587,14 +606,14 @@ priv fn meta_target_members(sv: Val, shape: u32, mut h: Heap, mut clk: EvalClock
 }
 
 priv fn meta_ty_is(sv: Val, ty_v: Val, want: u32, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> bool fails { Trap, Gap } {
-    match meta_try_ty_val(sv, meta_handle_id(ty_v, h)?, h, mut f, mut clk)? {
+    match meta_ty_val_at(sv, meta_handle_id(ty_v, h)?, h, mut f, mut clk)? {
         .Some(tv) => meta_enum_tag(tv, h)? == want
         .None => META_TY_OTHER == want
     }
 }
 priv fn meta_convention_is(v: Val, want: u32, h: Heap) -> bool fails { Gap } { meta_enum_tag(v, h)? == want }
 priv fn meta_ty_tag(sv: Val, ty_v: Val, h: Heap, mut f: EvalFrame, mut clk: EvalClock) -> (u32, Vec<Val>) fails { Trap, Gap } {
-    match meta_try_ty_val(sv, meta_handle_id(ty_v, h)?, h, mut f, mut clk)? {
+    match meta_ty_val_at(sv, meta_handle_id(ty_v, h)?, h, mut f, mut clk)? {
         .Some(tv) => meta_enum_parts(tv, h)?
         .None => (META_TY_OTHER, [])
     }
@@ -612,7 +631,7 @@ priv fn meta_eval_declared_use_in(mut vals: Vec<Val>, mut f: EvalFrame, mut h: H
     if n > 0u64 {
         let uses_view = MetaBufView {}
         let uses_ready = false
-        let defs_head = MetaBufHead { head: CellId { raw: 0 }, start: 0, from_view: false, len: 0 }
+        let defs_head = MetaBufHead { head: CellId { raw: 0 }, start: 0, origin: .Direct, len: 0 }
         let defs_view = MetaBufView {}
         let defs_ready = false
         let defs_meta_ready = false
@@ -668,18 +687,18 @@ priv fn meta_eval_takes_part_in(vals: Vec<Val>, mut h: Heap, mut clk: EvalClock,
     let tid = meta_handle_id(meta_field(vals[0], 1, h)?, h)?
     let tname = meta_def_name(vals[0], tid, mut h, mut f, mut clk, mut flipped)?
     let why: str = if variant == META_TY_BOOL {
-        meta_no_impl_reason(fname.len, "bool", tname, false, clk, f)?
+        meta_no_impl_reason(fname.len(), "bool", tname, .Omit, clk, f)?
     } else if variant == META_TY_STR {
-        meta_no_impl_reason(fname.len, "str", tname, false, clk, f)?
+        meta_no_impl_reason(fname.len(), "str", tname, .Omit, clk, f)?
     } else if variant == META_TY_SCALAR && fields.len() == 1 {
         let sv = meta_enum_tag(fields[0], h)?
         let spell = if sv.to_u64() < blood.codec.SCALARS.len { blood.codec.SCALARS[sv.to_u64()].spell } else { "scalar" }
-        meta_no_impl_reason(fname.len, spell, tname, false, clk, f)?
+        meta_no_impl_reason(fname.len(), spell, tname, .Omit, clk, f)?
     } else if variant == META_TY_NAMED && fields.len() == 2 {
         let did = meta_handle_id(fields[0], h)?
         let dn = meta_def_name(vals[0], did, mut h, mut f, mut clk, mut flipped)?
         if meta_buf_head(h, meta_vec_buf(fields[1], h)?)?.len == 0 && dn.len > 0 {
-            meta_no_impl_reason(fname.len, dn, tname, true, clk, f)?
+            meta_no_impl_reason(fname.len(), dn, tname, .Suggest, clk, f)?
         } else {
             let pre = "its type has no `"; let suf = "` impl"
             meta_refused_check(fname.len, seq_cap_add(pre.len, seq_cap_add(tname.len, suf.len)), clk, f)?
@@ -694,7 +713,7 @@ priv fn meta_eval_takes_part_in(vals: Vec<Val>, mut h: Heap, mut clk: EvalClock,
 }
 priv fn meta_trait_fns(sv: Val, mut h: Heap, mut clk: EvalClock, mut f: EvalFrame) -> Val fails { Trap, Gap } {
     let target = meta_handle_id(meta_field(sv, 1, h)?, h)?
-    let .Some(dv) = meta_try_def_val(sv, target, h, mut f, mut clk)? else { return meta_refused_val("", "not a trait", mut h, mut clk, f)? }
+    let .Some(dv) = meta_def_val_at(sv, target, h, mut f, mut clk)? else { return meta_refused_val("", "not a trait", mut h, mut clk, f)? }
     let shape = meta_def_field(dv, 2, h)?
     if meta_enum_tag(shape, h)? != META_SHAPE_TRAIT { return meta_refused_val("", "not a trait", mut h, mut clk, f)? }
     meta_ok(meta_enum_field(shape, 1u64, 0u64, h)?, mut h, mut clk, f)?
@@ -730,13 +749,13 @@ priv fn meta_eval_body(
 ) -> Val fails { Trap, Gap } {
     match op {
         .DefInfo => {
-            match meta_try_def_val(vals[0], meta_handle_id(vals[1], h)?, h, mut f, mut clk)? {
+            match meta_def_val_at(vals[0], meta_handle_id(vals[1], h)?, h, mut f, mut clk)? {
                 .Some(value) => value,
                 .None => meta_other_def_val(mut h, mut clk, f)?,
             }
         }
         .TyNode => {
-            match meta_try_ty_val(vals[0], meta_handle_id(vals[1], h)?, h, mut f, mut clk)? {
+            match meta_ty_val_at(vals[0], meta_handle_id(vals[1], h)?, h, mut f, mut clk)? {
                 .Some(value) => value,
                 .None => meta_enum_val(META_TY_OTHER, [], mut h, mut clk, f)?,
             }
@@ -875,8 +894,7 @@ priv fn meta_save_builder_buf(mut save: MetaSave, h: Heap, bv: Val, mut f: EvalF
     let was_view = h.cells[k] is .View { .. }
     let tip = meta_buf_check_chain(h, bv, mut f, mut clk)?
     if was_view { return }
-    let snap = seq_try_push_snap(h, .Cell { id: tip }, h.cells.len())
-    if !(snap is .None) { save.pushes.push(snap) }
+    if seq_try_push_snap(h, .Cell(tip), h.cells.len()) is .Some(snap) { save.pushes.push(snap) }
 }
 
 /// Snapshot the single targeted arena buffer of a builder record at the tip of a bounded chain.
@@ -904,48 +922,45 @@ priv fn meta_save_builder(mut save: MetaSave, h: Heap, v: Val, arena: BuilderAre
 /// bank cap and olders length so a parent built by N pushes costs O(1), truncating stale trailing
 /// older IDs back to the snapshotted length.
 priv enum MetaBufSetSnap {
-    None,
     Prefix { cell: u64, bank: BufBank, kind: BankKind, cap: Option<u64>, olders_len: u64, sealed: bool },
     View { bank: u64, at: u64, old: Val },
 }
 
-priv fn meta_buf_set_snap(h: Heap, buf: Val, i: u64, limit: u64) -> MetaBufSetSnap {
-    let Val.Cell { id } = buf else { return MetaBufSetSnap.None }
+priv fn meta_buf_set_snap(h: Heap, buf: Val, i: u64, limit: u64) -> Option<MetaBufSetSnap> {
+    let .Cell(id) = buf else { return .None }
     let k = id.raw.to_u64()
     if k >= limit || k >= h.cells.len() { return .None }
     match h.cells[k] {
-        HeapEntry.Prefix { bank, kind } => {
+        .Prefix { bank, kind } => {
             let b = bank.raw.to_u64()
             if !heap_bank_tables_ok(h, b) { return .None }
-            if !heap_locked(h, k) && (kind is BankKind.Fixed { len } && h.banks[b].len() == len) {
-                MetaBufSetSnap.Prefix {
+            if !heap_locked(h, k) && (kind is .Fixed(len) && h.banks[b].len() == len) {
+                .Some(.Prefix {
                     cell: k, bank, kind, cap: h.caps[b], olders_len: h.olders[b].len(), sealed: heap_is_sealed(h, k),
-                }
-            } else { MetaBufSetSnap.None }
+                })
+            } else { .None }
         }
-        HeapEntry.View { base, start, .. } => match heap_view_mut_bank(h, id, base) {
-            Option.Some(bank) => {
+        .View { base, start, .. } => match heap_view_mut_bank(h, id, base) {
+            .Some(bank) => {
                 let b = bank.raw.to_u64()
-                if b >= h.banks.len() { return MetaBufSetSnap.None }
                 if i <= std.u64.MAX - start && start + i < h.banks[b].len() {
-                    MetaBufSetSnap.View { bank: b, at: start + i, old: h.banks[b][start + i].clone() }
-                } else { MetaBufSetSnap.None }
+                    .Some(.View { bank: b, at: start + i, old: h.banks[b][start + i].clone() })
+                } else { .None }
             }
-            Option.None => MetaBufSetSnap.None,
+            .None => .None,
         },
-        _ => MetaBufSetSnap.None,
+        _ => .None,
     }
 }
 
 priv fn meta_buf_set_restore(mut h: Heap, move snap: MetaBufSetSnap) {
     match move snap {
-        MetaBufSetSnap.None => ()
-        MetaBufSetSnap.Prefix { cell, bank, kind, cap, olders_len, sealed } => {
+        .Prefix { cell, bank, kind, cap, olders_len, sealed } => {
             let b = bank.raw.to_u64()
-            if b >= h.banks.len() || b >= h.olders.len() || b >= h.caps.len() || cell >= h.cells.len() { return }
-            if h.cells[cell] is HeapEntry.Diff { .. } {
-                let prev = std.mem.replace<HeapEntry>(mut h.cells[cell], HeapEntry.Prefix { bank, kind })
-                if prev is HeapEntry.Diff { index, old, .. } {
+            if !heap_bank_tables_ok(h, b) || cell >= h.cells.len() { return }
+            if h.cells[cell] is .Diff {
+                let prev = std.mem.replace(mut h.cells[cell], .Prefix { bank, kind })
+                if prev is .Diff { index, old, .. } {
                     if index < h.banks[b].len() { h.banks[b][index] = old }
                 }
             }
@@ -953,13 +968,16 @@ priv fn meta_buf_set_restore(mut h: Heap, move snap: MetaBufSetSnap) {
             if h.olders[b].len() > olders_len { h.olders[b].truncate(olders_len) }
             if !sealed && cell < h.sealed.len() { h.sealed[cell] = false }
         }
-        MetaBufSetSnap.View { bank, at, old } => {
+        .View { bank, at, old } => {
             if bank < h.banks.len() && at < h.banks[bank].len() { h.banks[bank][at] = old }
         }
     }
 }
 
-priv fn meta_place_project(h: Heap, cur: Val, proj: compiler.BirProj, mut f: EvalFrame, mut save: MetaSave, record_snap: bool, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
+@derive(Copy)
+priv enum MetaSnapMode { Skip, Record }
+
+priv fn meta_place_project(h: Heap, cur: Val, proj: compiler.BirProj, mut f: EvalFrame, mut save: MetaSave, snap_mode: MetaSnapMode, mut clk: EvalClock) -> Option<Val> fails { Trap, Gap } {
     match proj {
         compiler.BirProj.Deref { .. } => Option.Some(cur.clone()),
         compiler.BirProj.Field { field_idx, .. } => {
@@ -998,23 +1016,8 @@ priv fn meta_place_project(h: Heap, cur: Val, proj: compiler.BirProj, mut f: Eva
             let head = meta_buf_head(h, cur)?
             if idx >= head.len { return .None }
             let child = meta_buf_at_head(h, head, idx, mut f, mut clk)?
-            let limit = h.cells.len()
-            match h.cells[k] {
-                HeapEntry.Prefix { .. } => {
-                    if record_snap {
-                        let snap = meta_buf_set_snap(h, cur, idx, limit)
-                        if !(snap is MetaBufSetSnap.None) { save.buf_sets.push(snap) }
-                    }
-                }
-                HeapEntry.View { base, start, .. } => {
-                    if record_snap && base.raw.to_u64() < h.cells.len() && idx <= std.u64.MAX - start {
-                        if heap_view_mut_bank(h, id, base) is Option.Some { .. } {
-                            let snap = meta_buf_set_snap(h, cur, idx, limit)
-                            if !(snap is MetaBufSetSnap.None) { save.buf_sets.push(snap) }
-                        }
-                    }
-                }
-                _ => ()
+            if snap_mode is .Record && meta_buf_set_snap(h, cur, idx, h.cells.len()) is .Some(snap) {
+                save.buf_sets.push(snap)
             }
             Option.Some(child)
         }
@@ -1031,7 +1034,7 @@ priv fn meta_save_place(mut save: MetaSave, place: compiler.BirPlace, arena: Bui
     let cur: Option<Val> = .Some(f.slots[root_idx].clone())
     for proj in place.projections {
         if cur is .Some(value) {
-            cur = meta_place_project(h, value, proj, mut f, mut save, true, mut clk)?
+            cur = meta_place_project(h, value, proj, mut f, mut save, .Record, mut clk)?
         } else { break () }
     }
     if cur is .Some(value) { meta_save_builder(mut save, h, value, arena, mut f, mut clk)? }
@@ -1041,7 +1044,7 @@ priv fn meta_save_restore(mut f: EvalFrame, mut h: Heap, move save: MetaSave) {
     let MetaSave { slots, seal_len, buf_sets, pushes, meta_seen_flipped } = move save
     for (slot, old) in move slots { if in_frame(slot.to_u64(), f.slots.len()) { f.slots[slot.to_u64()] = old } }
     for b in move buf_sets { meta_buf_set_restore(mut h, move b) }
-    for p in move pushes { seq_try_push_restore(mut h, move p) }
+    for p in move pushes { seq_try_push_restore(mut h, .Some(move p)) }
     if h.sealed.len() > seal_len { h.sealed.truncate(seal_len) }
     for idx in move meta_seen_flipped {
         let i = idx.to_u64()
@@ -1058,7 +1061,7 @@ priv fn meta_validate_place(place: compiler.BirPlace, mut f: EvalFrame, h: Heap,
     let scratch = MetaSave { slots: [], seal_len: 0, buf_sets: [], pushes: [] }
     for proj in place.projections {
         if cur is .Some(value) {
-            cur = meta_place_project(h, value, proj, mut f, mut scratch, false, mut clk)?
+            cur = meta_place_project(h, value, proj, mut f, mut scratch, .Skip, mut clk)?
         } else { break () }
     }
 }

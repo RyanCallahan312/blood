@@ -410,7 +410,7 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if own_head_sig.node is .Fn { intrinsic: .Some(op), .. } {
             return body_publish(lin, def_hash, .Intrinsic { sig_hash: own_hash, op: op.clone() }, BodyFactsSig {}, .None)
         }
-        if blood.check.sig_has_field_defaults(own_head_sig) { body_layouts_header(mut ctx, mut v, own_row)? }
+        if blood.check.sig_has_field_defaults(own_head_sig) || blood.sig_is_nopad_struct(own_head_sig) { body_layouts_header(mut ctx, mut v, own_row)? }
         let head_sig = v.env.sig_view(own_row.to_u64())
         if body_needs_op_from_check(head_sig) {
             SigsView.complete(mut v, mut ctx)?

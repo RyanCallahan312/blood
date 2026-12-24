@@ -384,7 +384,7 @@ remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`
 `is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
 `==` for plain value equality) and binds its payload for the true branch:
 `if d is Door.Open { d.since } else { 0 }`, `if x is .Some(v) { v } else { 0 }`, and
-`k is .Left | .Down`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
+`if k is .A(v) | .B(v) { v } else { 0 }`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
 caveats:
 - `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
 - Negated `||` patterns that try to bind a payload are rejected.

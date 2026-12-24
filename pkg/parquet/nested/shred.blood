@@ -1,0 +1,110 @@
+/// Turning nested arrays back into leaf columns with levels, the reverse of `assemble`.
+namespace parquet
+
+/// Levels of every slot that reaches a node. A slot from `entry_def` up holds an entry of the node, and
+/// one at `live` also has every struct around the node present.
+priv struct SlotLevels {
+    priv def: Vec<u16>,
+    priv rep: Vec<u16>,
+    priv entry_def: u16,
+    priv live: u16,
+}
+
+/// Leaf columns of `columns`, one array for each root of `tree`, in schema order.
+pub fn shred(meta: FileMetaData, tree: SchemaTree, columns: Vec<Array>, num_rows: u64) -> Vec<Column> fails { Error } {
+    if columns.len() != tree.roots.len() {
+        fail .InvalidArgument { msg: "expected ${tree.roots.len()} fields but got ${columns.len()}" }
+    }
+    let out: Vec<Column> = [Column.for_leaf(leaf) for leaf in meta.leaves]
+    for k in 0..columns.len() {
+        let slots = SlotLevels { def: Vec.filled(num_rows, 0), rep: Vec.filled(num_rows, 0), entry_def: 0, live: 0 }
+        shred_node(tree, tree.roots[k], columns[k], move slots, mut out)?
+    }
+    for c in mut out { c.num_rows = num_rows }
+    out
+}
+
+priv fn shred_node(tree: SchemaTree, node: u64, a: Array, move s: SlotLevels, mut out: Vec<Column>) fails { Error } {
+    let n = tree.nodes[node]
+    if !a.validity.is_empty() && a.validity.len() != a.len {
+        fail .InvalidArgument { msg: "${n.name} has ${a.validity.len()} validity flags for ${a.len} entries" }
+    }
+    let at: u64 = 0
+    let present: u16 = n.def_level.to_u16()
+    for i in 0..s.def.len() {
+        if s.def[i] < s.entry_def { continue }
+        let valid: bool = at < a.len && a.is_valid(at)
+        at += 1
+        if s.def[i] != s.live {
+            if valid { fail .InvalidArgument { msg: "${n.name} has a value inside a null struct" } }
+        } else if valid {
+            s.def[i] = present
+        } else if !n.nullable && at <= a.len {
+            fail .InvalidArgument { msg: "${n.name} is required but holds nulls" }
+        }
+    }
+    if at != a.len { fail .InvalidArgument { msg: "${n.name} has ${a.len} entries where ${at} are needed" } }
+    s.live = present
+    match n.kind {
+        .Leaf { leaf } => {
+            let .Some(v) = a.values else { fail .InvalidArgument { msg: "${n.name} has no values" } }
+            let c = out[leaf]
+            let done = Column {
+                values: v.clone(),
+                def_levels: if c.max_def > 0 { move s.def } else { [] },
+                rep_levels: if c.max_rep > 0 { move s.rep } else { [] },
+                max_def: c.max_def,
+                max_rep: c.max_rep,
+            }
+            out[leaf] = move done
+        },
+        .Struct => {
+            if a.children.len() != n.children.len() { fail .InvalidArgument { msg: "${n.name} has the wrong number of fields" } }
+            if n.children.is_empty() { fail .UnsupportedSchema { msg: "group without columns" } }
+            for k in 0..n.children.len() {
+                let same = SlotLevels { def: s.def.clone(), rep: s.rep.clone(), entry_def: s.entry_def, live: s.live }
+                shred_node(tree, n.children[k], a.children[k], move same, mut out)?
+            }
+        },
+        .List | .Map => {
+            if a.children.len() != n.children.len() { fail .InvalidArgument { msg: "${n.name} has the wrong number of children" } }
+            let items = expand_entries(n, a, s)?
+            for k in 0..n.children.len() {
+                let same = SlotLevels { def: items.def.clone(), rep: items.rep.clone(), entry_def: items.live, live: items.live }
+                shred_node(tree, n.children[k], a.children[k], move same, mut out)?
+            }
+        },
+    }
+}
+
+/// Give each item of a list or map its own slot. A null or empty entry keeps one slot.
+priv fn expand_entries(n: Node, a: Array, s: SlotLevels) -> SlotLevels fails { Error } {
+    if a.offsets.len() != a.len + 1 || a.offsets[0] != 0 {
+        fail .InvalidArgument { msg: "${n.name} needs one offset more than it has entries, starting at 0" }
+    }
+    let item_def: u16 = n.item_def.to_u16()
+    let item_rep: u16 = n.item_rep.to_u16()
+    let out = SlotLevels { def: [], rep: [], entry_def: item_def, live: item_def }
+    let entry: u64 = 0
+    for i in 0..s.def.len() {
+        let count: u64 = 0
+        if s.def[i] >= s.entry_def {
+            if a.offsets[entry + 1] < a.offsets[entry] { fail .InvalidArgument { msg: "${n.name} has offsets out of order" } }
+            count = a.offsets[entry + 1] - a.offsets[entry]
+            if s.def[i] != s.live {
+                if count > 0 { fail .InvalidArgument { msg: "${n.name} has items in a null entry" } }
+            }
+            entry += 1
+        }
+        if count == 0 {
+            out.def.push(s.def[i])
+            out.rep.push(s.rep[i])
+            continue
+        }
+        for k in 0..count {
+            out.def.push(item_def)
+            out.rep.push(if k == 0 { s.rep[i] } else { item_rep })
+        }
+    }
+    out
+}

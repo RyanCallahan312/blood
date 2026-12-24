@@ -8,6 +8,7 @@ priv const SEQ_SELF_H: f32 = 24.0
 priv const SEQ_ACT_W: f32 = 10.0
 priv const SEQ_ACT_STEP: f32 = 4.0
 priv const SEQ_MAX_ACT_DEPTH: u64 = 8
+priv const SEQ_CONTROL_EVENTS_PER_EDGE: u64 = 4
 priv const SEQ_NOTE_PAD_X: f32 = 10.0
 priv const SEQ_NOTE_PAD_Y: f32 = 6.0
 priv const SEQ_BLOCK_PAD_X: f32 = 12.0
@@ -100,6 +101,7 @@ priv struct SeqParser {
     priv block_cols: Vec<u32>
     priv block_count: u32
     priv msg_count: u32
+    priv control_count: u64
     priv title: Option<str>
     priv autonumber: bool
     priv limits: Limits
@@ -195,23 +197,35 @@ priv fn seq_bump_item(mut p: SeqParser, line: u32, col: u32) fails { Error } {
     p.msg_count += 1
 }
 
-/// Strips a leading ASCII keyword (case-insensitive) followed by end-of-string or horizontal space.
-priv fn seq_take_kw(s: str, kw: str) -> Option<str> {
-    let n = s.len()
-    let k = kw.len()
-    if !ent_eq_ascii_at(s, 0, kw) { return .None }
-    if n > k && !ent_is_hspace(s.byte(k)) { return .None }
-    .Some(s[k..n].trim_view().to_owned())
+/// Bounds `activate`, `deactivate`, and block dividers to a fixed multiple of `max_edges`
+/// so normal framing fits beside a message while repeated control lines cannot bypass limits.
+priv fn SeqParser.bump_control(mut p: SeqParser, line: u32, col: u32) fails { Error } {
+    let limit = p.limits.max_edges.to_u64() * SEQ_CONTROL_EVENTS_PER_EDGE
+    if p.control_count >= limit {
+        fail .LimitExceeded { kind: .Edges, limit, line, col }
+    }
+    p.control_count += 1
 }
 
-/// Strips a leading ASCII keyword followed by `:` (with optional space before `:`).
+/// Strips a leading ASCII keyword (case-insensitive) followed by end-of-string or horizontal space.
+priv fn seq_take_kw(s: str, kw: str) -> Option<str> {
+    if !ent_starts_keyword(s, 0, kw) { return .None }
+    .Some(s[kw.len()..s.len()].trim_view().to_owned())
+}
+
+/// True when `s` starts a `:::` class-shorthand marker at byte offset `i`.
+priv fn seq_is_class_marker(s: str, i: u64) -> bool {
+    i + 2 < s.len() && s.byte(i) == ':' && s.byte(i + 1) == ':' && s.byte(i + 2) == ':'
+}
+
+/// Strips a leading ASCII keyword followed by a single `:` (not `:::`, with optional space before `:`).
 priv fn seq_take_colon_kw(s: str, kw: str) -> Option<str> {
     let n = s.len()
     let k = kw.len()
     if !ent_eq_ascii_at(s, 0, kw) { return .None }
     let i = k
     while i < n && ent_is_hspace(s.byte(i)) { i += 1 }
-    if i >= n || s.byte(i) != ':' { return .None }
+    if i >= n || s.byte(i) != ':' || seq_is_class_marker(s, i) { return .None }
     .Some(s[i + 1..n].trim_view().to_owned())
 }
 
@@ -245,9 +259,13 @@ priv fn seq_split_as(s: str) -> (str, Option<str>) {
 }
 
 /// Finds the earliest Mermaid sequence arrow in `lhs` (before `:`), matching longest first.
+/// Cross arrows (`-x` and `--x`, case-insensitive to match Mermaid) are deferred behind unambiguous
+/// arrows and space-preceded cross arrows so hyphenated participant IDs like `svc-x` are not split early.
 priv fn seq_find_arrow(lhs: str) -> Option<SeqArrowMatch> {
     let n = lhs.len()
     let i: u64 = 0
+    let first_spaced_cross: Option<SeqArrowMatch> = .None
+    let first_cross: Option<SeqArrowMatch> = .None
     while i < n {
         let b = lhs.byte(i)
         if b == '<' {
@@ -267,25 +285,33 @@ priv fn seq_find_arrow(lhs: str) -> Option<SeqArrowMatch> {
             if ent_eq_ascii_at(lhs, i, "-->") {
                 return .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .None })
             }
-            if ent_eq_ascii_at(lhs, i, "--x") {
-                return .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .Cross })
-            }
             if ent_eq_ascii_at(lhs, i, "--)") {
                 return .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .Open })
             }
             if ent_eq_ascii_at(lhs, i, "->") {
                 return .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .None })
             }
-            if ent_eq_ascii_at(lhs, i, "-x") {
-                return .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .Cross })
-            }
             if ent_eq_ascii_at(lhs, i, "-)") {
                 return .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .Open })
+            }
+            let cross: Option<SeqArrowMatch> = if ent_eq_ascii_at(lhs, i, "--x") {
+                .Some(SeqArrowMatch { at: i, len: 3, dotted: true, head_from: .None, head_to: .Cross })
+            } else if ent_eq_ascii_at(lhs, i, "-x") {
+                .Some(SeqArrowMatch { at: i, len: 2, dotted: false, head_from: .None, head_to: .Cross })
+            } else {
+                .None
+            }
+            if cross is .Some(found) {
+                if i > 0 && ent_is_hspace(lhs.byte(i - 1)) && first_spaced_cross is .None {
+                    first_spaced_cross = .Some(found)
+                } else if first_cross is .None {
+                    first_cross = .Some(found)
+                }
             }
         }
         i += 1
     }
-    .None
+    if first_spaced_cross is .Some { first_spaced_cross } else { first_cross }
 }
 
 priv fn seq_open_block(mut p: SeqParser, kind: SeqBlockKind, rest: str, line: u32, col: u32) fails { Error } {
@@ -394,11 +420,13 @@ priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { 
     }
 
     if seq_take_kw(stmt, "activate") is .Some(rest) {
+        p.bump_control(line, col)?
         let who = seq_intern(mut p, rest, false, .None, line, col)?
         p.events.push(SeqEvent.Activate { who })
         return
     }
     if seq_take_kw(stmt, "deactivate") is .Some(rest) {
+        p.bump_control(line, col)?
         let who = seq_intern(mut p, rest, false, .None, line, col)?
         p.events.push(SeqEvent.Deactivate { who })
         return
@@ -421,6 +449,7 @@ priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { 
         if p.block_stack.len() == 0 || p.block_stack[p.block_stack.len() - 1] != .Alt {
             fail .Syntax { line, col, message: "'else' outside an 'alt' block" }
         }
+        p.bump_control(line, col)?
         let lbl = ent_decode_label(rest)
         seq_charge_label(mut p, lbl, line, col)?
         p.events.push(SeqEvent.BlockDivider { label: move lbl })
@@ -430,6 +459,7 @@ priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { 
         if p.block_stack.len() == 0 || p.block_stack[p.block_stack.len() - 1] != .Par {
             fail .Syntax { line, col, message: "'and' outside a 'par' block" }
         }
+        p.bump_control(line, col)?
         let lbl = ent_decode_label(rest)
         seq_charge_label(mut p, lbl, line, col)?
         p.events.push(SeqEvent.BlockDivider { label: move lbl })
@@ -439,6 +469,7 @@ priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { 
         if p.block_stack.len() == 0 || p.block_stack[p.block_stack.len() - 1] != .Critical {
             fail .Syntax { line, col, message: "'option' outside a 'critical' block" }
         }
+        p.bump_control(line, col)?
         let lbl = ent_decode_label(rest)
         seq_charge_label(mut p, lbl, line, col)?
         p.events.push(SeqEvent.BlockDivider { label: move lbl })
@@ -497,21 +528,6 @@ priv fn seq_parse_stmt(mut p: SeqParser, raw: str, line: u32, col: u32) fails { 
     })
 }
 
-/// True when the `;` at `pos` closes an HTML or Mermaid entity such as `&amp;` or `#35;`.
-priv fn seq_is_entity_semi(src: str, start: u64, pos: u64) -> bool {
-    let j = pos
-    let steps: u64 = 0
-    while j > start && steps < 12 {
-        j -= 1
-        let b = src.byte(j)
-        if b == '&' || b == '#' { return steps > 0 }
-        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-        if !is_alnum { return false }
-        steps += 1
-    }
-    false
-}
-
 priv fn seq_parse_sequence(src: str, limits_in: Limits) -> Sequence fails { Error } {
     let limits = Limits.clamped(limits_in)
     if src.len() > limits.max_input_bytes {
@@ -532,6 +548,7 @@ priv fn seq_parse_sequence(src: str, limits_in: Limits) -> Sequence fails { Erro
         block_cols: [],
         block_count: 0,
         msg_count: 0,
+        control_count: 0,
         title: hdr.title.clone(),
         autonumber: false,
         limits,
@@ -572,10 +589,11 @@ priv fn seq_parse_sequence(src: str, limits_in: Limits) -> Sequence fails { Erro
         }
         let stmt_start = i
         let stmt_col = (i - line_start).to_u32() + 1
+        let allow_entity_semi = !ent_starts_keyword(src, stmt_start, "rect")
         while i < n {
             let cb = src.byte(i)
             if ent_is_nl(cb) { break }
-            if cb == ';' && !seq_is_entity_semi(src, stmt_start, i) { break }
+            if cb == ';' && !(allow_entity_semi && ent_is_entity_semi(src, i, stmt_start)) { break }
             if cb == '%' && i + 1 < n && src.byte(i + 1) == '%' { break }
             i += 1
         }
@@ -789,6 +807,12 @@ priv fn seq_spread_gap(mut gaps: Vec<f32>, lo: u64, hi: u64, need: f32) {
     for k in lo..hi { gaps[k] += add }
 }
 
+priv fn Sequence.check_canvas_dim(value: f32) fails { Error } {
+    if !std.f32.is_finite(value) || value > MAX_CANVAS_DIM {
+        fail .LimitExceeded { kind: .Canvas, limit: MAX_CANVAS_DIM.to_u64(), line: 1, col: 1 }
+    }
+}
+
 priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -> Scene fails { Error } {
     let np = seq.participants.len()
     if np == 0 {
@@ -944,6 +968,7 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
     }
     let content_right = cx[np - 1] + right_extra + block_margin
     let final_w = std.f32.max(content_right + padding, title_ml.w + padding * 2.0)
+    Sequence.check_canvas_dim(final_w)?
 
     // 4. Vertical pass: emit events, activation bars, and grouping blocks.
     let fills: Vec<Fill> = []
@@ -955,6 +980,7 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
     let top_hdr_y = padding + title_h
     let body_top = top_hdr_y + hdr_h
     let y = body_top + 18.0
+    Sequence.check_canvas_dim(y)?
 
     let act_starts: Vec<Vec<f32>> = []
     for _ in 0..np { act_starts.push([]) }
@@ -1131,9 +1157,12 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
                 }
             },
         }
+        Sequence.check_canvas_dim(y)?
     }
 
     let body_bottom = y + 8.0
+    let final_h = body_bottom + hdr_h + padding
+    Sequence.check_canvas_dim(final_h)?
     // Close any unclosed activation bars at the bottom of the lifelines.
     for wi in 0..np {
         while seq_pop_f32(mut act_starts[wi]) is .Some(sy) {
@@ -1156,11 +1185,6 @@ priv fn seq_layout_sequence<M: TextMeasure>(seq: Sequence, style: Style, m: M) -
     if title_ml.h > 0.0 {
         let tx = (final_w - title_ml.w) * 0.5
         seq_emit_lines(mut labels, 't', 0, title_ml, tx, padding, title_ml.w, title_font, .Center, style.text, false)?
-    }
-
-    let final_h = body_bottom + hdr_h + padding
-    if !std.f32.is_finite(final_w) || !std.f32.is_finite(final_h) || final_w > MAX_CANVAS_DIM || final_h > MAX_CANVAS_DIM {
-        fail .LimitExceeded { kind: .Canvas, limit: MAX_CANVAS_DIM.to_u64(), line: 1, col: 1 }
     }
 
     let max_w = clamp_finite(style.max_width, 0.0, MAX_CANVAS_DIM, 680.0)

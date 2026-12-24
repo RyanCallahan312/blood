@@ -1055,20 +1055,28 @@ priv fn slab_write_cell_slice(mut dst: [u8], at: u64, src: CellSrc, data: [u8], 
 
 @overflow(wrap)
 @inline(always)
-priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
-                    at: u64, gap: u64, count: u64, rowid: i64, payload: [u8]) fails { Error } {
-    let total = payload.len
+priv fn slab_append_leaf_sized(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                          at: u64, gap: u64, count: u64, rowid: i64, payload: [u8],
+                          cell_len: u64, nbyte: u64) fails { Error } {
+    let total = payload.len()
     if usable > MAX_PAGE_SIZE || total == 0 || total > usable || base > b.len() || usable > b.len() - base || low != 0 || count > 0xffff {
-        fail Error.Corrupt
+        fail .Corrupt
     }
-    let cell_len = varint_len(total) + varint_len(rowid.to_u64()) + total
-    let nbyte = std.num.max(4u64, cell_len)
-    if nbyte > usable || at > usable - nbyte || at < 10 || gap < 8 || gap > at - 2 { fail Error.Corrupt }
+    if nbyte < 4 || cell_len > nbyte || nbyte > usable || at > usable - nbyte || at < 10 || gap < 8 || gap > at - 2 { fail .Corrupt }
     let dst = b.slice_mut(base, base + usable)
     slab_write_cell_slice(mut dst, at, .Leaf(rowid), payload, cell_len)
     std.bytes.store_u16_be_slice(mut dst, gap, at.to_u16())
-    std.bytes.store_u16_be_slice(mut dst, 3u64, count.to_u16())
-    std.bytes.store_u16_be_slice(mut dst, 5u64, (if at == MAX_PAGE_SIZE { 0u64 } else { at }).to_u16())
+    // `nbyte >= 4` and `at <= usable - nbyte <= MAX_PAGE_SIZE - 4`, so `at` fits in `u16` and is never 65536.
+    std.bytes.store_u32_be_slice(mut dst, 3, ((count << 16) | at).to_u32())
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn slab_append_leaf(mut b: std.bytes.Bytes, base: u64, low: u64, usable: u64,
+                    at: u64, gap: u64, count: u64, rowid: i64, payload: [u8]) fails { Error } {
+    let cell_len = cell_src_len(.Leaf(rowid), payload)
+    let nbyte = std.num.max(4, cell_len)
+    slab_append_leaf_sized(mut b, base, low, usable, at, gap, count, rowid, payload, cell_len, nbyte)?
 }
 
 /// Insert one cell into an unfragmented gap at `at`, shifting the directory tail.

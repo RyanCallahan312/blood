@@ -185,13 +185,13 @@ priv fn seq_copy_bytes(m: compiler.BirModule, mut bc: ByteCode, p: compiler.BirP
     seq_bounds(f, b, at <= n)?
     let extent = match heap_cap(h, dst)? { .Some(cap) if cap > 0 => cap, _ => n }
     seq_check_span(f, at, count, extent, b)?
-    if byte_elem {
-        seq_bounds(f, b, count <= SEQ_MAX_BYTES && at <= SEQ_MAX_BYTES - count)?
-    }
     seq_check_span(f, from, count, heap_live_len(h, source)?, b)?
     if count == 0 {
         if p.projections.len() > 0u64 { heap_observe_val(mut h, source) }
         return
+    }
+    if byte_elem && (count > SEQ_MAX_BYTES || at > SEQ_MAX_BYTES - count) {
+        fail Gap { what: "byte copy materialization limit" }
     }
     if !byte_elem && (count > SEQ_MAX_ITEMS || at > SEQ_MAX_ITEMS - count) {
         fail Gap { what: "buf_copy_bytes element materialization limit" }

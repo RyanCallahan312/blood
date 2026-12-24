@@ -771,7 +771,7 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     let meta = tracked_meta(e.memo)
     push_tracked_rt_decl_rows(mut rows, input.rt_decls, meta, e.memo.abi.ptr)?
     let rt_decl_end = rows.len()
-    check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums)?
+    check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums, .AllChecked)?
     let has_c_decl_op: bool = for oi in 0..parts.ops.len() { if op_may_add_c_decl(parts.ops[oi]) { break true } } else { false }
     let c_decls = if has_c_decl_op {
         if eff_mask != 0u16 {

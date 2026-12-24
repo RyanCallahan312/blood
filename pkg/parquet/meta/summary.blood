@@ -1,0 +1,66 @@
+/// `_metadata` and `_common_metadata` files, which describe a directory of data files.
+namespace parquet
+
+/// Footer that covers several files with one schema. Each entry pairs a file's path, relative to the
+/// summary file, with its footer. Key-value entries that differ between files are left out.
+pub fn merge_metadata(files: Vec<(str, FileMetaData)>) -> FileMetaData fails { Error } {
+    if files.is_empty() { fail .InvalidArgument { msg: "no files to merge" } }
+    let out = files[0].1.clone()
+    out.row_groups = []
+    out.num_rows = 0
+    out.key_value_metadata = []
+    let dropped: Vec<str> = []
+    for f in files {
+        if f.1.schema != out.schema || f.1.column_orders != out.column_orders {
+            fail .InvalidArgument { msg: "${f.0} has another schema" }
+        }
+        if f.1.encryption_algorithm.is_some() { fail .InvalidArgument { msg: "${f.0} is encrypted" } }
+        check_relative_path(f.0)?
+        out.num_rows += f.1.num_rows
+        for rg in f.1.row_groups {
+            let copy = rg.clone()
+            // An ordinal counts within one file.
+            copy.ordinal = .None
+            for c in mut copy.columns {
+                if c.file_path is .None { c.file_path = .Some(f.0.clone()) }
+            }
+            out.row_groups.push(move copy)
+        }
+        for entry in f.1.key_value_metadata {
+            if dropped.contains(entry.key) { continue }
+            match out.key_value_metadata.find_index({ e => e.key == entry.key }) {
+                .None => out.key_value_metadata.push(entry.clone()),
+                .Some(at) => {
+                    if out.key_value_metadata[at].value != entry.value {
+                        let _ = out.key_value_metadata.remove(at) ?? entry.clone()
+                        dropped.push(entry.key.clone())
+                    }
+                },
+            }
+        }
+    }
+    out
+}
+
+/// The same footer without row groups, as `_common_metadata` files store it.
+pub fn FileMetaData.without_row_groups(m: FileMetaData) -> FileMetaData {
+    FileMetaData { row_groups: [], num_rows: 0, ..m.clone() }
+}
+
+/// Contents of a file that holds only a footer. `read_metadata` reads it back.
+pub fn FileMetaData.to_file(m: FileMetaData) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = std.bytes.of_str("PAR1")
+    m.write_into(mut out)
+    let size: u64 = out.len() - 4
+    if size > 2147483647 { fail .InvalidArgument { msg: "the footer would exceed 2 GiB" } }
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(b"PAR1")
+    out
+}
+
+/// Fail unless a `file_path` stays below the directory it's relative to.
+pub fn check_relative_path(path: str) fails { Error } {
+    let bad: bool = path.is_empty() || path.starts_with("/") || path.contains("\\") || path.contains(":") || path.contains("\0")
+    for part in path.split("/") { bad = bad || part == ".." }
+    if bad { fail .InvalidArgument { msg: "a chunk's file_path must be a relative path without `..`" } }
+}

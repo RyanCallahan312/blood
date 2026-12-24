@@ -15,7 +15,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
-- `parquet` (early): Parquet files
+- `parquet`, `parquet.io` (early): Parquet files
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
 - `semver` (early): semantic versions and version requirements

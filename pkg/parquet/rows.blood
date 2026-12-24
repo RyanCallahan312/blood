@@ -1,0 +1,88 @@
+/// Row ranges, and copying whole rows between columns.
+namespace parquet
+
+/// Rows `start..end`, counted from the start of the row group.
+@derive(Copy, Eq, Show)
+pub struct RowRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Fail unless the ranges are non-empty, in order and don't overlap.
+priv fn check_row_ranges(ranges: [RowRange]) fails { Error } {
+    let previous: u64 = 0
+    for r in ranges {
+        if r.start < previous || r.end <= r.start {
+            fail .InvalidArgument { msg: "row ranges must be non-empty, sorted and separate" }
+        }
+        previous = r.end
+    }
+}
+
+/// Whether any of `start..end` is selected.
+priv fn ranges_overlap(ranges: [RowRange], start: u64, end: u64) -> bool {
+    for r in ranges {
+        if r.start < end && r.end > start { return true }
+    }
+    false
+}
+
+/// Append values `from..to` of `src`.
+priv fn append_values(src: Values, from: u64, to: u64, mut out: Values) {
+    if from >= to { return }
+    match src.phys_type {
+        .Boolean => for i in from..to { out.bools.push(src.bools[i]) },
+        .Int32 => for i in from..to { out.i32s.push(src.i32s[i]) },
+        .Int64 => for i in from..to { out.i64s.push(src.i64s[i]) },
+        .Float => for i in from..to { out.f32s.push(src.f32s[i]) },
+        .Double => for i in from..to { out.f64s.push(src.f64s[i]) },
+        .ByteArray => {
+            let first: u64 = src.offsets[from]
+            let base: u64 = out.bytes.len()
+            out.bytes.push_bytes(src.bytes.view_of()[first..src.offsets[to]])
+            for i in from + 1..to + 1 { out.offsets.push(src.offsets[i] - first + base) }
+        },
+        .Int96 | .FixedLenByteArray => {
+            out.bytes.push_bytes(src.bytes.view_of()[from * src.width..to * src.width])
+            out.fixed_count += to - from
+        },
+    }
+}
+
+/// Append the selected rows of `src`, whose first slot belongs to row `first_row`.
+priv fn append_rows(src: Column, first_row: u64, ranges: [RowRange], mut out: Column) {
+    let slots: u64 = src.num_slots()
+    let top: u16 = src.max_def.to_u16()
+    let row: u64 = first_row
+    let value: u64 = 0
+    let next_range: u64 = 0
+    let run_slot: u64 = 0
+    let run_value: u64 = 0
+    let copying: bool = false
+    for i in 0..slots {
+        let starts_row: bool = src.max_rep == 0 || src.rep_levels[i] == 0
+        if starts_row && i > 0 { row += 1 }
+        while next_range < ranges.len() && ranges[next_range].end <= row { next_range += 1 }
+        let wanted: bool = next_range < ranges.len() && ranges[next_range].start <= row
+        if wanted && !copying {
+            run_slot = i
+            run_value = value
+        } else if !wanted && copying {
+            append_slots(src, run_slot, i, run_value, value, mut out)
+        }
+        copying = wanted
+        if wanted && starts_row { out.num_rows += 1 }
+        if src.max_def == 0 || src.def_levels[i] == top { value += 1 }
+    }
+    if copying { append_slots(src, run_slot, slots, run_value, value, mut out) }
+}
+
+priv fn append_slots(src: Column, from: u64, to: u64, value_from: u64, value_to: u64, mut out: Column) {
+    if src.max_def > 0 {
+        for i in from..to { out.def_levels.push(src.def_levels[i]) }
+    }
+    if src.max_rep > 0 {
+        for i in from..to { out.rep_levels.push(src.rep_levels[i]) }
+    }
+    append_values(src.values, value_from, value_to, mut out.values)
+}

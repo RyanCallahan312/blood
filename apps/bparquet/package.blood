@@ -1,0 +1,7 @@
+/// `bparquet`: print the schema and the physical column values of a Parquet file.
+Package {
+    name: "bparquet"
+    src: "."
+    entry: "bparquet.main"
+    deps: [Dep { name: "parquet" }]
+}

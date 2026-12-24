@@ -244,17 +244,15 @@ pub fn FileWriter.finish(move w: FileWriter) -> (Vec<u8>, FileMetaData) fails { 
             let at: u64 = w.position()
             ix.write_into(mut w.out)
             let length: i32 = (w.position() - at).to_i32()
-            let chunk = w.meta.row_groups[i / columns].columns[i % columns]
-            chunk.column_index_offset = .Some(at.to_i64())
-            chunk.column_index_length = .Some(length)
+            w.meta.row_groups[i / columns].columns[i % columns].column_index_offset = .Some(at.to_i64())
+            w.meta.row_groups[i / columns].columns[i % columns].column_index_length = .Some(length)
         }
         for i in 0..w.offset_indexes.len() {
             let at: u64 = w.position()
             w.offset_indexes[i].write_into(mut w.out)
             let length: i32 = (w.position() - at).to_i32()
-            let chunk = w.meta.row_groups[i / columns].columns[i % columns]
-            chunk.offset_index_offset = .Some(at.to_i64())
-            chunk.offset_index_length = .Some(length)
+            w.meta.row_groups[i / columns].columns[i % columns].offset_index_offset = .Some(at.to_i64())
+            w.meta.row_groups[i / columns].columns[i % columns].offset_index_length = .Some(length)
         }
     }
     let at: u64 = w.out.len()

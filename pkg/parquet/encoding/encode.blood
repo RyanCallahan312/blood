@@ -2,6 +2,7 @@
 namespace parquet
 
 /// Packs integers least significant bit first.
+@derive(Copy)
 priv struct BitWriter {
     priv word: u64 = 0,
     priv used: u64 = 0,

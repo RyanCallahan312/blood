@@ -295,7 +295,7 @@ priv fn shorten_max(bound: [u8], limit: u64, text: bool) -> Option<Vec<u8>> {
     while cut.len() > 0 {
         let start: u64 = cut.len() - 1
         while start > 0 && cut[start] & 0xc0 == 0x80 { start -= 1 }
-        let decoded = std.bytes.decode_utf8_at(cut, start) catch { _ => return .None }
+        let decoded = std.bytes.decode_utf8_at(cut, start) catch { std.Malformed { .. } => return .None }
         let code: u32 = decoded.c
         let next: u32 = if code == 0xd7ff { 0xe000 } else { code + 1 }
         cut.truncate(start)

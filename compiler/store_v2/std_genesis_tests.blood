@@ -2212,7 +2212,7 @@ test "reset_stale_backing stays recoverable across every crash cut" {
 }
 
 @derive(Copy)
-priv enum BackingRemovePhase { None, Removed, Synced }
+priv enum BackingRemovePhase { Removed, Synced }
 
 /// Shared state tracking whether `sync_dir_os` ran before mutating `backing`,
 /// and again between removing `backing` and renaming `HEAD`.
@@ -2233,7 +2233,7 @@ priv struct SgSyncOrderState {
     priv synced: bool = false
     priv sync_before_touch: bool = false
     priv touch_without_sync: bool = false
-    priv remove_phase: BackingRemovePhase = .None
+    priv remove_phase: Option<BackingRemovePhase> = .None
     priv sync_before_head: bool = false
     priv head_without_remove_sync: bool = false
 }
@@ -2250,7 +2250,7 @@ priv layer SgSyncOrderStore(): SgSyncOrder {
         std.sync.Shared.with_mutex<SgSyncOrderState, ()>(state, { mut s: SgSyncOrderState =>
             if dir == s.target_dir {
                 s.synced = true
-                if s.remove_phase is .Removed { s.remove_phase = .Synced }
+                if s.remove_phase is .Some(.Removed) { s.remove_phase = .Some(.Synced) }
             }
         })
     }
@@ -2263,7 +2263,7 @@ priv layer SgSyncOrderStore(): SgSyncOrder {
     }
     fn note_remove(path: str) {
         std.sync.Shared.with_mutex(state, { mut s: SgSyncOrderState =>
-            if path == "${s.target_dir}/backing" { s.remove_phase = .Removed }
+            if path == "${s.target_dir}/backing" { s.remove_phase = .Some(.Removed) }
         })
     }
     fn note_rename(to: str) {
@@ -2271,8 +2271,8 @@ priv layer SgSyncOrderStore(): SgSyncOrder {
             if to == "${s.target_dir}/HEAD" {
                 match s.remove_phase {
                     .None => ()
-                    .Removed => s.head_without_remove_sync = true
-                    .Synced => s.sync_before_head = true
+                    .Some(.Removed) => s.head_without_remove_sync = true
+                    .Some(.Synced) => s.sync_before_head = true
                 }
             }
         })

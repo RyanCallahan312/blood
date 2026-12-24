@@ -12,6 +12,17 @@ pub enum TimeUnit {
     Nanosecond
 }
 
+/// Layout of an `Interval` value.
+@derive(Copy, Eq, Hash, Show)
+pub enum IntervalUnit {
+    /// Whole months, as an `i32`.
+    YearMonth
+    /// Days and milliseconds, each an `i32`.
+    DayTime
+    /// Months and days, each an `i32`, then nanoseconds as an `i64`.
+    MonthDayNano
+}
+
 @derive(Copy, Eq, Hash, Show)
 pub enum DictKeyType {
     Int8
@@ -43,6 +54,7 @@ pub enum DataType {
     UInt16
     UInt32
     UInt64
+    Float16
     Float32
     Float64
     Utf8
@@ -56,11 +68,17 @@ pub enum DataType {
     Time64 { unit: TimeUnit }
     Timestamp { unit: TimeUnit, timezone: Option<str> }
     Duration { unit: TimeUnit }
+    Decimal32 { precision: u8, scale: i8 }
+    Decimal64 { precision: u8, scale: i8 }
     Decimal128 { precision: u8, scale: i8 }
+    Decimal256 { precision: u8, scale: i8 }
+    Interval { unit: IntervalUnit }
     List { item: Box<Field> }
     LargeList { item: Box<Field> }
     FixedSizeList { item: Box<Field>, list_size: i32 }
     Struct { fields: Vec<Field> }
+    /// `item` is a struct of a key and a value.
+    Map { item: Box<Field>, keys_sorted: bool }
     Dictionary { key_type: DictKeyType, value_type: Box<DataType>, ordered: bool }
 }
 
@@ -134,10 +152,12 @@ pub fn Schema.project(s: Schema, indices: [u64]) -> Schema fails { Error } {
 pub fn DataType.primitive_byte_width(dt: DataType) -> Option<u64> {
     match dt {
         .Int8 | .UInt8 => .Some(1u64)
-        .Int16 | .UInt16 => .Some(2u64)
-        .Int32 | .UInt32 | .Float32 | .Date32 | .Time32 { .. } => .Some(4u64)
-        .Int64 | .UInt64 | .Float64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } => .Some(8u64)
-        .Decimal128 { .. } => .Some(16u64)
+        .Int16 | .UInt16 | .Float16 => .Some(2u64)
+        .Int32 | .UInt32 | .Float32 | .Date32 | .Time32 { .. } | .Decimal32 { .. } | .Interval { unit: .YearMonth } => .Some(4u64)
+        .Int64 | .UInt64 | .Float64 | .Date64 | .Time64 { .. } | .Timestamp { .. } | .Duration { .. } | .Decimal64 { .. } => .Some(8u64)
+        .Interval { unit: .DayTime } => .Some(8u64)
+        .Decimal128 { .. } | .Interval { unit: .MonthDayNano } => .Some(16u64)
+        .Decimal256 { .. } => .Some(32u64)
         _ => .None
     }
 }
@@ -242,7 +262,7 @@ priv fn DataType.with_field_at<R>(
 ) -> R from {} fails { Error } requires pos < path.len() {
     match dt {
         .Dictionary { value_type, .. } => value_type.view().with_field_at<R>(path, pos, visit)?
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => {
             item.view().with_field_at<R>(path, pos + 1u64, visit)?
         }
         .Struct { fields } => {
@@ -312,6 +332,10 @@ priv fn DataType.clone_resolved(dt: DataType, refs: [SchemaDictRef], mut cursor:
             item: Box.new(item.view().clone_resolved(refs, mut cursor)?),
             list_size,
         }
+        .Map { item, keys_sorted } => .Map {
+            item: Box.new(item.view().clone_resolved(refs, mut cursor)?),
+            keys_sorted,
+        }
         .Struct { fields } => {
             let out: Vec<Field> = Vec.with_capacity(fields.len())
             for i in 0u64..fields.len() {
@@ -374,6 +398,10 @@ priv fn DataType.eq_resolved(dt: DataType, expected: DataType, refs: [SchemaDict
             if la != lb { return false }
             a.view().eq_resolved(b.view(), refs, mut cursor)?
         }
+        (.Map { item: a, keys_sorted: sa }, .Map { item: b, keys_sorted: sb }) => {
+            if sa != sb { return false }
+            a.view().eq_resolved(b.view(), refs, mut cursor)?
+        }
         (.Struct { fields: fa }, .Struct { fields: fb }) => {
             if fa.len() != fb.len() { return false }
             for i in 0u64..fa.len() {
@@ -385,8 +413,8 @@ priv fn DataType.eq_resolved(dt: DataType, expected: DataType, refs: [SchemaDict
             if ka != kb || oa != ob { return false }
             va.view().eq_resolved(vb.view(), refs, mut cursor)?
         }
-        (.List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }, _) => false
-        (_, .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Struct { .. } | .Dictionary { .. }) => false
+        (.List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } | .Dictionary { .. }, _) => false
+        (_, .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } | .Dictionary { .. }) => false
         _ => dt == expected
     }
 }
@@ -437,6 +465,17 @@ priv fn validate_child_field(f: Field, depth: u64, step: u64, mut walk: DictWalk
     has_auto
 }
 
+/// Whether a map can hold entries of this type.
+priv fn is_map_entry(dt: DataType) -> bool {
+    dt is .Struct { fields } && fields.len() == 2
+}
+
+/// Returns `false`, as a decimal has no dictionaries under it.
+priv fn check_precision(precision: u8, max: u8) -> bool fails { Error } {
+    if precision == 0 || precision > max { fail .InvalidSchema }
+    false
+}
+
 priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool fails { Error } {
     if depth > MAX_NESTING_DEPTH {
         fail Error.DepthLimit
@@ -454,9 +493,13 @@ priv fn validate_data_type(dt: DataType, depth: u64, mut walk: DictWalk) -> bool
             if !(unit is .Microsecond | .Nanosecond) { fail Error.InvalidSchema }
             false
         }
-        .Decimal128 { precision, .. } => {
-            if precision == 0u8 || precision > 38u8 { fail Error.InvalidSchema }
-            false
+        .Decimal32 { precision, .. } => check_precision(precision, 9)?
+        .Decimal64 { precision, .. } => check_precision(precision, 18)?
+        .Decimal128 { precision, .. } => check_precision(precision, 38)?
+        .Decimal256 { precision, .. } => check_precision(precision, 76)?
+        .Map { item, .. } => {
+            if item.is_empty() || !is_map_entry(item.view().data_type) { fail .InvalidSchema }
+            validate_child_field(item.view(), depth + 1u64, 0u64, mut walk)?
         }
         .List { item } | .LargeList { item } => {
             if item.is_empty() { fail .InvalidSchema }

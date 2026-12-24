@@ -711,7 +711,7 @@ priv fn charge_type_metadata(
                 charge_metadata_bytes(mut budget, zone.len(), child_copies)?
             }
         }
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => {
             if item.is_empty() { fail .InvalidSchema }
             charge_metadata_copies(mut budget.metadata, std.mem.size_of<Field>(), copies.logical)?
             charge_field_contents(mut budget, item.view(), child_copies, arrays, depth + 1)?
@@ -1357,7 +1357,7 @@ priv fn decode_array_ipc(
             let data: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(byte_width, move data, move nulls, 0u64, len)?)
         }
-        .List { item } | .LargeList { item } => {
+        .List { item } | .LargeList { item } | .Map { item, .. } => {
             let is_large: bool = field.data_type is .LargeList
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
             let offsets: Buffer = materialize_ipc_buffer(body, o_off, o_len, comp, mut scratch, mut budget)?
@@ -1366,9 +1366,10 @@ priv fn decode_array_ipc(
                 item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx,
                 comp, mut scratch, dicts, depth + 1, mut budget,
             )?
-            .List(list_array_from_parts(
+            let list = list_array_from_parts(
                 move item_f, is_large, move offsets, move child, move nulls, 0, len, .Defer,
-            )?)
+            )?
+            .List(if field.data_type is .Map { keys_sorted, .. } { list.into_map(keys_sorted)? } else { move list })
         }
         .FixedSizeList { item, list_size } => {
             let item_f: Field = item.get()
@@ -2021,7 +2022,7 @@ priv fn DataType.with_explicit_dict_value_type<R>(
     if depth > MAX_NESTING_DEPTH { return .None }
     match dt {
         .Struct { fields: cf } => with_explicit_dict_value_type_at<R>(cf.view_of(), target_id, depth + 1u64, visit)
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => {
             item.view().with_explicit_dict_value_type<R>(target_id, depth + 1u64, visit)
         }
         .Dictionary { value_type, .. } => {

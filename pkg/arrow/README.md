@@ -9,12 +9,13 @@ No capabilities required, no FFI (`caps: []`).
 
 - **Null & Boolean:** `Null`, `Boolean` (LSB-first bit-packed)
 - **Fixed-width primitives:** `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `UInt16`, `UInt32`,
-  `UInt64`, `Float32`, `Float64`, `Date32`, `Date64`, `Time32` (`Second` / `Millisecond`),
+  `UInt64`, `Float16`, `Float32`, `Float64`, `Date32`, `Date64`, `Time32` (`Second` / `Millisecond`),
   `Time64` (`Microsecond` / `Nanosecond`), `Timestamp` (`Second` / `Millisecond` / `Microsecond` /
-  `Nanosecond`, optional timezone), `Duration`, `Decimal128` (`precision: 1..=38`, `scale`)
+  `Nanosecond`, optional timezone), `Duration`, `Interval` (`YearMonth` / `DayTime` /
+  `MonthDayNano`), `Decimal32`, `Decimal64`, `Decimal128`, `Decimal256` (up to 9, 18, 38 and 76 digits)
 - **Variable & fixed binary / text:** `Utf8`, `LargeUtf8`, `Binary`, `LargeBinary`,
   `FixedSizeBinary`
-- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Struct`, `Dictionary`
+- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Map`, `Struct`, `Dictionary`
   (`Int8..64` / `UInt8..64` keys, ordered or unordered, IPC replacement and delta dictionaries)
 
 ## Core API
@@ -52,9 +53,8 @@ No capabilities required, no FFI (`caps: []`).
 
 - **Supported endianness:** Little-endian Arrow IPC (`Endianness.Little`) only; big-endian schemas
   fail closed with `Error.UnsupportedType`.
-- **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Map`, `Union` (dense/sparse),
-  `RunEndEncoded`, and `Utf8View` / `BinaryView` / `ListView` / `LargeListView` fail closed with
-  `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
+- **Omitted Arrow types:** `Union` (dense/sparse), `RunEndEncoded`, and `Utf8View` / `BinaryView` /
+  `ListView` / `LargeListView` fail closed with `Error.UnsupportedType`; `Tensor` and `SparseTensor` IPC messages fail closed with
   `Error.InvalidHeader`.
 - **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; typed view accessors are
   `primitive_view`, `bool_view`, and `binary_view` (there is no `fixed_size_binary_view` or

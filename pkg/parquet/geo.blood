@@ -15,6 +15,7 @@ priv struct GeoBounds {
 }
 
 /// Read position in one WKB value.
+@derive(Copy)
 priv struct WkbCursor {
     priv at: u64 = 0,
     priv little: bool = true,

@@ -367,13 +367,9 @@ impl std.Default for Style {
     }
 }
 
-/// Appends `n` using shortest round-trip `f32` syntax without a trailing `.0`; non-finite values
-/// and `-0.0` append `0`.
-priv fn push_compact_f32(mut out: str, n: f32) {
-    if !n.is_finite() || n == 0.0 {
-        out.push_byte('0')
-        return
-    }
+/// Appends `n` using shortest round-trip `f32` syntax without a trailing `.0`, preserving `-0`,
+/// `NaN`, `inf`, and `-inf` (mirroring [[std.text.push_f64_shortest_compact]]).
+priv fn push_f32_shortest_compact(mut out: str, n: f32) {
     let tmp = ""
     std.text.push_f32_shortest(mut tmp, n)
     if tmp.ends_with(".0") {
@@ -381,6 +377,16 @@ priv fn push_compact_f32(mut out: str, n: f32) {
     } else {
         out.push(tmp)
     }
+}
+
+/// Appends `n` using shortest round-trip `f32` syntax without a trailing `.0`; non-finite values
+/// and `-0.0` append `0`.
+priv fn push_compact_f32(mut out: str, n: f32) {
+    if !n.is_finite() || n == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    push_f32_shortest_compact(mut out, n)
 }
 
 priv fn clamp_unit_f32(x: f32) -> f32 {

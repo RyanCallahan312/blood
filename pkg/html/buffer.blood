@@ -73,6 +73,9 @@ priv const FOREIGN_BREAKOUT_TAGS: [str; 45] = [
     "sub", "sup", "table", "tt", "u", "ul", "var",
 ]
 
+/// Attributes that cause a `<font>` start tag to break out of foreign content (WHATWG §13.2.6.5).
+priv const FONT_BREAKOUT_ATTRS: [str; 3] = ["color", "face", "size"]
+
 @derive(Copy, Eq)
 priv enum MarkupContext {
     /// Unrestricted HTML outside `<svg>`, `<math>`, `<select>`, and `<template>`.
@@ -103,12 +106,14 @@ priv enum TextOnly {
 
 /// An opaque, zero-allocation checkpoint returned by [[Buffer.mark]] for [[Buffer.rollback]].
 ///
-/// Valid only on the same [[Buffer]] (pure `caps: []` code cannot distinguish two separate
-/// buffers), within the same callback scope, and until the next [[Buffer.clear]] or state-changing
-/// [[Buffer.rollback]] (truncating bytes or clearing a latched error) in that scope. Use
-/// [[Buffer.with_rollback]] for nested checkpoints.
+/// Valid only on the same [[Buffer]] (checked via a runtime-root-unique ID from
+/// [[std.sync.next_unique_id]], unique until 64-bit wraparound), within the same callback scope,
+/// and until the next [[Buffer.clear]], callback replacement, or state-changing [[Buffer.rollback]]
+/// (truncating bytes or clearing a latched error) in that scope. Use [[Buffer.with_rollback]] for
+/// nested checkpoints.
 @derive(Copy, Eq, Show)
 pub struct Buffer.Mark {
+    priv buffer_id: u64
     priv len: u64
     priv text_only: Option<TextOnly>
     priv had_error: bool
@@ -116,31 +121,79 @@ pub struct Buffer.Mark {
     priv epoch: u64
 }
 
-priv struct Buffer.Snapshot {
-    priv len: u64
-    priv context: MarkupContext
-    priv text_only: Option<TextOnly>
+@derive(Copy, Eq)
+priv struct ScopeOrigin {
+    priv id: u64
     priv scope_id: u64
     priv epoch: u64
     priv clear_epoch: u64
+    priv error_clear_epoch: u64
+    priv error_reset_epoch: u64
+}
+
+/// A validated error paired with the `clear_epoch` at which it was latched and the committed
+/// `error_reset_epoch` active when the first replacing callback began.
+priv struct TrustedError {
+    priv clear_epoch: u64
+    priv reset_epoch: u64
     priv error: Option<Error>
+}
+
+/// Provenance of a nested callback replacement already validated by an inner scope of `from`
+/// (whose enclosing scope ID is `scope`), carrying the earliest trusted error still latched when
+/// the first replacing callback began (`.None` when none was latched, so an enclosing template can
+/// still latch `Error.MalformedTemplate` at its own static offset instead of `0`).
+priv struct ReplacedScope {
+    priv from: u64
+    priv scope: u64
+    priv trusted: TrustedError
+}
+
+@derive(Copy, Eq)
+priv enum PostClearError {
+    Keep,
+    Discard,
+}
+
+priv struct Buffer.Scope {
+    priv origin: ScopeOrigin
+    priv len: u64
+    priv context: MarkupContext
+    priv text_only: Option<TextOnly>
+    priv inner_scope_id: u64
 }
 
 /// A document written into one buffer that doubles as it fills, with conservative HTML/SVG/MathML
 /// context tracking (not a full HTML5 tree builder) and text-only (RCDATA/RAWTEXT) guards, latching
 /// the first refused tag, attribute, URL, CSS, or media type error.
+///
+/// Non-cloneable (affine, `Portable + Shareable`): holds a lazily minted runtime-root-unique ID
+/// (`std.sync.next_unique_id`, unique until 64-bit wraparound) inside `std.sync.Atomic<u64>` so
+/// callers cannot `.clone()` a `Buffer` to duplicate its identity across [[Buffer.Mark]] or
+/// `std.mem.replace` in scoped callbacks.
 pub struct Buffer {
     priv bytes: std.bytes.Bytes
     priv context: MarkupContext
     priv text_only: Option<TextOnly>
+    priv id: std.sync.Atomic<u64>
     priv scope_id: u64
     priv next_scope_id: u64
     priv epoch: u64
     priv clear_epoch: u64
+    /// `clear_epoch` at which `error` was originally latched (kept equal to `clear_epoch` whenever
+    /// `error` is `.None`, so `latch_error` inherits it automatically and rollback preserves a
+    /// pre-clear error's provenance even after `clear_epoch` advances).
+    priv error_clear_epoch: u64
+    /// Count of `Buffer.clear` calls whose error reset was not rolled back by a failing
+    /// `with_rollback` or `element_with`; restored in `Buffer.restore`, and pinned on replacement
+    /// to the generation active when the first replacing callback began so saved errors predating a
+    /// committed `clear` are not resurrected.
+    priv error_reset_epoch: u64
     priv error: Option<Error>
+    priv replaced: Option<ReplacedScope>
 }
 
-/// A scoped start-tag attribute writer passed to [[Buffer.element_with]] and
+/// A scoped, non-cloneable start-tag attribute writer passed to [[Buffer.element_with]] and
 /// [[Buffer.void_element_with]]. Writes straight into the parent [[Buffer]]'s backing storage with
 /// zero heap allocations on valid writes when the buffer already has capacity, even for strings
 /// longer than 23 B (a refused write may allocate to clone the latched [[Error]]).
@@ -148,6 +201,7 @@ pub struct Tag {
     priv bytes: std.bytes.Bytes
     priv error: Option<Error>
     priv encoding: EncodingAttr
+    priv id: std.sync.Atomic<u64>
 }
 
 /// Appends ` name="value"` under the same policy as [[Buffer.attr]], latching the first [[Error]]
@@ -185,13 +239,19 @@ pub fn Tag.attrs(mut t: Tag, attrs: Attrs) {
     t.encoding = next_attrs_encoding(t.encoding, attrs)
 }
 
-priv fn Tag.from_parts(move bytes: std.bytes.Bytes, move error: Option<Error>) -> Tag {
-    Tag { bytes, error, encoding: .Absent }
+@inline
+priv fn next_buffer_id() -> u64 {
+    let id = std.sync.next_unique_id()
+    if id == 0 { std.sync.next_unique_id() } else { id }
 }
 
-priv fn Tag.into_parts(move t: Tag) -> (std.bytes.Bytes, Option<Error>, EncodingAttr) {
-    let Tag { bytes, error, encoding } = t
-    (bytes, error, encoding)
+priv fn Tag.from_parts(move bytes: std.bytes.Bytes, id: u64) -> Tag {
+    Tag { bytes, error: .None, encoding: .Absent, id: std.sync.Atomic.new(id) }
+}
+
+priv fn Tag.into_parts(move t: Tag) -> (std.bytes.Bytes, Option<Error>, EncodingAttr, u64) {
+    let Tag { bytes, error, encoding, id } = t
+    (bytes, error, encoding, std.sync.Atomic.into_inner(move id))
 }
 
 priv fn Buffer.from_bytes(move bytes: std.bytes.Bytes) -> Buffer {
@@ -199,12 +259,56 @@ priv fn Buffer.from_bytes(move bytes: std.bytes.Bytes) -> Buffer {
         bytes,
         context: .Html,
         text_only: .None,
+        id: std.sync.Atomic.new(0),
         scope_id: 0,
         next_scope_id: 1,
         epoch: 0,
         clear_epoch: 0,
+        error_clear_epoch: 0,
+        error_reset_epoch: 0,
         error: .None,
+        replaced: .None,
     }
+}
+
+priv fn buffer_origin(b: Buffer) -> ScopeOrigin {
+    ScopeOrigin {
+        id: b.id.load(.Relaxed),
+        scope_id: b.scope_id,
+        epoch: b.epoch,
+        clear_epoch: b.clear_epoch,
+        error_clear_epoch: b.error_clear_epoch,
+        error_reset_epoch: b.error_reset_epoch,
+    }
+}
+
+priv fn origin_trusted_error(origin: ScopeOrigin, move error: Option<Error>) -> TrustedError {
+    TrustedError {
+        clear_epoch: origin.error_clear_epoch,
+        reset_epoch: origin.error_reset_epoch,
+        error,
+    }
+}
+
+priv fn take_buffer_error(mut b: Buffer) -> Option<Error> {
+    let err = std.mem.take(mut b.error)
+    b.error_clear_epoch = b.clear_epoch
+    err
+}
+
+priv fn set_buffer_error(mut b: Buffer, move err: Option<Error>, err_clear: u64) {
+    b.error_clear_epoch = if err is .Some { err_clear } else { b.clear_epoch }
+    b.error = move err
+}
+
+/// Returns `b`'s nonzero runtime-root-unique ID, minting it on first use so `Buffer.new` (and
+/// hole-free templates) skip the global counter until a mark or scoped callback actually runs.
+priv fn Buffer.ensure_id(b: Buffer) -> u64 {
+    let cur = b.id.load(.Relaxed)
+    if cur != 0 { return cur }
+    let fresh = next_buffer_id()
+    let (prev, won) = b.id.compare_exchange(0, fresh, .Relaxed, .Relaxed)
+    if won { fresh } else { prev }
 }
 
 /// An empty document, with no allocation until the first write.
@@ -225,7 +329,9 @@ pub fn Buffer.clear(mut b: Buffer) {
     b.text_only = .None
     b.epoch += 1
     b.clear_epoch += 1
+    b.error_reset_epoch += 1
     b.error = .None
+    b.error_clear_epoch = b.clear_epoch
 }
 
 /// Returns the number of UTF-8 bytes written so far.
@@ -257,6 +363,7 @@ pub fn Buffer.error(b: Buffer) -> Option<Error> {
 /// Captures a zero-allocation checkpoint for a later [[Buffer.rollback]] in the same scope.
 pub fn Buffer.mark(b: Buffer) -> Buffer.Mark {
     Buffer.Mark {
+        buffer_id: b.ensure_id(),
         len: b.bytes.len(),
         text_only: b.text_only,
         had_error: b.error is .Some,
@@ -268,15 +375,19 @@ pub fn Buffer.mark(b: Buffer) -> Buffer.Mark {
 /// Rewinds `b` to `mark` without freeing capacity, restoring the saved text-only guard and clearing
 /// any error latched after `mark`, and returns `true`.
 ///
-/// Returns `false` and leaves `b` unchanged when `mark` belongs to a different callback scope
-/// (such as an outer scope or a completed [[Buffer.element_with]] / [[Buffer.with_rollback]]), was
-/// invalidated by [[Buffer.clear]] or an earlier state-changing [[Buffer.rollback]] in this scope,
-/// or lies past [[Buffer.len]]. `mark` must come from [[Buffer.mark]] on this same `Buffer` (UTF-8
-/// truncation is still clamped to a scalar boundary). Any rollback that truncates bytes or clears a
-/// latched error invalidates marks in the current scope; use [[Buffer.with_rollback]] for nested
-/// checkpoints.
+/// Returns `false` and leaves `b` unchanged when `mark` came from a different [[Buffer]] (until
+/// 64-bit wraparound of [[std.sync.next_unique_id]]) or a different callback scope (such as an
+/// outer scope or a completed [[Buffer.element_with]] / [[Buffer.with_rollback]]), was invalidated
+/// by [[Buffer.clear]], callback replacement, or an earlier state-changing [[Buffer.rollback]] in
+/// this scope, or lies past [[Buffer.len]] (UTF-8 truncation is still clamped to a scalar
+/// boundary). Any rollback that truncates bytes or clears a latched error invalidates marks in the
+/// current scope; use [[Buffer.with_rollback]] for nested checkpoints.
 pub fn Buffer.rollback(mut b: Buffer, mark: Buffer.Mark) -> bool {
-    if mark.scope_id != b.scope_id || mark.epoch != b.epoch || mark.len > b.bytes.len() {
+    if mark.buffer_id != b.id.load(.Relaxed)
+        || mark.scope_id != b.scope_id
+        || mark.epoch != b.epoch
+        || mark.len > b.bytes.len()
+    {
         return false
     }
     let truncated = mark.len < b.bytes.len()
@@ -286,7 +397,10 @@ pub fn Buffer.rollback(mut b: Buffer, mark: Buffer.Mark) -> bool {
         b.bytes.truncate(safe)
     }
     b.text_only = mark.text_only
-    if cleared_error { b.error = .None }
+    if cleared_error {
+        b.error = .None
+        b.error_clear_epoch = b.clear_epoch
+    }
     if truncated || cleared_error { b.epoch += 1 }
     true
 }
@@ -295,14 +409,24 @@ pub fn Buffer.rollback(mut b: Buffer, mark: Buffer.Mark) -> bool {
 /// text-only state, and latched error before propagating `E`. Outer [[Buffer.Mark]] values cannot
 /// be rolled back from inside `body`. If `body` calls [[Buffer.clear]] and then fails, the cleared
 /// prefix cannot be regrown: `b` is left empty in top-level HTML context with the saved error.
+/// Replacing `body`'s `mut Buffer` (for example via `std.mem.replace` or `std.mem.swap`) likewise
+/// discards the swapped-in bytes and any forged error, leaves `b` empty in top-level HTML context,
+/// rotates `b`'s ID (invalidating outer marks and notifying enclosing scopes), preserves the
+/// earliest trusted error still latched when the first replacing callback began (not resurrecting
+/// errors erased by a committed [[Buffer.clear]] before a nested replacement; a direct replacement
+/// of `body`'s `mut Buffer` or a failing `body` restores the error from before `with_rollback`),
+/// and otherwise latches `Error.MalformedTemplate(0)`.
 pub fn Buffer.with_rollback(mut b: Buffer, body: (mut Buffer) -> () fails E) fails E {
-    let saved = b.enter_scope()
-    let prev_scope_id = saved.scope_id
-    let prev_epoch = saved.epoch
-    let prev_clear = saved.clear_epoch
-    errdefer { b.restore(move saved) }
+    let scope = b.enter_scope()
+    let prev_replaced = std.mem.take(mut b.replaced)
+    let saved_error = b.error.clone()
+    errdefer {
+        b.restore(scope, std.mem.take(mut prev_replaced), std.mem.take(mut saved_error))
+    }
     body(mut b)?
-    b.leave_scope(prev_scope_id, prev_epoch, prev_clear)
+    let _ = b.leave_scope(
+        scope, std.mem.take(mut prev_replaced), std.mem.take(mut saved_error), 0, .Keep,
+    )
 }
 
 /// Appends the HTML5 doctype `<!DOCTYPE html>`. Refused inside text-only elements and
@@ -419,10 +543,12 @@ pub fn Buffer.void_element(mut b: Buffer, tag: str, attrs: [(str, str)]) {
 
 /// Appends a void element whose attributes are written through a scoped [[Tag]] writer,
 /// following the same self-closing and tag rules as [[Buffer.void_element]]. Writes nothing, skips
-/// `head`, and latches `Error.InvalidTag` when refused.
+/// `head`, and latches `Error.InvalidTag` when refused. Replacing `head`'s `mut Tag` discards the
+/// swapped-in bytes and any forged error, leaves `b` empty in top-level HTML context, rotates `b`'s
+/// ID, restores any prior latched error, and otherwise latches `Error.MalformedTemplate(0)`.
 pub fn Buffer.void_element_with(mut b: Buffer, tag: str, head: (mut Tag) -> ()) {
     if !b.check_void_tag(tag) { return }
-    let _ = b.push_open_with(tag, head)
+    if b.push_open_with(tag, head) is .None { return }
     b.push_void_end(tag)
 }
 
@@ -484,7 +610,13 @@ pub fn Buffer.element(mut b: Buffer, tag: str, attrs: [(str, str)], text: str) {
 /// error before propagating `E` (if `body` called [[Buffer.clear]], `b` is left empty in top-level
 /// HTML context with the saved error, as in [[Buffer.with_rollback]]). If `body` returns after
 /// calling [[Buffer.clear]] or leaving a [[Buffer.open]] text-only element unclosed, the current
-/// state stays active and `</tag>` is omitted (latching `Error.InvalidTag`).
+/// state stays active and `</tag>` is omitted (latching `Error.InvalidTag`). Replacing `head`'s
+/// `mut Tag` or `body`'s `mut Buffer` discards the swapped-in bytes and any forged error, omits
+/// `</tag>`, leaves `b` empty in top-level HTML context, rotates `b`'s ID, preserves the earliest
+/// trusted error still latched when the first replacing callback began (not resurrecting errors
+/// erased by a committed [[Buffer.clear]] before a nested replacement; a direct replacement of
+/// `body`'s `mut Buffer` restores the error from before `body`, and a failing `body` restores the
+/// error from before `element_with`), and otherwise latches `Error.MalformedTemplate(0)`.
 pub fn Buffer.element_with(
     mut b: Buffer,
     tag: str,
@@ -492,25 +624,45 @@ pub fn Buffer.element_with(
     body: (mut Buffer) -> () fails E,
 ) fails E {
     if !b.check_element_tag(tag) { return }
-    let saved = b.enter_scope()
-    let prev_context = saved.context
-    let prev_scope_id = saved.scope_id
-    let prev_epoch = saved.epoch
-    let prev_clear = saved.clear_epoch
-    errdefer { b.restore(move saved) }
-    let encoding = b.push_open_with(tag, head)
+    let scope = b.enter_scope()
+    let prev_replaced = std.mem.take(mut b.replaced)
+    let saved_error = b.error.clone()
+    let encoding = match b.push_open_with(tag, head) {
+        .Some(enc) => enc,
+        .None => {
+            let _ = b.leave_scope(scope, move prev_replaced, move saved_error, 0, .Keep)
+            return
+        },
+    }
+    let head_error: Option<Error> = if saved_error is .None { b.error.clone() } else { .None }
+    errdefer {
+        b.restore(scope, std.mem.take(mut prev_replaced), std.mem.take(mut saved_error))
+    }
     b.bytes.push_byte('>')
-    b.context = child_context(prev_context, tag, encoding)
+    b.context = child_context(scope.context, tag, encoding)
     let scoped_text_only = text_only_tag_index(tag)
     if scoped_text_only is .Some(index) { b.text_only = .Some(.Scoped(index)) }
     body(mut b)?
-    b.leave_scope(prev_scope_id, prev_epoch, prev_clear)
-    if b.clear_epoch != prev_clear || b.text_only is .Some(.Open) {
-        latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
-        return
+    let prior = std.mem.take(mut saved_error)
+    let exit_error = if prior is .Some { move prior } else { move head_error }
+    let (exit, _) = b.leave_scope(
+        scope, std.mem.take(mut prev_replaced), move exit_error, 0, .Keep,
+    )
+    match exit {
+        .Replaced => return,
+        .Cleared => {
+            latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+            return
+        },
+        .Normal => {
+            if b.text_only is .Some(.Open) {
+                latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+                return
+            }
+        },
     }
     b.push_close_tag(tag)
-    b.context = prev_context
+    b.context = scope.context
     if scoped_text_only is .Some { b.text_only = .None }
 }
 
@@ -554,6 +706,30 @@ pub fn Buffer.html(mut b: Buffer, h: Html) {
     }
     if !b.check_unrestricted_html("html") { return }
     b.bytes.push_str(h.as_str())
+}
+
+/// Renders `value` straight into `b` via [[Render]] in `b`'s current context, preserving `b`'s
+/// latched [[Error]], text-only guard, and [[Buffer.Mark]] / [[Buffer.with_rollback]] semantics.
+///
+/// Inside a text-only element (`TEXT_ONLY_TAGS`), `value` renders in RCDATA/text-only context
+/// (escaping [[Html]] without latching an error and refusing [[Attr]], [[Attrs]], and
+/// [[Interpolator.with_buffer]]). Otherwise `value` renders in data context with `b`'s current
+/// markup context, so [[Html]] is refused inside `<svg>`, `<math>`, `<select>`, and `<template>`
+/// subtrees (latching `Error.InvalidTag("html")`, matching [[Buffer.html]]) and
+/// [[Interpolator.with_buffer]] inherits the same guards in a nested mark scope (with any prior
+/// latched error held outside the callback without cloning and restored on return unless an
+/// un-rolled-back [[Buffer.clear]] committed before return or before a later nested replacement;
+/// directly replacing a callback's `mut` builder restores the error from before that callback). Raw
+/// NUL bytes emitted by `value` are replaced with `U+FFFD`.
+pub fn Buffer.render<T: Render>(mut b: Buffer, value: T) {
+    let context: Context = match b.text_only {
+        .Some(mode) => .Rcdata { tag_index: mode.index(), host: .Normal },
+        .None => .Data,
+    }
+    let owned = std.mem.replace(mut b, Buffer.new())
+    let interp = interpolator_from_buffer(move owned, context)
+    interp.val(value)
+    b = interpolator_into_buffer(move interp)
 }
 
 /// Appends `n` in decimal, straight into the buffer.
@@ -718,48 +894,89 @@ priv fn Buffer.push_standalone_attr(
     push_checked_attr(mut b.bytes, mut b.error, name, value, url_check)
 }
 
-priv fn Buffer.enter_scope(mut b: Buffer) -> Buffer.Snapshot {
-    let saved = Buffer.Snapshot {
+priv fn Buffer.enter_scope(mut b: Buffer) -> Buffer.Scope {
+    let _ = b.ensure_id()
+    let inner_scope_id = b.next_scope_id
+    let scope = Buffer.Scope {
+        origin: buffer_origin(b),
         len: b.bytes.len(),
         context: b.context,
         text_only: b.text_only,
-        scope_id: b.scope_id,
-        epoch: b.epoch,
-        clear_epoch: b.clear_epoch,
-        error: b.error.clone(),
+        inner_scope_id,
     }
-    b.scope_id = b.next_scope_id
+    b.scope_id = inner_scope_id
     b.next_scope_id += 1
-    saved
+    scope
 }
 
+priv fn Buffer.is_same_scope(b: Buffer, scope: Buffer.Scope) -> bool {
+    b.id.load(.Relaxed) == scope.origin.id && b.scope_id == scope.inner_scope_id
+}
+
+/// Validates callback identity before restoring outer scope counters. On replacement, resets `b`
+/// with a fresh ID so every enclosing scope also observes `.Replaced`, carrying forward either
+/// `saved_error` (unless `post_clear == .Keep` and a committed `clear` preceded the first validated
+/// nested replacement) or the trusted error from an already validated nested replacement of this
+/// exact `(id, inner_scope_id)` (discarding forged errors on foreign builders, and discarding
+/// post-clear nested errors when `post_clear == .Discard`).
 priv fn Buffer.leave_scope(
     mut b: Buffer,
-    prev_scope_id: u64,
-    prev_epoch: u64,
-    prev_clear: u64,
-) {
-    b.scope_id = prev_scope_id
-    if b.clear_epoch == prev_clear {
-        b.epoch = prev_epoch
+    scope: Buffer.Scope,
+    move prev_replaced: Option<ReplacedScope>,
+    move saved_error: Option<Error>,
+    at: u64,
+    post_clear: PostClearError,
+) -> (Buffer.ScopeExit, Option<Error>) {
+    let origin = scope.origin
+    if !b.is_same_scope(scope) {
+        let nested = take_matching_replacement(mut b, origin, scope.inner_scope_id, post_clear)
+        let saved_cleared = post_clear == .Keep && nested.reset_epoch != origin.error_reset_epoch
+        let trusted = if !saved_cleared && saved_error is .Some {
+            origin_trusted_error(origin, move saved_error)
+        } else {
+            move nested
+        }
+        reset_replaced_buffer(mut b, origin, move prev_replaced, move trusted, at)
+        return (.Replaced, .None)
     }
+    b.replaced = move prev_replaced
+    b.scope_id = origin.scope_id
+    if b.clear_epoch != origin.clear_epoch {
+        return (.Cleared, move saved_error)
+    }
+    b.epoch = origin.epoch
+    (.Normal, move saved_error)
 }
 
-priv fn Buffer.restore(mut b: Buffer, move saved: Buffer.Snapshot) {
-    let Buffer.Snapshot { len, context, text_only, scope_id, epoch, clear_epoch, error } = saved
-    b.scope_id = scope_id
-    b.error = move error
-    if b.clear_epoch != clear_epoch {
+priv fn Buffer.restore(
+    mut b: Buffer,
+    scope: Buffer.Scope,
+    move prev_replaced: Option<ReplacedScope>,
+    move saved_error: Option<Error>,
+) {
+    let origin = scope.origin
+    if !b.is_same_scope(scope) {
+        reset_replaced_buffer(
+            mut b, origin, move prev_replaced,
+            origin_trusted_error(origin, move saved_error), 0,
+        )
+        return
+    }
+    b.replaced = move prev_replaced
+    b.scope_id = origin.scope_id
+    b.error_reset_epoch = origin.error_reset_epoch
+    set_buffer_error(mut b, move saved_error, origin.error_clear_epoch)
+    if b.clear_epoch != origin.clear_epoch {
         b.bytes.clear()
         b.context = .Html
         b.text_only = .None
         b.epoch += 1
         return
     }
-    b.bytes.truncate(len)
-    b.context = context
-    b.text_only = text_only
-    b.epoch = epoch
+    b.bytes.truncate(scope.len)
+    b.context = scope.context
+    b.text_only = scope.text_only
+    b.epoch = origin.epoch
 }
 
 priv fn Buffer.check_element_tag(mut b: Buffer, tag: str) -> bool {
@@ -787,16 +1004,37 @@ priv fn Buffer.push_open_pairs(mut b: Buffer, tag: str, attrs: [(str, str)]) {
     }
 }
 
-priv fn Buffer.push_open_with(mut b: Buffer, tag: str, head: (mut Tag) -> ()) -> EncodingAttr {
+priv fn Buffer.push_open_with(
+    mut b: Buffer,
+    tag: str,
+    head: (mut Tag) -> (),
+) -> Option<EncodingAttr> {
+    let prev_id = b.ensure_id()
+    let origin = buffer_origin(b)
     b.bytes.reserve(tag.len() + 3)
     b.bytes.push_byte('<')
     b.bytes.push_str(tag)
-    let tag_head = Tag.from_parts(std.mem.take(mut b.bytes), std.mem.take(mut b.error))
+    let prev_replaced = std.mem.take(mut b.replaced)
+    let prev_error = take_buffer_error(mut b)
+    let tag_head = Tag.from_parts(std.mem.take(mut b.bytes), prev_id)
     head(mut tag_head)
-    let (bytes, error, encoding) = tag_head.into_parts()
+    let (bytes, tag_error, encoding, tag_id) = tag_head.into_parts()
+    if tag_id != prev_id {
+        reset_replaced_buffer(
+            mut b, origin, move prev_replaced,
+            origin_trusted_error(origin, move prev_error), 0,
+        )
+        return .None
+    }
+    b.replaced = move prev_replaced
     b.bytes = move bytes
-    b.error = move error
-    encoding
+    if prev_error is .Some {
+        set_buffer_error(mut b, move prev_error, origin.error_clear_epoch)
+    } else {
+        let cur_clear = b.clear_epoch
+        set_buffer_error(mut b, move tag_error, cur_clear)
+    }
+    .Some(encoding)
 }
 
 priv fn Buffer.push_void_end(mut b: Buffer, tag: str) {
@@ -814,11 +1052,168 @@ priv fn Buffer.push_close_tag(mut b: Buffer, tag: str) {
     b.bytes.push_byte('>')
 }
 
-priv fn TextOnly.tag_name(m: TextOnly) -> str {
-    let index = match m {
+@derive(Copy, Eq)
+priv enum Buffer.ScopeExit {
+    Normal,
+    Cleared,
+    Replaced,
+}
+
+@derive(Copy, Eq)
+priv struct Buffer.ScopeOutcome {
+    priv start_len: u64
+    priv exit: Buffer.ScopeExit
+}
+
+priv fn check_buffer_unrestricted_html(mut b: Buffer, tag: str) -> bool {
+    b.check_unrestricted_html(tag)
+}
+
+priv fn take_matching_replacement(
+    mut b: Buffer,
+    origin: ScopeOrigin,
+    inner_scope_id: u64,
+    post_clear: PostClearError,
+) -> TrustedError {
+    match std.mem.take(mut b.replaced) {
+        .Some(rep) if rep.from == origin.id && rep.scope == inner_scope_id => {
+            let ReplacedScope { trusted, .. } = rep
+            if post_clear == .Discard && trusted.clear_epoch != origin.clear_epoch {
+                TrustedError {
+                    clear_epoch: origin.clear_epoch,
+                    reset_epoch: origin.error_reset_epoch,
+                    error: .None,
+                }
+            } else {
+                trusted
+            }
+        },
+        .Some | .None => TrustedError {
+            clear_epoch: origin.clear_epoch,
+            reset_epoch: origin.error_reset_epoch,
+            error: .None,
+        },
+    }
+}
+
+/// Replaces the trusted error on a matching nested-replacement record with an earlier `err` held
+/// by an enclosing [[Interpolator.val]] guard in the same committed `error_reset_epoch`.
+priv fn set_replacement_error(mut b: Buffer, origin: ScopeOrigin, err: Error) {
+    if b.replaced is .Some(rep) && rep.from == origin.id && rep.scope == origin.scope_id {
+        b.replaced = .Some(ReplacedScope {
+            from: origin.id,
+            scope: origin.scope_id,
+            trusted: origin_trusted_error(origin, .Some(err.clone())),
+        })
+    }
+}
+
+/// Resets `b` after a callback replaced its `mut` argument (for example via `std.mem.replace`),
+/// discarding swapped-in bytes and forged errors, rotating `b`'s ID so enclosing scopes also
+/// detect the replacement, pinning `error_reset_epoch` to `trusted.reset_epoch`, recording
+/// `trusted` for the enclosing scope when `origin.scope_id != 0` (unless an earlier
+/// `prev_replaced` already owns it), and latching `Error.MalformedTemplate(at)` when
+/// `trusted.error` is `.None`.
+priv fn reset_replaced_buffer(
+    mut b: Buffer,
+    origin: ScopeOrigin,
+    move prev_replaced: Option<ReplacedScope>,
+    move trusted: TrustedError,
+    at: u64,
+) {
+    let TrustedError {
+        clear_epoch: err_clear,
+        reset_epoch: err_reset,
+        error: trusted_error,
+    } = trusted
+    b.bytes.clear()
+    b.context = .Html
+    b.text_only = .None
+    b.id.store(next_buffer_id(), .Relaxed)
+    b.scope_id = 0
+    b.next_scope_id = 1
+    b.epoch = origin.epoch + 1
+    b.clear_epoch = origin.clear_epoch + 1
+    b.error_reset_epoch = err_reset
+    b.replaced = if prev_replaced is .Some {
+        move prev_replaced
+    } else if origin.scope_id != 0 {
+        .Some(ReplacedScope {
+            from: origin.id,
+            scope: origin.scope_id,
+            trusted: TrustedError {
+                clear_epoch: err_clear,
+                reset_epoch: err_reset,
+                error: trusted_error.clone(),
+            },
+        })
+    } else {
+        .None
+    }
+    set_buffer_error(mut b, move trusted_error, err_clear)
+    latch_error(mut b.error) { => .MalformedTemplate(at) }
+}
+
+/// Runs `f` in a nested mark scope on `b` while holding any prior latched error outside `b`
+/// (without cloning), checks scope identity via [[Buffer.leave_scope]], closes any unpaired
+/// text-only element opened via [[Buffer.open]] (latching `Error.InvalidTag`), and restores the
+/// held error on `.Normal` and on `.Cleared` (when `post_clear == .Discard`, also keeping a
+/// pre-clear error restored by a failing inner rollback while discarding post-clear errors; when
+/// `post_clear == .Keep`, restoring the held error only if every `clear` in `f` was rolled back).
+priv fn run_buffer_scope(
+    mut b: Buffer,
+    at: u64,
+    post_clear: PostClearError,
+    f: (mut Buffer) -> (),
+) -> Buffer.ScopeOutcome {
+    let scope = b.enter_scope()
+    let prev_error = take_buffer_error(mut b)
+    let prev_replaced = std.mem.take(mut b.replaced)
+    f(mut b)
+    let (exit, kept_error) = b.leave_scope(
+        scope, move prev_replaced, move prev_error, at, post_clear,
+    )
+    if exit != .Replaced && b.text_only is .Some(.Open { index }) {
+        let tag = TEXT_ONLY_TAGS[index]
+        b.push_close_tag(tag)
+        b.text_only = .None
+        latch_error(mut b.error) { => .InvalidTag(tag.clone()) }
+    }
+    match exit {
+        .Normal => {
+            if kept_error is .Some {
+                set_buffer_error(mut b, move kept_error, scope.origin.error_clear_epoch)
+            }
+        },
+        .Cleared => match post_clear {
+            .Discard => {
+                if kept_error is .Some {
+                    set_buffer_error(mut b, move kept_error, scope.origin.error_clear_epoch)
+                } else if !(b.error is .Some && b.error_clear_epoch == scope.origin.clear_epoch) {
+                    let cur_clear = b.clear_epoch
+                    set_buffer_error(mut b, .Some(.MalformedTemplate(at)), cur_clear)
+                }
+            },
+            .Keep => {
+                let rolled_back = b.error_reset_epoch == scope.origin.error_reset_epoch
+                if rolled_back && kept_error is .Some {
+                    set_buffer_error(mut b, move kept_error, scope.origin.error_clear_epoch)
+                }
+            },
+        },
+        .Replaced => {},
+    }
+    Buffer.ScopeOutcome { start_len: scope.len, exit }
+}
+
+priv fn TextOnly.index(m: TextOnly) -> u64 {
+    match m {
         .Open { index } | .Scoped { index } => index,
     }
-    TEXT_ONLY_TAGS[index]
+}
+
+priv fn TextOnly.tag_name(m: TextOnly) -> str {
+    TEXT_ONLY_TAGS[m.index()]
 }
 
 priv fn text_only_tag_index(tag: str) -> Option<u64> {
@@ -887,11 +1282,12 @@ priv fn is_void_tag_allowed(context: MarkupContext, tag: str) -> bool {
     }
 }
 
+priv fn is_foreign_context(context: MarkupContext) -> bool {
+    context is .Svg | .Math | .MathAnnotationXml
+}
+
 priv fn is_self_closing_void(context: MarkupContext, tag: str) -> bool {
-    match context {
-        .Svg | .Math | .MathAnnotationXml => true,
-        .Html | .RestrictedHtml | .ForeignFlow | .ForeignPhrasing => is_foreign_root(tag),
-    }
+    is_foreign_context(context) || is_foreign_root(tag)
 }
 
 priv fn child_context(parent: MarkupContext, tag: str, encoding: EncodingAttr) -> MarkupContext {
@@ -945,6 +1341,10 @@ priv fn is_json_script_media_type(media_type: str) -> bool {
     true
 }
 
+priv fn is_html_comment_open_at(sb: [u8], pos: u64, n: u64) -> bool {
+    n - pos >= 4 && sb[pos] == '<' && sb[pos + 1] == '!' && sb[pos + 2] == '-' && sb[pos + 3] == '-'
+}
+
 priv fn is_comment_close_at(sb: [u8], pos: u64, n: u64) -> bool {
     if n - pos < 3 || sb[pos + 1] != '-' { return false }
     sb[pos + 2] == '>' || (sb[pos + 2] == '!' && n - pos >= 4 && sb[pos + 3] == '>')
@@ -970,9 +1370,7 @@ priv fn push_comment(mut out: std.bytes.Bytes, text: str) {
                 out.push_str("\u{FFFD}")
                 at = pos + 1
                 i = pos + 1
-            } else if c == '<' && n - pos >= 4
-                && sb[pos + 1] == '!' && sb[pos + 2] == '-' && sb[pos + 3] == '-'
-            {
+            } else if c == '<' && is_html_comment_open_at(sb, pos, n) {
                 if at < pos { out.push_bytes(sb[at..pos]) }
                 out.push_str("<!- ")
                 // Re-scan from the second `-` so `<!--->` and `<!---!>` cannot form a closer.
@@ -1007,6 +1405,11 @@ priv fn is_end_tag_at(sb: [u8], pos: u64, n: u64, name: str) -> bool {
     if n - pos < tag_len || sb[pos + 1] != '/' { return false }
     if !std.bytes.eq_ignore_ascii_case(sb, pos + 2, pos + tag_len, name) { return false }
     pos + tag_len == n || is_end_tag_delimiter(sb[pos + tag_len])
+}
+
+/// Like [[is_end_tag_at]], but requires an explicit delimiter byte rather than end of input.
+priv fn is_closed_end_tag_at(sb: [u8], pos: u64, n: u64, name: str) -> bool {
+    n - pos > 2 + name.len() && is_end_tag_at(sb, pos, n, name)
 }
 
 priv fn push_raw_style(mut out: std.bytes.Bytes, css: str) {
@@ -1046,9 +1449,7 @@ priv fn push_raw_script(mut out: std.bytes.Bytes, js: str) {
             out.push_bytes(sb[pos + 2..pos + 8])
             at = pos + 8
             i = pos + 8
-        } else if n - pos >= 4
-            && sb[pos + 1] == '!' && sb[pos + 2] == '-' && sb[pos + 3] == '-'
-        {
+        } else if is_html_comment_open_at(sb, pos, n) {
             if at < pos { out.push_bytes(sb[at..pos]) }
             out.push_str("<\\!--")
             at = pos + 4

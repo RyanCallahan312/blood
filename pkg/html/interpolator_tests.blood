@@ -1,0 +1,1941 @@
+/// Tests for `Interpolator`, `html"..."`, `html.strict"..."`, `Buffer.render`, and the
+/// `Type x Context` matrix in `interpolator.blood` (CSS and JS sub-lexer tests live in
+/// `interpolator_css_tests.blood` and `interpolator_js_tests.blood`).
+namespace html
+
+@derive(Copy, Eq, Show)
+priv enum InterpTestError {
+    Abort,
+}
+
+priv struct OptionList {
+    priv items: Vec<(str, str)>
+}
+
+impl Render for OptionList {
+    fn render_into(v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            for pair in v.items {
+                buf.element_with("option", { t => t.attr("value", pair.0) }) { o =>
+                    o.text(pair.1)
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SvgProbe {}
+
+impl Render for SvgProbe {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.void_element("circle", [("r", "4")])
+            buf.void_element("animate", [("attributeName", "href"), ("to", "javascript:1")])
+            buf.style(Css.raw_trusted("a{}"))
+            buf.html(Html.raw_trusted("<p>no</p>"))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct UnclosedTextarea {}
+
+impl Render for UnclosedTextarea {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.open("textarea", [])
+            buf.text("inside")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ClearingRender {}
+
+impl Render for ClearingRender {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.clear()
+            buf.text("wiped\0!")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ClearThenError {}
+
+impl Render for ClearThenError {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.clear()
+            buf.open("script", [])
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ReplaceInterpolator {}
+
+impl Render for ReplaceInterpolator {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        let other = begin(0, 0)
+        other.lit("<script>1</script>")
+        let _ = std.mem.replace(mut b, move other)
+    }
+}
+
+@derive(Copy)
+priv struct NestedReplace {}
+
+impl Render for NestedReplace {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.val(ReplaceInterpolator {})
+        b.text("after")
+    }
+}
+
+@derive(Copy)
+priv struct ReplaceBuffer {}
+
+impl Render for ReplaceBuffer {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            let other = Buffer.new()
+            other.text("x\0y")
+            let _ = std.mem.replace(mut buf, move other)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ReplaceInterpolatorForged {}
+
+impl Render for ReplaceInterpolatorForged {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        let other = begin(0, 0)
+        other.latch_error(.InvalidCss("forged"))
+        other.lit("<script>1</script>")
+        let _ = std.mem.replace(mut b, move other)
+    }
+}
+
+@derive(Copy)
+priv struct LatchThenReplaceInterp {}
+
+impl Render for LatchThenReplaceInterp {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.latch_error(.InvalidCss("mid"))
+        b.val(ReplaceInterpolator {})
+    }
+}
+
+@derive(Copy)
+priv struct LatchThenReplaceInterpForged {}
+
+impl Render for LatchThenReplaceInterpForged {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.latch_error(.InvalidCss("mid"))
+        b.val(ReplaceInterpolatorForged {})
+    }
+}
+
+@derive(Copy)
+priv enum LatchOrReplace {
+    Latch,
+    Replace,
+}
+
+impl Render for LatchOrReplace {
+    fn render_into(v: Self, mut b: Interpolator) {
+        match v {
+            .Latch => b.latch_error(.InvalidCss("mid")),
+            .Replace => {
+                let other = begin(0, 0)
+                other.latch_error(.InvalidCss("forged"))
+                let _ = std.mem.replace(mut b, move other)
+            },
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ErrorThenFailClear {}
+
+impl Render for ErrorThenFailClear {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.open("style", [])
+            let _ = try {
+                buf.with_rollback { r =>
+                    r.clear()
+                    fail InterpTestError.Abort
+                }?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LatchThenFailClear {}
+
+impl Render for LatchThenFailClear {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.latch_error(.InvalidCss("mid"))
+        b.with_buffer { buf =>
+            buf.open("style", [])
+            let _ = try {
+                buf.with_rollback { r =>
+                    r.clear()
+                    fail InterpTestError.Abort
+                }?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ClearThenFailClear {}
+
+impl Render for ClearThenFailClear {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.clear()
+            let _ = try {
+                buf.with_rollback { r =>
+                    r.clear()
+                    fail InterpTestError.Abort
+                }?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ClearThenLatchAndReplace {}
+
+impl Render for ClearThenLatchAndReplace {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.val(ClearingRender {})
+        b.val(LatchThenReplaceBuffer {})
+    }
+}
+
+@derive(Copy)
+priv struct ClearThenReplaceInterp {}
+
+impl Render for ClearThenReplaceInterp {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.val(ClearingRender {})
+        b.val(ReplaceInterpolator {})
+    }
+}
+
+@derive(Copy)
+priv struct ClearThenDirectReplaceInterp {}
+
+impl Render for ClearThenDirectReplaceInterp {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.val(ClearingRender {})
+        let _ = std.mem.replace(mut b, begin(0, 0))
+    }
+}
+
+@derive(Copy)
+priv struct LatchClearNestedReplace {}
+
+impl Render for LatchClearNestedReplace {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.latch_error(.InvalidCss("before"))
+        b.with_buffer { buf =>
+            buf.clear()
+            buf.open("style", [])
+            buf.element_with("b", { _t => }) { inner =>
+                let _ = std.mem.replace(mut inner, Buffer.new())
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FailClearNestedReplace {}
+
+impl Render for FailClearNestedReplace {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            let _ = try {
+                buf.with_rollback { r =>
+                    r.clear()
+                    r.open("style", [])
+                    r.element_with("b", { _t => }) { inner =>
+                        let _ = std.mem.replace(mut inner, Buffer.new())
+                    }
+                    fail InterpTestError.Abort
+                }?
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LatchThenReplaceBuffer {}
+
+impl Render for LatchThenReplaceBuffer {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.latch_error(.InvalidCss("mid"))
+        b.with_buffer { buf =>
+            let _ = std.mem.replace(mut buf, Buffer.new())
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NestedElementReplace {}
+
+impl Render for NestedElementReplace {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.element_with("b", { _t => }) { inner =>
+                let other = Buffer.new()
+                other.element_with("em", { _t => }) { e => e.text("x") }
+                let _ = std.mem.replace(mut inner, move other)
+            }
+            buf.text("after")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct NulBufferRender {}
+
+impl Render for NulBufferRender {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.text("a\0b")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OuterMarkProbe {
+    priv mark: Buffer.Mark
+}
+
+impl Render for OuterMarkProbe {
+    fn render_into(v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.text("kept")
+            if buf.rollback(v.mark) {
+                buf.text("BROKEN")
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ForeignFlowProbe {}
+
+impl Render for ForeignFlowProbe {
+    fn render_into(_v: Self, mut b: Interpolator) {
+        b.with_buffer { buf =>
+            buf.element("span", [], "ok")
+            buf.element("td", [], "no")
+        }
+    }
+}
+
+priv struct SplitText {
+    priv first: str
+    priv second: str
+}
+
+impl Render for SplitText {
+    fn render_into(v: Self, mut b: Interpolator) {
+        b.text(v.first)
+        b.text(v.second)
+    }
+}
+
+priv fn assert_disallowed<T: Render>(prefix: str, value: T, suffix: str, label: str, want: str) {
+    let b = begin(1, prefix.len() + suffix.len())
+    b.lit(prefix)
+    b.val(value)
+    b.lit(suffix)
+    assert b.finish().as_str() == want
+
+    let sb = begin(1, prefix.len() + suffix.len())
+    sb.lit(prefix)
+    sb.val(value)
+    sb.lit(suffix)
+    assert (try sb.finish_strict()) == .Err(.DisallowedHole(label.clone()))
+}
+
+priv fn assert_malformed(raw: str, at: u64) {
+    let b = begin(0, raw.len())
+    b.lit(raw)
+    assert b.finish().is_empty()
+
+    let sb = begin(0, raw.len())
+    sb.lit(raw)
+    assert (try sb.finish_strict()) == .Err(.MalformedTemplate(at))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn buffer_render_no_alloc(mut b: Buffer, s: str, n: u64) {
+    b.clear()
+    b.render(s)
+    b.render(n)
+    b.render(true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn buffer_render_prior_error_no_alloc(mut b: Buffer, s: str, n: u64) {
+    b.render(s)
+    b.render(n)
+    b.render(true)
+    b.render(())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn interp_val_prior_error_no_alloc(mut b: Interpolator, s: str) {
+    for _ in 0..8 {
+        b.val(s)
+        b.val(())
+    }
+}
+
+test "matrix: Data and Rcdata handle every Render type" {
+    let s = "<b>&\"'</b>"
+    let h = Html.raw_trusted("<em>ok</em>")
+    let u = Url.parse("https://example.com/?a=1&b=2")?
+    let ss = Srcset.new().width(Url.parse("/a.png?x=1&y=2")?, 100)
+    let css = Css.raw_trusted(".a > .b { content: \"x\" }")
+    let cv = Css.Value.str("a<b")
+    let st = Style.new().set("color", Css.Value.keyword("red")?)
+    let js = Js.raw_trusted("if (a < b) 'x'")
+    let jv = json("a<b")
+    let a = attr("id", "1")
+    let attrs = Attrs.new().class("c")
+
+    assert html.strict"<p>$s</p>"?.as_str() == "<p>&lt;b&gt;&amp;&quot;&#39;&lt;/b&gt;</p>"
+    assert html.strict"<p>$h</p>"?.as_str() == "<p><em>ok</em></p>"
+    assert html.strict"<p>$u</p>"?.as_str() == "<p>https://example.com/?a=1&amp;b=2</p>"
+    assert html.strict"<p>$ss</p>"?.as_str() == "<p>/a.png?x=1&amp;y=2 100w</p>"
+    assert html.strict"<p>$css</p>"?.as_str() == "<p>.a &gt; .b { content: &quot;x&quot; }</p>"
+    assert html.strict"<p>$cv</p>"?.as_str() == "<p>&quot;a\\00003c b&quot;</p>"
+    assert html.strict"<p>$st</p>"?.as_str() == "<p>color: red</p>"
+    assert html.strict"<p>$js</p>"?.as_str() == "<p>if (a &lt; b) &#39;x&#39;</p>"
+    assert html.strict"<p>$jv</p>"?.as_str() == "<p>&quot;a&lt;b&quot;</p>"
+    assert_disallowed("<p>", a, "</p>", "data", "<p></p>")
+    assert_disallowed("<p>", attrs, "</p>", "data", "<p></p>")
+
+    assert html.strict"<title>$s</title>"?.as_str()
+        == "<title>&lt;b&gt;&amp;&quot;&#39;&lt;/b&gt;</title>"
+    assert html.strict"<title>$h</title>"?.as_str() == "<title>&lt;em&gt;ok&lt;/em&gt;</title>"
+    assert html.strict"<title>$u</title>"?.as_str()
+        == "<title>https://example.com/?a=1&amp;b=2</title>"
+    assert html.strict"<title>$ss</title>"?.as_str() == "<title>/a.png?x=1&amp;y=2 100w</title>"
+    assert html.strict"<title>$css</title>"?.as_str()
+        == "<title>.a &gt; .b { content: &quot;x&quot; }</title>"
+    assert html.strict"<title>$cv</title>"?.as_str() == "<title>&quot;a\\00003c b&quot;</title>"
+    assert html.strict"<title>$st</title>"?.as_str() == "<title>color: red</title>"
+    assert html.strict"<title>$js</title>"?.as_str() == "<title>if (a &lt; b) &#39;x&#39;</title>"
+    assert html.strict"<title>$jv</title>"?.as_str() == "<title>&quot;a&lt;b&quot;</title>"
+    assert_disallowed("<title>", a, "</title>", "rcdata", "<title></title>")
+    assert_disallowed("<title>", attrs, "</title>", "rcdata", "<title></title>")
+}
+
+test "matrix: quoted and unquoted plain attributes escape and reject disallowed types" {
+    let h = Html.raw_trusted("<b title=\"x\">'</b>")
+    let u = Url.parse("/p?a=1&b=2")?
+    let ss = Srcset.new().width(Url.parse("/a.png")?, 200)
+    let css = Css.raw_trusted("color: \"red\"; 'x'")
+    let cv = Css.Value.str("q\"'")
+    let st = Style.new().set("content", Css.Value.str("hi"))
+    let js = Js.raw_trusted("alert(1)")
+    let jv = json("a\"'&<b>")
+    let a = attr("id", "1")
+    let attrs = Attrs.new().class("c")
+
+    assert html.strict"<div title=\"${"\"'&<>"}\">"?.as_str()
+        == "<div title=\"&quot;&#39;&amp;&lt;&gt;\">"
+    assert html.strict"<div title='${"\"'&<>"}'>"?.as_str()
+        == "<div title='&quot;&#39;&amp;&lt;&gt;'>"
+    assert html.strict"<div data-h=\"$h\">"?.as_str()
+        == "<div data-h=\"&lt;b title=&quot;x&quot;&gt;&#39;&lt;/b&gt;\">"
+    assert html.strict"<div data-u=\"$u\">"?.as_str() == "<div data-u=\"/p?a=1&amp;b=2\">"
+    assert html.strict"<div data-ss='$ss'>"?.as_str() == "<div data-ss='/a.png 200w'>"
+    assert html.strict"<div data-c=\"$css\">"?.as_str()
+        == "<div data-c=\"color: &quot;red&quot;; &#39;x&#39;\">"
+    assert html.strict"<div data-cv=\"$cv\">"?.as_str()
+        == "<div data-cv=\"&quot;q\\000022 \\000027 &quot;\">"
+    assert html.strict"<div data-st=\"$st\">"?.as_str()
+        == "<div data-st=\"content: &quot;hi&quot;\">"
+    assert html.strict"<div data-j=\"$jv\">"?.as_str()
+        == "<div data-j=\"&quot;a\\&quot;&#39;&amp;&lt;b&gt;&quot;\">"
+    assert_disallowed("<div data-x=\"", js, "\">", "attr", "<div data-x=\"\">")
+    assert_disallowed("<div data-x='", js, "'>", "attr", "<div data-x=''>")
+    assert_disallowed("<div data-x=\"", a, "\">", "attr", "<div data-x=\"\">")
+    assert_disallowed("<div data-x=\"", attrs, "\">", "attr", "<div data-x=\"\">")
+
+    let special = "&<>\"'=`+ \t\n\x0C\r\0\x7F"
+    let want_unq = "<div class=&amp;&lt;&gt;&quot;&#39;&#61;&#96;&#43;"
+    want_unq.push("&#32;&#9;&#10;&#12;&#13;&#65533;&#127;>")
+    assert html.strict"<div class=$special>"?.as_str() == want_unq
+    assert html.strict"<div class=${"x onclick=alert(1)"}>"?.as_str()
+        == "<div class=x&#32;onclick&#61;alert(1)>"
+    assert html.strict"<div data-u=$u>"?.as_str() == "<div data-u=/p?a&#61;1&amp;b&#61;2>"
+    assert html.strict"<div data-ss=$ss>"?.as_str() == "<div data-ss=/a.png&#32;200w>"
+    assert html.strict"<div class=${""}>"?.as_str() == "<div class=\"\">"
+    assert html.strict"<div class=${""} id=1>"?.as_str() == "<div class=\"\" id=1>"
+    assert html.strict"<div class= ${""}>"?.as_str() == "<div class= \"\">"
+    assert html.strict"<div class=pre-${""}>"?.as_str() == "<div class=pre->"
+    assert html.strict"<div class=${""}-post>"?.as_str() == "<div class=-post>"
+    assert html.strict"<div class=${""}${"ok"}>"?.as_str() == "<div class=ok>"
+    assert html.strict"<div class=${""}${""}>"?.as_str() == "<div class=\"\">"
+    let none_s: Option<str> = .None
+    assert html.strict"<div class=$none_s>"?.as_str() == "<div class=\"\">"
+
+    assert_disallowed("<div class=", h, " id=1>", "attr-unquoted", "<div class=\"\" id=1>")
+    assert_disallowed("<div class=", css, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", cv, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", st, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", js, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", jv, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", a, ">", "attr-unquoted", "<div class=\"\">")
+    assert_disallowed("<div class=", attrs, ">", "attr-unquoted", "<div class=\"\">")
+
+    assert html"<div class=${""}\"foo\">".is_empty()
+    assert (try html.strict"<div class=${""}\"foo\">") == .Err(.MalformedTemplate(11))
+    assert_malformed("<div class=a=b>", 12)
+    assert_malformed("<div class=a<b >", 12)
+    assert_malformed("<div class=a`b>", 12)
+    assert_malformed("<div class==b>", 11)
+}
+
+test "matrix: UrlAttr checks all local names, sealed URLs, split URLs, and ping" {
+    let url_names: [str; 12] = [
+        "href", "src", "action", "formaction", "poster", "cite",
+        "data", "background", "ping", "xlink:href", "XLINK:HREF", "ns:src",
+    ]
+    for name in url_names {
+        let pre = "<a ${name}=\""
+        let b = begin(1, pre.len() + 2)
+        b.lit(pre)
+        b.val("javascript:alert(1)")
+        b.lit("\">")
+        assert b.finish().as_str() == "<a ${name}=\"about:invalid\">"
+
+        let sb = begin(1, pre.len() + 2)
+        sb.lit(pre)
+        sb.val("javascript:alert(1)")
+        sb.lit("\">")
+        assert (try sb.finish_strict()) == .Err(.UnsafeUrl("javascript:alert(1)"))
+    }
+
+    assert html.strict"<a href=\"/items/${42u64}\">"?.as_str() == "<a href=\"/items/42\">"
+    assert html.strict"<a href=\"/items/${"foo:bar"}?q=${"a&b"}\">"?.as_str()
+        == "<a href=\"/items/foo:bar?q=a&amp;b\">"
+    assert html.strict"<a href=\"https://example.com/u/${"ada"}\">"?.as_str()
+        == "<a href=\"https://example.com/u/ada\">"
+    assert html.strict"<a href=\"mailto:${"a@b.example"}\">"?.as_str()
+        == "<a href=\"mailto:a@b.example\">"
+    assert html.strict"<a href=\"tel:${"+1-555-0100"}\">"?.as_str()
+        == "<a href=\"tel:+1-555-0100\">"
+    assert html.strict"<a href=\"#sec-${2u64}\">"?.as_str() == "<a href=\"#sec-2\">"
+    assert html.strict"<a href=\"?page=${3u64}\">"?.as_str() == "<a href=\"?page=3\">"
+    assert html.strict"<a href=\"${" \0https://example.com/a\tb "}\">"?.as_str()
+        == "<a href=\"https://example.com/ab\">"
+    assert html.strict"<a href=\"${"&#106;avascript:1"}\">"?.as_str()
+        == "<a href=\"&amp;#106;avascript:1\">"
+    assert html.strict"<a href=${"https://x.example/?a=1&b=2 c"}>"?.as_str()
+        == "<a href=https://x.example/?a&#61;1&amp;b&#61;2&#32;c>"
+    assert html.strict"<a href=${""}>"?.as_str() == "<a href=\"\">"
+    assert html.strict"<a href=\"javascript:void(0)\">"?.as_str()
+        == "<a href=\"javascript:void(0)\">"
+
+    let data_u = Url.from_data("image/png", b"x")?
+    let cid_u = Url.from_cid("logo@example.com")?
+    assert html.strict"<img src=\"$data_u\">"?.as_str() == "<img src=\"${data_u.as_str()}\">"
+    assert html.strict"<img src=\"${Option.Some(data_u.clone())}\">"?.as_str()
+        == "<img src=\"${data_u.as_str()}\">"
+    assert html.strict"<img src=\"$cid_u\">"?.as_str() == "<img src=\"cid:logo@example.com\">"
+    assert html.strict"<a href=\"${Url.invalid()}\">"?.as_str() == "<a href=\"about:invalid\">"
+    assert html.strict"<a href=${Url.parse("")?}>"?.as_str() == "<a href=\"\">"
+    let base_u = Url.parse("https://example.com")?
+    assert html.strict"<a href=\"${base_u}?q=${"a&b"}\">"?.as_str()
+        == "<a href=\"https://example.com?q=a&amp;b\">"
+
+    assert html"<a href=\"java${"script:alert(1)"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert (try html.strict"<a href=\"java${"script:alert(1)"}\">")
+        == .Err(.UnsafeUrl("javascript:alert(1)"))
+    assert html"<a href=\"javascript:${"alert(1)"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"&#106;avascript:${"1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"javascript&#58;${"1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"javascript&colon;${"1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"javascript&${"colon;"}1\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"javascript&#${"58;"}1\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"  java&#9;script:${"1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"java\r\nscript:${"1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"${"java"}${"script:1"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"${"javascript"}:1\">".as_str() == "<a href=\"about:invalid\">"
+    let rel_js = Url.parse("javascript")?
+    assert html"<a href=\"${rel_js}:alert(1)\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=${rel_js}:1>".as_str() == "<a href=about:invalid>"
+    assert html"<a href=\"data:text/html,${"<b>"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<img src=\"${data_u}${"x"}\">".as_str() == "<img src=\"about:invalid\">"
+    assert html"<img src=\" ${data_u}\">".as_str() == "<img src=\"about:invalid\">"
+    let none_s: Option<str> = .None
+    assert html"<a href=\"javascript:${none_s}\">".as_str() == "<a href=\"about:invalid\">"
+    assert (try html.strict"<a href=\"javascript:${none_s}\">") == .Err(.UnsafeUrl("javascript:"))
+    assert html.strict"<a href=\"${none_s}\">"?.as_str() == "<a href=\"\">"
+    let split = SplitText { first: "java", second: "script:1" }
+    assert html"<a href=\"$split\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"${"https://example.com/a\0b"}\">".as_str() == "<a href=\"about:invalid\">"
+    assert html"<a href=\"${"https://example.com/a\x01b"}\">".as_str()
+        == "<a href=\"about:invalid\">"
+    assert html"<a href=\"${"https://example.com/a\x7Fb"}\">".as_str()
+        == "<a href=\"about:invalid\">"
+    assert html"<a href=\"&#0;https://example.com/${"x"}\">".as_str()
+        == "<a href=\"about:invalid\">"
+
+    let bad_h = Html.raw_trusted("<b>")
+    assert_disallowed("<a href=\"", bad_h, "\">", "url-attr", "<a href=\"\">")
+    assert_disallowed("<a href=\"javascript:", bad_h, "\">", "url-attr",
+        "<a href=\"about:invalid\">")
+    assert_disallowed("<a href=\"", Srcset.new(), "\">", "url-attr", "<a href=\"\">")
+    assert_disallowed("<a href=\"", Css.empty(), "\">", "url-attr", "<a href=\"\">")
+    assert_disallowed("<a href=\"", Js.raw_trusted("1"), "\">", "url-attr", "<a href=\"\">")
+    assert_disallowed("<a href=\"", json("x"), "\">", "url-attr", "<a href=\"\">")
+    assert_disallowed("<a href=\"", attr("id", "1"), "\">", "url-attr", "<a href=\"\">")
+
+    assert html.strict"<a ping=\"${"https://a.example \0https://b.example"}\">"?.as_str()
+        == "<a ping=\"https://a.example https://b.example\">"
+    assert html.strict"<a ping=\"https://a.example ${"https://b.example"}\">"?.as_str()
+        == "<a ping=\"https://a.example https://b.example\">"
+    assert html"<a ping=\"https://a.example ${"javascript:1"}\">".as_str()
+        == "<a ping=\"about:invalid\">"
+    assert html"<a ping=\"https://a.example java${"script:1"}\">".as_str()
+        == "<a ping=\"about:invalid\">"
+    assert html"<a ns:ping=\"${"https://a.example \0javascript:1"}\">".as_str()
+        == "<a ns:ping=\"about:invalid\">"
+    let spaced_u = Url.parse("https://a.example https://b.example")?
+    assert html"<a ping=\"$spaced_u\">".as_str() == "<a ping=\"about:invalid\">"
+    assert (try html.strict"<a ping=\"$spaced_u\">") is .Err(.UnsafeUrl)
+    assert html.strict"<a ping=\"  $none_s  \">"?.as_str() == "<a ping=\"\">"
+}
+
+test "matrix: SrcsetAttr, SrcdocAttr, StyleAttr, JsExprAttr, and EventAttr" {
+    let u = Url.parse("/a.png")?
+    let ss = Srcset.new().width(u, 100).density(Url.parse("/b.png?x=1&y=2")?, 2.0)
+    assert html.strict"<img srcset=\"$ss\">"?.as_str()
+        == "<img srcset=\"/a.png 100w, /b.png?x=1&amp;y=2 2x\">"
+    assert html.strict"<link IMAGESRCSET=\"$ss\">"?.as_str()
+        == "<link IMAGESRCSET=\"/a.png 100w, /b.png?x=1&amp;y=2 2x\">"
+    assert html.strict"<img srcset=$ss>"?.as_str()
+        == "<img srcset=/a.png&#32;100w,&#32;/b.png?x&#61;1&amp;y&#61;2&#32;2x>"
+    assert html.strict"<img srcset=\"${Option.Some(ss.clone())}\">"?.as_str()
+        == "<img srcset=\"/a.png 100w, /b.png?x=1&amp;y=2 2x\">"
+    let none_ss: Option<Srcset> = .None
+    assert html.strict"<img srcset=\"$none_ss\">"?.as_str() == "<img srcset=\"\">"
+    assert html.strict"<img srcset=\"/a.png 1x, /b.png 2x\">"?.as_str()
+        == "<img srcset=\"/a.png 1x, /b.png 2x\">"
+    let frag_u = Url.parse("#115;cript:alert(1)")?
+    let frag_ss = Srcset.new().density(frag_u, 1.0)
+    assert html"<a href=\"java&$frag_u\">".as_str() == "<a href=\"about:invalid\">"
+    assert_disallowed("<img srcset=\"java&", frag_ss, "\">", "srcset-attr", "<img srcset=\"\">")
+    assert_disallowed("<link imagesrcset=\"java&", frag_ss, "\">", "srcset-attr",
+        "<link imagesrcset=\"\">")
+    assert_disallowed("<img srcset=java&", frag_ss, ">", "srcset-attr", "<img srcset=\"\">")
+    assert_disallowed("<img srcset=\"", ss, ", /c.png 3x\">", "srcset-attr", "<img srcset=\"\">")
+    assert_disallowed("<img srcset=\"java&", none_ss, "\">", "srcset-attr", "<img srcset=\"\">")
+    assert html"<img srcset=\"$ss$ss\">".as_str() == "<img srcset=\"\">"
+    assert (try html.strict"<img srcset=\"$ss$ss\">") == .Err(.DisallowedHole("srcset-attr"))
+    assert_disallowed("<img srcset=\"", "/a.png 1x", "\">", "srcset-attr", "<img srcset=\"\">")
+    assert_disallowed("<img srcset=\"", u, "\">", "srcset-attr", "<img srcset=\"\">")
+
+    let doc = Html.raw_trusted("<p class=\"a\">hi &amp; bye</p>")
+    assert html.strict"<iframe srcdoc=\"$doc\"></iframe>"?.as_str()
+        == "<iframe srcdoc=\"&lt;p class=&quot;a&quot;&gt;hi &amp;amp; bye&lt;/p&gt;\"></iframe>"
+    assert html.strict"<iframe SRCDOC=\"${"<b>&\"</b>"}\"></iframe>"?.as_str()
+        == "<iframe SRCDOC=\"&amp;lt;b&amp;gt;&amp;amp;&amp;quot;&amp;lt;/b&amp;gt;\"></iframe>"
+    assert html.strict"<iframe srcdoc=${"a <b>"}></iframe>"?.as_str()
+        == "<iframe srcdoc=a&#32;&amp;lt;b&amp;gt;></iframe>"
+    let doc_a = Html.raw_trusted("<b>a</b>")
+    let doc_b = Html.raw_trusted("<i>b</i>")
+    assert html.strict"<iframe srcdoc=\"$doc_a$doc_b\"></iframe>"?.as_str()
+        == "<iframe srcdoc=\"&lt;b&gt;a&lt;/b&gt;&lt;i&gt;b&lt;/i&gt;\"></iframe>"
+    assert html.strict"<iframe srcdoc=\"<p>static</p>\"></iframe>"?.as_str()
+        == "<iframe srcdoc=\"<p>static</p>\"></iframe>"
+    assert html"<iframe srcdoc=\"<script>${"alert(1)"}</script>\"></iframe>".as_str()
+        == "<iframe srcdoc=\"\"></iframe>"
+    assert (try html.strict"<iframe srcdoc=\"<script>${"alert(1)"}</script>\"></iframe>")
+        == .Err(.DisallowedHole("srcdoc-attr"))
+    assert html"<iframe srcdoc=\"${"x"}</script>\"></iframe>".as_str()
+        == "<iframe srcdoc=\"\"></iframe>"
+    let none_s: Option<str> = .None
+    assert (try html.strict"<iframe srcdoc=\"<p>$none_s</p>\"></iframe>")
+        == .Err(.DisallowedHole("srcdoc-attr"))
+    assert_disallowed("<iframe srcdoc=\"", u, "\"></iframe>", "srcdoc-attr",
+        "<iframe srcdoc=\"\"></iframe>")
+
+    let color = Css.Value.hex("#1a2b3c")?
+    let quoted_cv = Css.Value.str("a\"b")
+    let st = Style.new().set("color", color).var("--x", quoted_cv)
+    let raw_css = Css.raw_trusted("content: \"x\" 'y' & <")
+    assert html.strict"<div style=\"color: $color\">"?.as_str() == "<div style=\"color: #1a2b3c\">"
+    assert html.strict"<div STYLE=\"$st\">"?.as_str()
+        == "<div STYLE=\"color: #1a2b3c; --x: &quot;a\\000022 b&quot;\">"
+    assert html.strict"<div style=$st>"?.as_str()
+        == "<div style=color:&#32;#1a2b3c;&#32;--x:&#32;&quot;a\\000022&#32;b&quot;>"
+    assert html.strict"<div style=\"$raw_css\">"?.as_str()
+        == "<div style=\"content: &quot;x&quot; &#39;y&#39; &amp; &lt;\">"
+    assert_disallowed("<div style=\"--x: ", "red; background:url(x)", "\">", "style-attr",
+        "<div style=\"--x: \">")
+    assert_disallowed("<div style=\"width: ", 10u64, "px\">", "style-attr",
+        "<div style=\"width: px\">")
+    assert_disallowed("<div style=\"content: '", quoted_cv, "'\">", "style-attr",
+        "<div style=\"content: ''\">")
+    assert_disallowed("<div style=\"content: &quot;", quoted_cv, "&quot;\">", "style-attr",
+        "<div style=\"content: &quot;&quot;\">")
+    assert_disallowed("<div style=\"/* ", color, " */\">", "style-attr", "<div style=\"/*  */\">")
+    assert_disallowed("<div style=\"background: url(", color, ")\">", "style-attr",
+        "<div style=\"background: url()\">")
+    assert_disallowed("<div style=\"color: &", Css.Value.keyword("quot")?, "\">", "style-attr",
+        "<div style=\"color: &\">")
+    assert_disallowed("<div style=\"color: \\", color, "\">", "style-attr",
+        "<div style=\"color: \\\">")
+    assert_disallowed("<div style=\"", Js.raw_trusted("1"), "\">", "style-attr",
+        "<div style=\"\">")
+
+    let js = Js.raw_trusted("go(\"a\", 'b' & c)")
+    let expr_names: [str; 8] = [
+        "data-on-click", "DATA-ON-SUBMIT", "hx-on:click", "hx-on::after-request",
+        "hx-on:href", "x-on:keydown", "@click", "@href",
+    ]
+    for name in expr_names {
+        let pre = "<button ${name}=\""
+        let b = begin(1, pre.len() + 2)
+        b.lit(pre)
+        b.val(js)
+        b.lit("\">")
+        assert b.finish_strict()?.as_str()
+            == "<button ${name}=\"go(&quot;a&quot;, &#39;b&#39; &amp; c)\">"
+        assert_disallowed(pre, "alert(1)", "\">", "js-expr-attr", "<button ${name}=\"\">")
+        assert_disallowed(pre, json("x"), "\">", "js-expr-attr", "<button ${name}=\"\">")
+    }
+    assert html.strict"<button @click=${Js.raw_trusted("a = 1")}>"?.as_str()
+        == "<button @click=a&#32;&#61;&#32;1>"
+    assert html.strict"<div data-on=\"${"ok"}\" data-once=\"${"1"}\" on=\"${"2"}\">"?.as_str()
+        == "<div data-on=\"ok\" data-once=\"1\" on=\"2\">"
+
+    for ev in ["onclick", "ONERROR", "on:href"] {
+        let pre = "<div ${ev}=\""
+        assert_disallowed(pre, "alert(1)", "\">", "event-attr", "<div ${ev}=\"\">")
+        assert_disallowed(pre, js, "\">", "event-attr", "<div ${ev}=\"\">")
+        assert_disallowed(pre, (), "\">", "event-attr", "<div ${ev}=\"\">")
+    }
+    assert_disallowed("<div onclick=", "x", " id=1>", "event-attr", "<div onclick=\"\" id=1>")
+}
+
+test "AttrList spacing, error propagation, script smuggling, TagName, and AttrName" {
+    let a = attr("id", "1")
+    let b = attr("title", "a\"b")
+    let dis = flag("disabled")
+    let none_a: Option<Attr> = .None
+    let bag = Attrs.new().class("btn").set("role", "link")
+
+    assert html.strict"<div ${a}>"?.as_str() == "<div id=\"1\">"
+    assert html.strict"<div\n${a}>"?.as_str() == "<div\nid=\"1\">"
+    assert html.strict"<div\t${a}>"?.as_str() == "<div\tid=\"1\">"
+    assert html.strict"<div ${a}${b}>"?.as_str() == "<div id=\"1\" title=\"a&quot;b\">"
+    assert html.strict"<div class=\"x\"${a}>"?.as_str() == "<div class=\"x\" id=\"1\">"
+    assert html.strict"<div ${dis}class=\"x\">"?.as_str() == "<div disabled class=\"x\">"
+    assert html.strict"<div ${a}${none_a}class=\"x\">"?.as_str() == "<div id=\"1\" class=\"x\">"
+    assert html.strict"<div ${none_a}>"?.as_str() == "<div >"
+    assert html.strict"<div class=\"x\"${none_a}>"?.as_str() == "<div class=\"x\">"
+    assert html.strict"<div ${none_a}${a}>"?.as_str() == "<div id=\"1\">"
+    assert html.strict"<div disabled ${a}>"?.as_str() == "<div disabled id=\"1\">"
+    assert html.strict"<div ${bag}>"?.as_str() == "<div class=\"btn\" role=\"link\">"
+    let list: Vec<Attr> = [a.clone(), b.clone()]
+    assert html.strict"<div ${list}>"?.as_str() == "<div id=\"1\" title=\"a&quot;b\">"
+
+    let bad_a = attr("onclick", "x")
+    assert html"<div ${bad_a}>".as_str() == "<div >"
+    assert (try html.strict"<div ${bad_a}>") == .Err(.InvalidAttr("onclick"))
+    let mixed = Attrs.new().set("id", "ok").set("onclick", "x")
+    assert html"<div ${mixed}>".as_str() == "<div id=\"ok\">"
+    assert (try html.strict"<div ${mixed}>") == .Err(.InvalidAttr("onclick"))
+
+    assert_disallowed("<div ", "id=1", ">", "attr-list", "<div >")
+    assert_disallowed("<div ", Html.raw_trusted("id=1"), ">", "attr-list", "<div >")
+    assert_disallowed("<div ", 1u64, ">", "attr-list", "<div >")
+    assert_disallowed("<div /", a, ">", "attr-list", "<div />")
+    assert_disallowed("</div ", a, ">", "end-tag", "</div >")
+    assert html.strict"</div foo=\">\">${"<b>"}"?.as_str() == "</div foo=\">\">&lt;b&gt;"
+
+    assert html"<div ${dis}=\"x\">".is_empty()
+    assert (try html.strict"<div ${dis}=\"x\">") == .Err(.MalformedTemplate(5))
+    assert html"<div ${dis} = \"x\">".is_empty()
+    assert html"<div ${"bad"}=\"x\">".is_empty()
+    assert (try html.strict"<div ${"bad"}=\"x\">") == .Err(.DisallowedHole("attr-list"))
+    assert_malformed("<div =x>", 5)
+
+    for forbidden in ["src", "SRC", "href", "xlink:href", "type", "TYPE"] {
+        let smuggle = Attrs.new().set("nonce", "n1").raw_trusted(forbidden, "https://evil.example")
+        assert html"<script ${smuggle} type=\"application/json\">{}</script>".as_str()
+            == "<script nonce=\"n1\" type=\"application/json\">{}</script>"
+        assert (try html.strict"<script ${smuggle}></script>")
+            == .Err(.InvalidAttr(forbidden.clone()))
+
+        let one = Attr.raw_trusted(forbidden, "x")
+        assert html"<script ${one}></script>".as_str() == "<script ></script>"
+        assert (try html.strict"<script ${one}></script>")
+            == .Err(.InvalidAttr(forbidden.clone()))
+    }
+    let ok_sc = Attrs.new().flag("defer").set("nonce", "n2")
+    assert html.strict"<script type=\"module\" src=\"${"/app.js"}\" ${ok_sc}></script>"?.as_str()
+        == "<script type=\"module\" src=\"/app.js\" defer nonce=\"n2\"></script>"
+
+    assert html"<${"script"}>hi</${"script"}>".as_str() == "<x-invalid>hi</x-invalid>"
+    assert (try html.strict"<${"div"}>") == .Err(.DisallowedHole("tag-name"))
+    assert html"<${()}>".as_str() == "<x-invalid>"
+    assert html"<scr${"x"}ipt>${"<b>"}</scr${"x"}ipt>".as_str()
+        == "<scrx-invalidipt>&lt;b&gt;</scrx-invalidipt>"
+    assert html.strict"a < ${"<b>"}"?.as_str() == "a < &lt;b&gt;"
+    assert (try html.strict"<<script>${"alert(1)"}</script>") == .Err(.DisallowedHole("raw-script"))
+    assert html"<div disabled${a}>".as_str() == "<div disabledx-invalid>"
+    assert (try html.strict"<div disabled${a}>") == .Err(.DisallowedHole("attr-name"))
+    assert html"<div hr${"x"}ef=\"${"javascript:1"}\">".as_str() == "<div hrx-invalidef=\"\">"
+    assert html"<div on${"x"}click=\"${"alert(1)"}\">".as_str() == "<div onx-invalidclick=\"\">"
+}
+
+test "Rcdata, RAWTEXT, plaintext, and frameset guard closing edges and modes" {
+    let h = Html.raw_trusted("</textarea><img src=x onerror=1>")
+    for tag in TEXT_ONLY_TAGS {
+        let pre = "<${tag}>"
+        let suf = "</${tag}>"
+        let b = begin(1, pre.len() + suf.len())
+        b.lit(pre)
+        b.val(h)
+        b.lit(suf)
+        assert b.finish_strict()?.as_str()
+            == "<${tag}>&lt;/textarea&gt;&lt;img src=x onerror=1&gt;</${tag}>"
+    }
+
+    assert html.strict"<title></tit${"le/"}x></title>"?.as_str()
+        == "<title>&lt;/title/x></title>"
+    assert html.strict"<textarea></text${"area "}x></textarea>"?.as_str()
+        == "<textarea>&lt;/textarea x></textarea>"
+    assert html.strict"<textarea></textarea${" "}x></textarea>"?.as_str()
+        == "<textarea>&lt;/textarea x></textarea>"
+    assert html.strict"<textarea></text${""}area>x</textarea>"?.as_str()
+        == "<textarea>&lt;/textarea>x</textarea>"
+    assert html.strict"<title>hi</title >${"<b>"}"?.as_str() == "<title>hi</title >&lt;b&gt;"
+    assert html.strict"<title>hi</title/>${"<b>"}"?.as_str() == "<title>hi</title/>&lt;b&gt;"
+    assert html.strict"<title>hi</title foo=\">\">${"<b>"}"?.as_str()
+        == "<title>hi</title foo=\">\">&lt;b&gt;"
+    assert_disallowed("<title>hi</title foo=\"", "x", "\">", "end-tag",
+        "<title>hi</title foo=\"\">")
+
+    let ns = try html.strict"<noscript><img alt=\"</noscript><script>${"alert(1)"}</script>\">"
+    assert ns == .Err(.DisallowedHole("raw-script"))
+
+    assert_malformed("<textarea/>", 0)
+    assert_malformed("<plaintext>hi</plaintext>", 0)
+    assert html"<frameset></frameset>".is_empty()
+    assert (try html.strict"<frameset></frameset>") == .Err(.InvalidTag("frameset"))
+}
+
+test "comments, MSO conditionals, DOCTYPE, bogus comments, and CDATA" {
+    let mso = "<!--[if mso]><table><tr><td><![endif]-->"
+    assert html.strict"<!DOCTYPE html><!--[if mso]><table><tr><td><![endif]-->"?.as_str()
+        == "<!DOCTYPE html>${mso}"
+    let rev = html.strict"<!--[if !mso]><!--><div>${"<b>"}</div><!--<![endif]-->"?
+    assert rev.as_str() == "<!--[if !mso]><!--><div>&lt;b&gt;</div><!--<![endif]-->"
+
+    assert html.strict"<!-->${"<b>"}"?.as_str() == "<!-->&lt;b&gt;"
+    assert html.strict"<!--->${"<b>"}"?.as_str() == "<!--->&lt;b&gt;"
+    assert html.strict"<!---->${"<b>"}"?.as_str() == "<!---->&lt;b&gt;"
+    assert html.strict"<!--a--!>${"<b>"}"?.as_str() == "<!--a--!>&lt;b&gt;"
+    assert html.strict"<!----!>${"<b>"}"?.as_str() == "<!----!>&lt;b&gt;"
+    assert_disallowed("<!--a--!-> ", "x", " -->", "comment", "<!--a--!->  -->")
+    assert_disallowed("<!--!> ", "x", " -->", "comment", "<!--!>  -->")
+    assert_disallowed("<!---!> ", "x", " -->", "comment", "<!---!>  -->")
+    assert_disallowed("<!-- ", "x", " -->", "comment", "<!--  -->")
+    assert_disallowed("<!-- ", (), " -->", "comment", "<!--  -->")
+    assert_disallowed("<!DOCTYPE ", "html", ">", "comment", "<!DOCTYPE >")
+    assert_disallowed("<!", "x", "-->", "comment", "<!-->")
+    assert html.strict"<?xml version=\"1.0\"?>${"<b>"}"?.as_str()
+        == "<?xml version=\"1.0\"?>&lt;b&gt;"
+    assert html.strict"</>${"<b>"}"?.as_str() == "</>&lt;b&gt;"
+    assert html.strict"</123>${"<b>"}"?.as_str() == "</123>&lt;b&gt;"
+    assert html.strict"<![CDATA[>${"<b>"}"?.as_str() == "<![CDATA[>&lt;b&gt;"
+
+    assert_disallowed("<svg><![CDATA[> ", "x", " ]]]></svg>", "cdata",
+        "<svg><![CDATA[>  ]]]></svg>")
+    assert html.strict"<svg><![CDATA[> ]]]><text>${"<b>"}</text></svg>"?.as_str()
+        == "<svg><![CDATA[> ]]]><text>&lt;b&gt;</text></svg>"
+}
+
+test "foreign-content stack, integration points, breakouts, animate/set, and restricted HTML" {
+    assert html.strict"<svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>"?.as_str()
+        == "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0\"/></svg>"
+    assert html.strict"<svg/><math/>"?.as_str() == "<svg/><math/>"
+    assert html.strict"<svg><svg><path/></svg><circle/></svg>"?.as_str()
+        == "<svg><svg><path/></svg><circle/></svg>"
+    assert html.strict"<svg><g></svg>"?.as_str() == "<svg><g></svg>"
+    assert_malformed("<div><svg></div></svg>", 10)
+    assert html.strict"<svg><café data-é=\"${"a&b"}\"></café></svg>"?.as_str()
+        == "<svg><café data-é=\"a&amp;b\"></café></svg>"
+
+    // <textarea> in SVG stays in Data state, so nested <a href> is validated as UrlAttr.
+    assert html"<svg><textarea><a href=\"${"javascript:1"}\">x</a></textarea></svg>".as_str()
+        == "<svg><textarea><a href=\"about:invalid\">x</a></textarea></svg>"
+    // <math> inside <svg> stays in SVG namespace, so <mi> is not a MathML integration point.
+    assert html.strict"<svg><math><mi><mglyph/></mi></math></svg>"?.as_str()
+        == "<svg><math><mi><mglyph/></mi></math></svg>"
+    // SVG <title>, <desc>, and <foreignObject> are HTML integration points.
+    assert html.strict"<svg><title>${"<b>"}</title><desc>${"<i>"}</desc></svg>"?.as_str()
+        == "<svg><title>&lt;b&gt;</title><desc>&lt;i&gt;</desc></svg>"
+    assert html"<svg><title><script>${"alert(1)"}</script></title></svg>".is_empty()
+    assert (try html.strict"<svg><title><script>${"alert(1)"}</script></title></svg>")
+        == .Err(.InvalidTag("script"))
+    let fo = html.strict"""
+        <svg><foreignObject><div><p><span>${"a<b"}</span><br><img src="${"/x"}"></p>
+        <hr><svg/></div></foreignObject></svg>
+        """?
+    assert fo.as_str().contains("<span>a&lt;b</span>")
+    assert (try html.strict"<svg><foreignObject><p><div></div></p></foreignObject></svg>")
+        == .Err(.InvalidTag("div"))
+    assert (try html.strict"<svg><foreignObject><p><hr></p></foreignObject></svg>")
+        == .Err(.InvalidTag("hr"))
+    assert (try html.strict"<table><tr><td><svg><foreignObject><td></td></foreignObject></svg>")
+        == .Err(.InvalidTag("td"))
+    assert_malformed("<svg><foreignObject><div></foreignObject></svg>", 25)
+    assert_malformed("<svg><foreignObject><div/></foreignObject></svg>", 26)
+    assert (try html.strict"<math><mi><mglyph/></mi></math>") == .Err(.InvalidTag("mglyph"))
+    assert html.strict"<math><mi><span>${"x"}</span></mi></math>"?.as_str()
+        == "<math><mi><span>x</span></mi></math>"
+
+    // annotation-xml encoding: static, entity, duplicate-first-wins, boolean, dynamic, Attr.
+    let ax1 = html.strict"""
+        <math><annotation-xml encoding="text/html"><div>${"x"}</div></annotation-xml></math>
+        """?
+    assert ax1.as_str()
+        == "<math><annotation-xml encoding=\"text/html\"><div>x</div></annotation-xml></math>"
+    // HTML-encoded annotation-xml enters ForeignFlow, so <p> stays inside <math> and refuses Html.
+    let bold = Html.raw_trusted("<b>ok</b>")
+    let ax2 = try html.strict"""
+        <math><annotation-xml encoding="application/xhtml+xml">
+        <p>$bold</p></annotation-xml></math>
+        """
+    assert ax2 == .Err(.InvalidTag("html"))
+    let ax3 = try html.strict"""
+        <math><annotation-xml encoding="text&#47;html"><p>$bold</p></annotation-xml></math>
+        """
+    assert ax3 == .Err(.InvalidTag("html"))
+    let ax4 = try html.strict"""
+        <math><annotation-xml encoding="${"text/html"}"><p>$bold</p></annotation-xml></math>
+        """
+    assert ax4 == .Err(.InvalidTag("html"))
+    let enc_html = attr("encoding", "text/html")
+    let enc_plain = Attrs.new().set("encoding", "text/plain")
+    let ax5 = try html.strict"""
+        <math><annotation-xml ${enc_html}><p>$bold</p></annotation-xml></math>
+        """
+    assert ax5 == .Err(.InvalidTag("html"))
+    // Non-HTML first encoding stays MathAnnotationXml, so <p> breaks out of <math> to HTML.
+    let dup = html.strict"""
+        <math><annotation-xml encoding="text/plain" encoding="text/html">
+        <p>$bold</p></annotation-xml></math>
+        """?
+    assert dup.as_str().contains("<b>ok</b>")
+    let bool_enc = html.strict"""
+        <math><annotation-xml encoding encoding="text/html"><p>$bold</p>
+        """?
+    assert bool_enc.as_str().contains("<b>ok</b>")
+    let spread_enc = html.strict"""
+        <math><annotation-xml ${enc_plain} encoding="text/html"><p>$bold</p>
+        """?
+    assert spread_enc.as_str().contains("<b>ok</b>")
+    let gt_css = Css.raw_trusted("a>b{}")
+    let nested_svg = html.strict"""
+        <math><annotation-xml><svg><style>$gt_css</style></svg></annotation-xml></math>
+        """?
+    assert nested_svg.as_str().contains("a&gt;b{}")
+
+    // FOREIGN_BREAKOUT_TAGS including <font> with and without color/face/size.
+    assert html.strict"<svg><p>$bold</p></svg>"?.as_str() == "<svg><p><b>ok</b></p></svg>"
+    let br_css = Css.raw_trusted(".a > .b {}")
+    assert html.strict"<svg><br><style>$br_css</style></svg>"?.as_str()
+        == "<svg><br><style>.a > .b {}</style></svg>"
+    assert html.strict"<svg><foreignObject><svg><p>${"x"}</p></foreignObject></svg>"?.as_str()
+        == "<svg><foreignObject><svg><p>x</p></foreignObject></svg>"
+    assert html.strict"<svg><font color=\"red\"><textarea>$bold</textarea></font></svg>"?.as_str()
+        == "<svg><font color=\"red\"><textarea>&lt;b&gt;ok&lt;/b&gt;</textarea></font></svg>"
+    let face = attr("face", "serif")
+    assert html.strict"<svg><font ${face}><textarea>$bold</textarea></font></svg>"?.as_str()
+        == "<svg><font face=\"serif\"><textarea>&lt;b&gt;ok&lt;/b&gt;</textarea></font></svg>"
+    let plain_font = html"""
+        <svg><font><textarea><a href="${"javascript:1"}">x</a></textarea></font></svg>
+        """
+    assert plain_font.as_str()
+        == "<svg><font><textarea><a href=\"about:invalid\">x</a></textarea></font></svg>"
+
+    // FOREIGN_BLOCKED_TAGS: static allowed, dynamic attrs and AttrList refused.
+    let static_anim = "<svg><animate attributeName=\"opacity\" from=\"0\" to=\"1\"/></svg>"
+    let anim_out = html.strict"""
+        <svg><animate attributeName="opacity" from="0" to="1"/></svg>
+        """?
+    assert anim_out.as_str()
+        == static_anim
+    assert_disallowed("<svg><animate attributeName=\"", "href", "\"/></svg>",
+        "foreign-blocked-attr", "<svg><animate attributeName=\"\"/></svg>")
+    assert_disallowed("<svg><set attributeName=\"href\" to=\"", "javascript:1", "\"/></svg>",
+        "foreign-blocked-attr", "<svg><set attributeName=\"href\" to=\"\"/></svg>")
+    assert_disallowed("<svg><animate to=", "x", " dur=\"1s\"/></svg>",
+        "foreign-blocked-attr", "<svg><animate to=\"\" dur=\"1s\"/></svg>")
+    assert_disallowed("<svg><animate ", attr("to", "1"), "/></svg>",
+        "foreign-blocked-attr", "<svg><animate /></svg>")
+    assert_disallowed("<svg><set values=\"", (), "\"/></svg>",
+        "foreign-blocked-attr", "<svg><set values=\"\"/></svg>")
+    assert html.strict"<animate to=\"${"ok"}\"></animate>"?.as_str()
+        == "<animate to=\"ok\"></animate>"
+
+    // Unclassified Html is refused inside svg/math/select/template (matching Buffer.html).
+    assert html"<svg>$bold</svg>".as_str() == "<svg></svg>"
+    assert (try html.strict"<svg>$bold</svg>") == .Err(.InvalidTag("html"))
+    assert (try html.strict"<svg><foreignObject>$bold</foreignObject></svg>")
+        == .Err(.InvalidTag("html"))
+    assert (try html.strict"<select>$bold</select>") == .Err(.InvalidTag("html"))
+    assert (try html.strict"<template>$bold</template>") == .Err(.InvalidTag("html"))
+
+    // RestrictedHtml: select and template.
+    assert html.strict"<select><option value=\"${"1"}\">${"One & Two"}</option></select>"?.as_str()
+        == "<select><option value=\"1\">One &amp; Two</option></select>"
+    let tpl = html.strict"""
+        <template shadowrootmode="open"><style>.a{color:red}</style><p>${"hi"}</p></template>
+        """?
+    assert tpl.as_str()
+        == "<template shadowrootmode=\"open\"><style>.a{color:red}</style><p>hi</p></template>"
+    assert_disallowed("<template><style>", Css.raw_trusted("a{}"), "</style></template>",
+        "restricted-style", "<template><style></style></template>")
+    assert_disallowed("<template><script>", Js.raw_trusted("1"), "</script></template>",
+        "restricted-script", "<template><script></script></template>")
+    assert_malformed("<template><col><style></template><script>1</script></style></template>", 22)
+    assert_malformed("<template><col><textarea></template>x</textarea></template>", 25)
+    assert html.strict"<template><textarea>${"<b>"}</textarea></template>"?.as_str()
+        == "<template><textarea>&lt;b&gt;</textarea></template>"
+    assert (try html.strict"<select><svg></svg></select>") == .Err(.InvalidTag("svg"))
+    assert (try html.strict"<template><math></math></template>") == .Err(.InvalidTag("math"))
+    assert html.strict"<select><template><option>a</option></template></select>"?.as_str()
+        == "<select><template><option>a</option></template></select>"
+    assert html.strict"<template><select></template>"?.as_str() == "<template><select></template>"
+    assert_malformed("<select><template></select>", 8)
+}
+
+test "NUL bytes become U+FFFD across static, escaped, and raw contexts" {
+    assert html.strict"a\0b"?.as_str() == "a\u{FFFD}b"
+    assert html.strict"<p>${"a\0b"}</p>"?.as_str() == "<p>a\u{FFFD}b</p>"
+    assert html.strict"<title>${"a\0b"}</title>"?.as_str() == "<title>a\u{FFFD}b</title>"
+    assert html.strict"<div title=\"${"a\0b"}\">"?.as_str() == "<div title=\"a\u{FFFD}b\">"
+    assert html.strict"<div title=${"a\0b"}>"?.as_str() == "<div title=a&#65533;b>"
+    assert html.strict"<div title=a\0b>"?.as_str() == "<div title=a\u{FFFD}b>"
+    assert html.strict"<iframe srcdoc=\"${"a\0b"}\"></iframe>"?.as_str()
+        == "<iframe srcdoc=\"a\u{FFFD}b\"></iframe>"
+    assert html.strict"<iframe srcdoc=${"a\0b"}></iframe>"?.as_str()
+        == "<iframe srcdoc=a&#65533;b></iframe>"
+    assert html.strict"<iframe srcdoc=${Html.raw_trusted("a\0b")}></iframe>"?.as_str()
+        == "<iframe srcdoc=a&#65533;b></iframe>"
+    assert html.strict"<p>${Html.raw_trusted("<b>\0</b>")}</p>"?.as_str()
+        == "<p><b>\u{FFFD}</b></p>"
+    assert html.strict"<a href=\"${Url.raw_trusted("/a\0b")}\">"?.as_str()
+        == "<a href=\"/a\u{FFFD}b\">"
+    assert html.strict"<div ${attr("title", "a\0b")}>"?.as_str() == "<div title=\"a\u{FFFD}b\">"
+    assert html.strict"<div ${Attrs.new().set("title", "a\0b")}>"?.as_str()
+        == "<div title=\"a\u{FFFD}b\">"
+    assert html.strict"<style>${Css.raw_trusted("/*\0*/")}</style>"?.as_str()
+        == "<style>/*\u{FFFD}*/</style>"
+    assert html.strict"<style>.a{content:\"${"a\0b"}\"}</style>"?.as_str()
+        == "<style>.a{content:\"a\\00fffd b\"}</style>"
+    assert html.strict"<script>${Js.raw_trusted("/*\0*/")}</script>"?.as_str()
+        == "<script>/*\u{FFFD}*/</script>"
+    assert html.strict"<script>const s = \"${"a\0b"}\";</script>"?.as_str()
+        == "<script>const s = \"a\\ufffdb\";</script>"
+    assert html.strict"<p>${NulBufferRender {}}</p>"?.as_str() == "<p>a\u{FFFD}b</p>"
+}
+
+test "MalformedTemplate fails closed in finish and preserves first latched error in strict" {
+    assert_malformed("a <", 2)
+    assert_malformed("<p>ok</p><div", 9)
+    assert_malformed("<p>ok</p><div class=\"a", 9)
+    assert_malformed("<div class='a", 0)
+    assert_malformed("<div class=a", 0)
+    assert_malformed("<p>ok</p><!-- hi", 9)
+    assert_malformed("<!DOCTYPE html", 0)
+    assert_malformed("<svg><![CDATA[x", 5)
+    assert_malformed("<p>ok</p><style>a{}", 9)
+    assert_malformed("<script>1", 0)
+    assert_malformed("<title>x", 0)
+    assert_malformed("<textarea>x", 0)
+    assert_malformed("<style>a{}</style foo=\"x", 10)
+    assert_malformed("<svg>", 0)
+    assert_malformed("<math>", 0)
+    assert_malformed("<select>", 0)
+    assert_malformed("<template>", 0)
+    assert html.strict"<p>open"?.as_str() == "<p>open"
+
+    assert html"<a href=\"${"javascript:1"}\"><div".is_empty()
+    assert (try html.strict"<a href=\"${"javascript:1"}\"><div")
+        == .Err(.UnsafeUrl("javascript:1"))
+
+    // Direct split lit calls cannot sneak a closing </script> past the scanner.
+    let direct = begin(0, 24)
+    direct.lit("<script>x</scr")
+    direct.lit("ipt>")
+    assert (try direct.finish_strict()) == .Err(.MalformedTemplate(0))
+
+    // Huge hints are clamped without overflow.
+    let huge = begin(std.u64.MAX, std.u64.MAX)
+    huge.lit("<p>")
+    huge.text("ok")
+    huge.lit("</p>")
+    assert huge.finish_strict()?.as_str() == "<p>ok</p>"
+}
+
+test "with_buffer and Buffer.render preserve context guards, errors, and rollback" {
+    let opts = OptionList { items: [("1", "One"), ("2", "Two & 3")] }
+    let want_opts = "<select><option value=\"1\">One</option>"
+    want_opts.push("<option value=\"2\">Two &amp; 3</option></select>")
+    assert html.strict"<select>$opts</select>"?.as_str() == want_opts
+
+    assert html"<svg>${SvgProbe {}}</svg>".as_str() == "<svg><circle r=\"4\"/></svg>"
+    assert (try html.strict"<svg>${SvgProbe {}}</svg>") == .Err(.InvalidTag("animate"))
+
+    assert html"<svg><foreignObject>${ForeignFlowProbe {}}</foreignObject></svg>".as_str()
+        == "<svg><foreignObject><span>ok</span></foreignObject></svg>"
+    assert (try html.strict"<svg><foreignObject>${ForeignFlowProbe {}}</foreignObject></svg>")
+        == .Err(.InvalidTag("td"))
+
+    assert html"<div>${UnclosedTextarea {}}${Html.raw_trusted("<b>after</b>")}</div>".as_str()
+        == "<div><textarea>inside</textarea><b>after</b></div>"
+    assert (try html.strict"<div>${UnclosedTextarea {}}</div>") == .Err(.InvalidTag("textarea"))
+
+    assert html"<div>${ClearingRender {}}</div>".is_empty()
+    assert (try html.strict"<div>${ClearingRender {}}</div>") == .Err(.MalformedTemplate(5))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${ClearingRender {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+    assert html"<div>${ClearThenError {}}</div>".is_empty()
+    assert (try html.strict"<div>${ClearThenError {}}</div>") == .Err(.MalformedTemplate(5))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${ClearThenError {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+
+    // Replacing mut Interpolator or mut Buffer inside callbacks fails closed without underflow.
+    assert html"<p>${ReplaceInterpolator {}}</p>".is_empty()
+    assert (try html.strict"<p>${ReplaceInterpolator {}}</p>") == .Err(.MalformedTemplate(3))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${ReplaceInterpolator {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+    assert html"<p>${NestedReplace {}}</p>".is_empty()
+    assert (try html.strict"<p>${NestedReplace {}}</p>") == .Err(.MalformedTemplate(3))
+    assert html"<p>prefix${ReplaceBuffer {}}</p>".is_empty()
+    assert (try html.strict"<p>prefix${ReplaceBuffer {}}</p>") == .Err(.MalformedTemplate(9))
+    assert html"${ReplaceBuffer {}}".is_empty()
+    assert (try html.strict"${ReplaceBuffer {}}") == .Err(.MalformedTemplate(0))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${ReplaceBuffer {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+
+    assert_disallowed("<div title=\"", NulBufferRender {}, "\">", "attr", "<div title=\"\">")
+    assert_disallowed("<style>", NulBufferRender {}, "</style>", "raw-style", "<style></style>")
+    assert_disallowed("<script>", NulBufferRender {}, "</script>", "raw-script",
+        "<script></script>")
+
+    // Buffer.render in Html, text-only (open and scoped, incl. svg -> title), and restricted.
+    let b = Buffer.with_capacity(256)
+    let long_s = "a & b with more than twenty-three bytes "
+    buffer_render_no_alloc(mut b, long_s, 42)
+    assert b.to_str() == "a &amp; b with more than twenty-three bytes 42true"
+
+    let b2 = Buffer.new()
+    b2.open("title", [])
+    b2.render(Html.raw_trusted("</title><b>"))
+    b2.render("a\0b")
+    b2.close("title")
+    assert b2.finish_strict()?.as_str() == "<title>&lt;/title&gt;&lt;b&gt;a\u{FFFD}b</title>"
+
+    let b3 = Buffer.new()
+    b3.element_with("svg", { _t => }) { svg =>
+        svg.element_with("title", { _t => }) { t =>
+            t.render(Html.raw_trusted("<b>ok</b>"))
+        }
+        svg.render(Html.raw_trusted("<p>no</p>"))
+        svg.render("hi")
+    }
+    assert b3.error() == .Some(.InvalidTag("html"))
+    assert b3.finish().as_str() == "<svg><title>&lt;b&gt;ok&lt;/b&gt;</title>hi</svg>"
+
+    // Prior latched error is preserved, and mark/rollback + with_rollback work across render.
+    let b4 = Buffer.new()
+    b4.text("head:")
+    let m = b4.mark()
+    b4.render(OuterMarkProbe { mark: m })
+    assert b4.to_str() == "head:kept"
+    b4.render(attr("id", "1"))
+    assert b4.error() == .Some(.DisallowedHole("data"))
+    assert b4.rollback(m)
+    assert b4.error() is .None
+    assert b4.to_str() == "head:"
+
+    let rb = try {
+        b4.with_rollback { inner =>
+            inner.render(Html.raw_trusted("<b>drop</b>"))
+            inner.render(attr("id", "1"))
+            fail InterpTestError.Abort
+        }?
+    }
+    assert rb == .Err(.Abort)
+    assert b4.error() is .None
+    assert b4.to_str() == "head:"
+
+    b4.render(attr("id", "1"))
+    b4.render(UnclosedTextarea {})
+    assert b4.error() == .Some(.DisallowedHole("data"))
+    assert b4.finish().as_str() == "head:<textarea>inside</textarea>"
+
+    // Clearing inside Buffer.render propagates clear_epoch to enclosing element_with.
+    let b5 = Buffer.new()
+    let m5 = b5.mark()
+    b5.element_with("div", { _t => }) { inner =>
+        inner.render(ClearingRender {})
+    }
+    assert !b5.rollback(m5)
+    assert b5.error() == .Some(.InvalidTag("div"))
+    assert b5.finish().as_str() == "wiped\u{FFFD}!"
+
+    // Replacing mut Interpolator or mut Buffer inside Buffer.render discards swapped-in bytes.
+    let b6 = Buffer.new()
+    let m6 = b6.mark()
+    b6.element_with("div", { _t => }) { inner =>
+        inner.render(ReplaceInterpolator {})
+    }
+    assert !b6.rollback(m6)
+    assert b6.error() == .Some(.MalformedTemplate(0))
+    assert b6.finish().is_empty()
+
+    let b7 = Buffer.new()
+    let m7 = b7.mark()
+    b7.element_with("div", { _t => }) { inner =>
+        inner.text("prefix")
+        inner.render(ReplaceBuffer {})
+    }
+    assert !b7.rollback(m7)
+    assert b7.error() == .Some(.MalformedTemplate(0))
+    assert b7.finish().is_empty()
+}
+
+test "callback identity guards reject nested Buffer/Tag swaps, stolen scopes, and foreign marks" {
+    // Nested element_with replacement matching outer scope counters and exceeding prefix length.
+    let direct = begin(0, 16)
+    direct.lit("<p>")
+    direct.latch_error(.InvalidCss("old"))
+    direct.with_buffer { buf =>
+        buf.element_with("b", { _t => }) { inner =>
+            let other = Buffer.new()
+            other.element_with("em", { _t => }) { e => e.text("x") }
+            let _ = std.mem.replace(mut inner, move other)
+        }
+    }
+    assert (try direct.finish_strict()) == .Err(.InvalidCss("old"))
+
+    let direct_ok = begin(0, 16)
+    direct_ok.lit("<p>")
+    direct_ok.with_buffer { buf =>
+        buf.element_with("b", { _t => }) { inner =>
+            let other = Buffer.new()
+            other.element_with("em", { _t => }) { e => e.text("x") }
+            let _ = std.mem.replace(mut inner, move other)
+        }
+    }
+    assert direct_ok.finish().is_empty()
+
+    assert html"<p>prefix${NestedElementReplace {}}</p>".is_empty()
+    assert (try html.strict"<p>prefix${NestedElementReplace {}}</p>")
+        == .Err(.MalformedTemplate(9))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${NestedElementReplace {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+    assert (try html.strict"<p>${LatchThenReplaceBuffer {}}</p>") == .Err(.InvalidCss("mid"))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${LatchThenReplaceBuffer {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+    assert html"<p>${LatchThenReplaceInterp {}}</p>".is_empty()
+    assert (try html.strict"<p>${LatchThenReplaceInterp {}}</p>") == .Err(.InvalidCss("mid"))
+    assert (try html.strict"<a href=\"${"javascript:1"}\">${LatchThenReplaceInterp {}}</a>")
+        == .Err(.UnsafeUrl("javascript:1"))
+    assert (try html.strict"<p>${LatchThenReplaceInterpForged {}}</p>") == .Err(.InvalidCss("mid"))
+    assert (try html.strict"<p>${ReplaceInterpolatorForged {}}</p>")
+        == .Err(.MalformedTemplate(3))
+
+    // Nested Buffer replacement preserves errors latched between outer and inner scope entry,
+    // yields to an earlier outer error, discards forged errors, and discards post-clear errors in
+    // templates.
+    let mid_buf = begin(0, 16)
+    mid_buf.lit("<p>")
+    mid_buf.with_buffer { buf =>
+        buf.open("script", [])
+        buf.element_with("b", { _t => }) { inner =>
+            let other = Buffer.new()
+            other.open("frameset", [])
+            let _ = std.mem.replace(mut inner, move other)
+        }
+        buf.clear()
+        buf.open("plaintext", [])
+    }
+    assert (try mid_buf.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let mid_buf_outer = begin(0, 16)
+    mid_buf_outer.lit("<p>")
+    mid_buf_outer.latch_error(.InvalidCss("old"))
+    mid_buf_outer.with_buffer { buf =>
+        buf.open("script", [])
+        buf.element_with("b", { _t => }) { inner =>
+            let other = Buffer.new()
+            other.open("frameset", [])
+            let _ = std.mem.replace(mut inner, move other)
+        }
+    }
+    assert (try mid_buf_outer.finish_strict()) == .Err(.InvalidCss("old"))
+
+    // Three-level nesting, sibling second replacement, and element_with head error before replace.
+    let deep_buf = begin(0, 16)
+    deep_buf.lit("<p>")
+    deep_buf.with_buffer { buf =>
+        buf.element_with("div", { _t => }) { d =>
+            d.open("style", [])
+            d.element_with("b", { _t => }) { inner =>
+                let _ = std.mem.replace(mut inner, Buffer.new())
+            }
+            d.element_with("i", { _t => }) { inner2 =>
+                let other = Buffer.new()
+                other.open("frameset", [])
+                let _ = std.mem.replace(mut inner2, move other)
+            }
+        }
+    }
+    assert (try deep_buf.finish_strict()) == .Err(.InvalidTag("style"))
+
+    let head_err_buf = Buffer.new()
+    head_err_buf.element_with("div", { t => t.attr("onclick", "x") }) { inner =>
+        let other = Buffer.new()
+        other.open("frameset", [])
+        let _ = std.mem.replace(mut inner, move other)
+    }
+    assert head_err_buf.error() == .Some(.InvalidAttr("onclick"))
+    assert head_err_buf.finish().is_empty()
+
+    let head_err_outer = Buffer.new()
+    head_err_outer.open("style", [])
+    head_err_outer.element_with("div", { t => t.attr("onclick", "x") }) { inner =>
+        let _ = std.mem.replace(mut inner, Buffer.new())
+    }
+    assert head_err_outer.error() == .Some(.InvalidTag("style"))
+
+    let tag_mid = begin(0, 16)
+    tag_mid.lit("<p>")
+    tag_mid.with_buffer { buf =>
+        buf.open("script", [])
+        buf.element_with("b", { t =>
+            let other = Buffer.new()
+            other.void_element_with("img") { t2 => std.mem.swap(mut t, mut t2) }
+        }) { _inner => }
+    }
+    assert (try tag_mid.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let clear_then_rep = begin(0, 16)
+    clear_then_rep.lit("<p>")
+    clear_then_rep.with_buffer { buf =>
+        buf.clear()
+        buf.open("script", [])
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try clear_then_rep.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // Buffer.render inside element_with preserves mid-scope errors across nested replacement.
+    let br_mid = Buffer.new()
+    br_mid.element_with("div", { _t => }) { inner =>
+        inner.render(LatchThenReplaceInterp {})
+    }
+    assert br_mid.error() == .Some(.InvalidCss("mid"))
+    assert br_mid.finish().is_empty()
+
+    let br_before = Buffer.new()
+    br_before.element_with("div", { _t => }) { inner =>
+        inner.open("script", [])
+        inner.render(LatchThenReplaceInterp {})
+    }
+    assert br_before.error() == .Some(.InvalidTag("script"))
+    assert br_before.finish().is_empty()
+
+    let br_outer = Buffer.new()
+    br_outer.open("style", [])
+    br_outer.element_with("div", { _t => }) { inner =>
+        inner.open("script", [])
+        inner.render(LatchThenReplaceBuffer {})
+    }
+    assert br_outer.error() == .Some(.InvalidTag("style"))
+    assert br_outer.finish().is_empty()
+
+    // Foreign buffer carrying its own validated replacement record still cannot forge an error.
+    let forged_rep = begin(0, 16)
+    forged_rep.lit("<p>")
+    forged_rep.with_buffer { buf =>
+        let other = Buffer.new()
+        other.with_rollback { o1 =>
+            o1.open("frameset", [])
+            o1.element_with("b", { _t => }) { o2 =>
+                let _ = std.mem.replace(mut o2, Buffer.new())
+            }
+            std.mem.swap(mut buf, mut o1)
+        }
+    }
+    assert (try forged_rep.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // Failing with_rollback rolls back errors latched inside the failing body even on replace.
+    let rb_mid_fail = begin(0, 16)
+    rb_mid_fail.lit("<p>")
+    rb_mid_fail.with_buffer { buf =>
+        let _ = try {
+            buf.with_rollback { inner =>
+                inner.open("script", [])
+                inner.element_with("b", { _t => }) { i2 =>
+                    let _ = std.mem.replace(mut i2, Buffer.new())
+                }
+                fail InterpTestError.Abort
+            }?
+        }
+    }
+    assert (try rb_mid_fail.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // A pre-clear error restored by a failing with_rollback or element_with keeps its original
+    // clear epoch, so neither a later replacement nor template `.Cleared` discards it.
+    let rb_pre_rep = begin(0, 16)
+    rb_pre_rep.lit("<p>")
+    rb_pre_rep.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try rb_pre_rep.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let ew_pre_rep = begin(0, 16)
+    ew_pre_rep.lit("<p>")
+    ew_pre_rep.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.element_with("div", { _t => }) { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try ew_pre_rep.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let rb_pre_only = begin(0, 16)
+    rb_pre_only.lit("<p>")
+    rb_pre_only.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+    }
+    assert (try rb_pre_only.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let rb_pre_empty = begin(0, 16)
+    rb_pre_empty.lit("<p>")
+    rb_pre_empty.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.text("after")
+    }
+    assert rb_pre_empty.finish().is_empty()
+
+    let rb_pre_render = begin(0, 16)
+    rb_pre_render.lit("<p>")
+    rb_pre_render.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.render(LatchThenReplaceBuffer {})
+    }
+    assert (try rb_pre_render.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let rb_pre_tag = begin(0, 16)
+    rb_pre_tag.lit("<p>")
+    rb_pre_tag.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.void_element_with("img") { t =>
+            let other = Buffer.new()
+            other.void_element_with("br") { t2 => std.mem.swap(mut t, mut t2) }
+        }
+    }
+    assert (try rb_pre_tag.finish_strict()) == .Err(.InvalidTag("script"))
+
+    // An error latched *after* a failing clearing rollback is still discarded as post-clear.
+    let rb_post_rep = begin(0, 16)
+    rb_post_rep.lit("<p>")
+    rb_post_rep.with_buffer { buf =>
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.open("script", [])
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try rb_post_rep.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    let rb_post_only = begin(0, 16)
+    rb_post_only.lit("<p>")
+    rb_post_only.with_buffer { buf =>
+        let _ = try {
+            buf.with_rollback { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+        buf.open("script", [])
+    }
+    assert (try rb_post_only.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    let ew_pre_only = begin(0, 16)
+    ew_pre_only.lit("<p>")
+    ew_pre_only.with_buffer { buf =>
+        buf.open("script", [])
+        let _ = try {
+            buf.element_with("div", { _t => }) { r =>
+                r.clear()
+                fail InterpTestError.Abort
+            }?
+        }
+    }
+    assert (try ew_pre_only.finish_strict()) == .Err(.InvalidTag("script"))
+
+    // An un-rolled-back clear inside template with_buffer clears errors latched earlier in `f`.
+    let raw_clear = begin(0, 16)
+    raw_clear.lit("<p>")
+    raw_clear.with_buffer { buf =>
+        buf.open("script", [])
+        buf.clear()
+    }
+    assert (try raw_clear.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // Inside Buffer.render, a clear rolled back by a failing with_rollback keeps held prior errors
+    // (and their pre-clear epoch), while an un-rolled-back clear still drops them.
+    let br_fc = Buffer.new()
+    br_fc.text("hi")
+    br_fc.open("script", [])
+    br_fc.render(ErrorThenFailClear {})
+    assert br_fc.error() == .Some(.InvalidTag("script"))
+    assert br_fc.finish().is_empty()
+
+    let br_fc_mid = Buffer.new()
+    br_fc_mid.render(LatchThenFailClear {})
+    assert br_fc_mid.error() == .Some(.InvalidCss("mid"))
+
+    let br_fc_outer = Buffer.new()
+    br_fc_outer.open("script", [])
+    br_fc_outer.render(LatchThenFailClear {})
+    assert br_fc_outer.error() == .Some(.InvalidTag("script"))
+
+    let br_fc_committed = Buffer.new()
+    br_fc_committed.open("script", [])
+    br_fc_committed.render(ClearThenFailClear {})
+    assert br_fc_committed.error() == .None
+
+    let tpl_br_fc = begin(0, 16)
+    tpl_br_fc.lit("<p>")
+    tpl_br_fc.with_buffer { buf =>
+        buf.open("script", [])
+        buf.render(ErrorThenFailClear {})
+    }
+    assert (try tpl_br_fc.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let tpl_br_fc_rep = begin(0, 16)
+    tpl_br_fc_rep.lit("<p>")
+    tpl_br_fc_rep.with_buffer { buf =>
+        buf.open("script", [])
+        buf.render(ErrorThenFailClear {})
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try tpl_br_fc_rep.finish_strict()) == .Err(.InvalidTag("script"))
+
+    let tpl_br_fc_inner = begin(0, 16)
+    tpl_br_fc_inner.lit("<p>")
+    tpl_br_fc_inner.with_buffer { buf =>
+        buf.render(ErrorThenFailClear {})
+    }
+    assert (try tpl_br_fc_inner.finish_strict()) == .Err(.InvalidTag("style"))
+
+    // Slice and Vec elements each run through `Interpolator.val`, preserving earlier errors.
+    let pair = [LatchOrReplace.Latch, .Replace]
+    assert (try html.strict"<p>${pair[0..2]}</p>") == .Err(.InvalidCss("mid"))
+    let pair_vec: Vec<LatchOrReplace> = Vec.new()
+    pair_vec.push(.Latch)
+    pair_vec.push(.Replace)
+    assert (try html.strict"<p>$pair_vec</p>") == .Err(.InvalidCss("mid"))
+
+    // A committed clear before a later nested replacement suppresses obsolete saved errors
+    // (matching separate calls), while direct replacement, failing rollback, post-replacement
+    // clear, and template errors latched before with_buffer keep their prior behavior.
+    let grp_br = Buffer.new()
+    grp_br.open("script", [])
+    grp_br.render(ClearThenLatchAndReplace {})
+    let sep_br = Buffer.new()
+    sep_br.open("script", [])
+    sep_br.render(ClearingRender {})
+    sep_br.render(LatchThenReplaceBuffer {})
+    assert grp_br.error() == .Some(.InvalidCss("mid"))
+    assert sep_br.error() == .Some(.InvalidCss("mid"))
+    assert grp_br.finish().is_empty()
+
+    let grp_bri = Buffer.new()
+    grp_bri.open("script", [])
+    grp_bri.render(ClearThenReplaceInterp {})
+    let sep_bri = Buffer.new()
+    sep_bri.open("script", [])
+    sep_bri.render(ClearingRender {})
+    sep_bri.render(ReplaceInterpolator {})
+    assert grp_bri.error() == .Some(.MalformedTemplate(0))
+    assert sep_bri.error() == .Some(.MalformedTemplate(0))
+
+    let grp_direct_i = Buffer.new()
+    grp_direct_i.open("script", [])
+    grp_direct_i.render(ClearThenDirectReplaceInterp {})
+    assert grp_direct_i.error() == .Some(.InvalidTag("script"))
+
+    let grp_wb_nested = Buffer.new()
+    grp_wb_nested.open("script", [])
+    grp_wb_nested.render(LatchClearNestedReplace {})
+    assert grp_wb_nested.error() == .Some(.InvalidTag("style"))
+
+    let grp_wb_fail = Buffer.new()
+    grp_wb_fail.open("script", [])
+    grp_wb_fail.render(FailClearNestedReplace {})
+    assert grp_wb_fail.error() == .Some(.InvalidTag("script"))
+
+    let grp_ew_br = Buffer.new()
+    grp_ew_br.open("script", [])
+    grp_ew_br.element_with("div", { _t => }) { d =>
+        d.render(ClearThenLatchAndReplace {})
+    }
+    let sep_ew_br = Buffer.new()
+    sep_ew_br.open("script", [])
+    sep_ew_br.element_with("div", { _t => }) { d =>
+        d.render(ClearingRender {})
+        d.render(LatchThenReplaceBuffer {})
+    }
+    assert grp_ew_br.error() == .Some(.InvalidCss("mid"))
+    assert sep_ew_br.error() == .Some(.InvalidCss("mid"))
+
+    let grp_rb = Buffer.new()
+    grp_rb.open("script", [])
+    grp_rb.with_rollback { r =>
+        r.clear()
+        r.open("style", [])
+        r.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    let sep_rb = Buffer.new()
+    sep_rb.open("script", [])
+    sep_rb.clear()
+    sep_rb.open("style", [])
+    sep_rb.element_with("b", { _t => }) { inner =>
+        let _ = std.mem.replace(mut inner, Buffer.new())
+    }
+    assert grp_rb.error() == .Some(.InvalidTag("style"))
+    assert sep_rb.error() == .Some(.InvalidTag("style"))
+
+    let grp_rb_empty = Buffer.new()
+    grp_rb_empty.open("script", [])
+    grp_rb_empty.with_rollback { r =>
+        r.clear()
+        r.void_element_with("img") { t =>
+            let other = Buffer.new()
+            other.void_element_with("br") { t2 => std.mem.swap(mut t, mut t2) }
+        }
+    }
+    assert grp_rb_empty.error() == .Some(.MalformedTemplate(0))
+
+    let grp_head_clr = Buffer.new()
+    grp_head_clr.element_with("div", { t => t.attr("onclick", "x") }) { d =>
+        d.clear()
+        d.open("style", [])
+        d.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert grp_head_clr.error() == .Some(.InvalidTag("style"))
+
+    let grp_rb_direct = Buffer.new()
+    grp_rb_direct.open("script", [])
+    grp_rb_direct.with_rollback { r =>
+        r.clear()
+        let _ = std.mem.replace(mut r, Buffer.new())
+    }
+    assert grp_rb_direct.error() == .Some(.InvalidTag("script"))
+
+    let grp_rb_fail = Buffer.new()
+    grp_rb_fail.open("script", [])
+    let _ = try {
+        grp_rb_fail.with_rollback { r =>
+            r.clear()
+            r.open("style", [])
+            r.element_with("b", { _t => }) { inner =>
+                let _ = std.mem.replace(mut inner, Buffer.new())
+            }
+            fail InterpTestError.Abort
+        }?
+    }
+    assert grp_rb_fail.error() == .Some(.InvalidTag("script"))
+
+    let grp_clr_then_fail = Buffer.new()
+    grp_clr_then_fail.open("script", [])
+    grp_clr_then_fail.with_rollback { r =>
+        r.clear()
+        let _ = try {
+            r.with_rollback { i =>
+                i.open("style", [])
+                i.element_with("b", { _t => }) { inner =>
+                    let _ = std.mem.replace(mut inner, Buffer.new())
+                }
+                fail InterpTestError.Abort
+            }?
+        }
+    }
+    assert grp_clr_then_fail.error() == .Some(.MalformedTemplate(0))
+
+    let grp_rep_then_clr = Buffer.new()
+    grp_rep_then_clr.open("script", [])
+    grp_rep_then_clr.with_rollback { r =>
+        r.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+        r.clear()
+        r.open("style", [])
+        r.element_with("i", { _t => }) { inner2 =>
+            let _ = std.mem.replace(mut inner2, Buffer.new())
+        }
+    }
+    assert grp_rep_then_clr.error() == .Some(.InvalidTag("script"))
+
+    let tpl_old_clr_rep = begin(0, 16)
+    tpl_old_clr_rep.lit("<p>")
+    tpl_old_clr_rep.latch_error(.InvalidCss("old"))
+    tpl_old_clr_rep.with_buffer { buf =>
+        buf.clear()
+        buf.open("script", [])
+        buf.element_with("b", { _t => }) { inner =>
+            let _ = std.mem.replace(mut inner, Buffer.new())
+        }
+    }
+    assert (try tpl_old_clr_rep.finish_strict()) == .Err(.InvalidCss("old"))
+
+    let tpl_grp_clr = begin(0, 16)
+    tpl_grp_clr.lit("<p>")
+    tpl_grp_clr.with_buffer { buf =>
+        buf.open("script", [])
+        buf.render(ClearThenLatchAndReplace {})
+    }
+    let tpl_sep_clr = begin(0, 16)
+    tpl_sep_clr.lit("<p>")
+    tpl_sep_clr.with_buffer { buf =>
+        buf.open("script", [])
+        buf.render(ClearingRender {})
+        buf.render(LatchThenReplaceBuffer {})
+    }
+    assert (try tpl_grp_clr.finish_strict()) == .Err(.MalformedTemplate(3))
+    assert (try tpl_sep_clr.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    let tpl_rb_clr = begin(0, 16)
+    tpl_rb_clr.lit("<p>")
+    tpl_rb_clr.with_buffer { buf =>
+        buf.open("script", [])
+        buf.with_rollback { r =>
+            r.clear()
+            r.open("style", [])
+            r.element_with("b", { _t => }) { inner =>
+                let _ = std.mem.replace(mut inner, Buffer.new())
+            }
+        }
+    }
+    assert (try tpl_rb_clr.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // Swapping two active scoped buffers with identical scope_id == 1 fails closed on both.
+    let swapped = begin(0, 16)
+    swapped.lit("<p>")
+    swapped.latch_error(.InvalidCss("old"))
+    let other_after_err: Option<Error> = .None
+    let other_after_empty = false
+    swapped.with_buffer { buf =>
+        let other = Buffer.new()
+        other.text("<em>x</em>")
+        other.with_rollback { o2 =>
+            std.mem.swap(mut buf, mut o2)
+        }
+        other_after_err = other.error()
+        other_after_empty = other.finish().is_empty()
+    }
+    assert other_after_err == .Some(.MalformedTemplate(0))
+    assert other_after_empty
+    assert (try swapped.finish_strict()) == .Err(.InvalidCss("old"))
+
+    // Replacing inside with_rollback and then failing still propagates replacement outward.
+    let rb_rep = begin(0, 16)
+    rb_rep.lit("<p>")
+    rb_rep.with_buffer { buf =>
+        let res = try {
+            buf.with_rollback { inner =>
+                let other = Buffer.new()
+                other.text("<em>x</em>")
+                let _ = std.mem.replace(mut inner, move other)
+                fail InterpTestError.Abort
+            }?
+        }
+        assert res == .Err(.Abort)
+    }
+    assert (try rb_rep.finish_strict()) == .Err(.MalformedTemplate(3))
+
+    // Stealing the inner Buffer from element_with and swapping it back into with_buffer fails.
+    let steal = begin(0, 16)
+    steal.lit("<p>")
+    steal.latch_error(.InvalidCss("old"))
+    steal.with_buffer { buf =>
+        let stolen: Option<Buffer> = .None
+        buf.element_with("b", { _t => }) { inner =>
+            stolen = .Some(std.mem.replace(mut inner, Buffer.new()))
+        }
+        if stolen is .Some(s) {
+            let _ = std.mem.replace(mut buf, move s)
+        }
+    }
+    assert (try steal.finish_strict()) == .Err(.InvalidCss("old"))
+
+    // Swapping mut Tag across element_with and void_element_with skips body and fails closed.
+    let tag_swap = begin(0, 16)
+    tag_swap.lit("<p>")
+    tag_swap.latch_error(.InvalidCss("old"))
+    let body_ran = false
+    let void_err: Option<Error> = .None
+    let void_empty = false
+    tag_swap.with_buffer { buf =>
+        buf.element_with("b", { t =>
+            let other = Buffer.new()
+            other.void_element_with("img") { t2 =>
+                std.mem.swap(mut t, mut t2)
+            }
+            void_err = other.error()
+            void_empty = other.finish().is_empty()
+        }) { _inner =>
+            body_ran = true
+        }
+    }
+    assert !body_ran
+    assert void_err == .Some(.MalformedTemplate(0))
+    assert void_empty
+    assert (try tag_swap.finish_strict()) == .Err(.InvalidCss("old"))
+
+    // Standalone Buffer.element_with and with_rollback discard swapped-in errors and keep prior.
+    let sb = Buffer.new()
+    sb.text("head")
+    let sm = sb.mark()
+    sb.open("style", [])
+    sb.element_with("b", { _t => }) { inner =>
+        let other = Buffer.new()
+        other.open("script", [])
+        other.text("forged")
+        let _ = std.mem.replace(mut inner, move other)
+    }
+    assert !sb.rollback(sm)
+    assert sb.error() == .Some(.InvalidTag("style"))
+    assert sb.finish().is_empty()
+
+    // Buffer.Mark from another Buffer is rejected at top level and inside with_buffer.
+    let foreign = Buffer.new()
+    let fm_top = foreign.mark()
+    let fm_scoped = fm_top
+    foreign.with_rollback { f2 => fm_scoped = f2.mark() }
+    let target = Buffer.new()
+    target.text("keep")
+    assert !target.rollback(fm_top)
+    assert target.to_str() == "keep"
+    let tmpl_mark = begin(0, 16)
+    tmpl_mark.lit("<p>")
+    tmpl_mark.with_buffer { buf =>
+        assert !buf.rollback(fm_scoped)
+        buf.text("ok")
+    }
+    assert tmpl_mark.finish_strict()?.as_str() == "<p>ok"
+
+    // Prior errors are held outside with_buffer/val without cloning (even for heap-owned >23 B).
+    let long_bad = "javascript:"
+    long_bad.push("alert-payload-much-longer-than-twenty-three-bytes-0123456789")
+    let long_s = "a & b with more than twenty-three bytes "
+    let b_err = Buffer.with_capacity(256)
+    assert !b_err.attr("href", long_bad)
+    buffer_render_prior_error_no_alloc(mut b_err, long_s, 42)
+    assert b_err.error() == .Some(.UnsafeUrl(long_bad.clone()))
+    assert b_err.to_str() == "a &amp; b with more than twenty-three bytes 42true"
+
+    // Non-replaced Buffer.clear inside Buffer.render still clears the prior latched error.
+    b_err.render(ClearingRender {})
+    assert b_err.error() is .None
+    assert b_err.finish().as_str() == "wiped\u{FFFD}!"
+
+    let ip_err = begin(0, 256)
+    ip_err.latch_error(.UnsafeUrl(long_bad.clone()))
+    interp_val_prior_error_no_alloc(mut ip_err, "ok")
+    let seen_before: Option<Error> = .Some(.InvalidTag("unset"))
+    let seen_after: Option<Error> = .None
+    ip_err.with_buffer { buf =>
+        seen_before = buf.error()
+        buf.open("script", [])
+        seen_after = buf.error()
+    }
+    assert seen_before is .None
+    assert seen_after == .Some(.InvalidTag("script"))
+    assert (try ip_err.finish_strict()) == .Err(.UnsafeUrl(long_bad))
+}

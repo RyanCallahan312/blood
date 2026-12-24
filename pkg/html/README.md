@@ -1,7 +1,8 @@
 # html
 
 WHATWG HTML character reference decoding, sealed `Html`, `Css`, `Js`, and `Url` types, `Srcset`,
-`Css.Value`, `Style`, `Attr` and `Attrs`, `Buffer` and `Tag` builders, small combinators,
+`Css.Value`, `Style`, `Attr` and `Attrs`, context-aware `html"..."` and `html.strict"..."` string
+interpolators (`Interpolator`, `Render`, `Json`), `Buffer` and `Tag` builders, small combinators,
 attribute-name validation, and context-aware escapers for HTML text, attributes, JavaScript, CSS,
 and URLs. Pure Blood (`caps: []`), no FFI, no C, and no I/O.
 
@@ -10,12 +11,9 @@ let title = html.decode_entities("Tom &amp; Jerry &notit; &#x20AC; &#128; &#0000
 let href = html.Url.parse("/search?q=a%20%26%20b&page=2")?
 let style = html.Style.new().set("color", html.Css.Value.hex("#1a2b3c")?)
 let attrs = html.Attrs.new().class("btn").style(style).url("href", href)
-let page = html.build { b =>
-    b.doctype()
-    b.element_with("a", { t => t.attrs(attrs) }) { b =>
-        b.text(title)
-    }
-}
+let page = html.strict"""
+    <!DOCTYPE html><a $attrs>$title</a>
+    """?
 let _ = page.as_str()
 ```
 
@@ -46,9 +44,10 @@ let _ = page.as_str()
 or already-escaped values.
 
 - `Html` also provides `Html.empty()` (zero allocations), `Html.concat(parts)`, and `std.Default`.
-- `Js` wraps trusted inline script source for `Buffer.script`.
-- `Error` (`@derive(Eq, Show)`) has `UnsafeUrl { value }`, `InvalidTag { tag }`,
-  `InvalidAttr { name }`, `InvalidCss { value }`, and `InvalidMediaType { value }`.
+- `Js` wraps trusted inline script source for `Buffer.script` and `html"..."`.
+- `Error` (`@derive(Eq, Show)`) has `UnsafeUrl { value }`, `DisallowedHole { context }`,
+  `InvalidTag { tag }`, `InvalidAttr { name }`, `InvalidCss { value }`,
+  `InvalidMediaType { value }`, and `MalformedTemplate { at }`.
 
 ## URLs and `Srcset`
 
@@ -118,6 +117,153 @@ values containing ASCII whitespace).
   `srcset`/`imagesrcset`; `srcdoc` entity-escapes `Html`; `raw_trusted` bypasses policy while still
   requiring `is_valid_attr_name` and HTML-attribute-escaping the value.
 
+## Templates (`html"..."`, `html.strict"..."`, `Render`, `Json`)
+
+`html.begin` (`@interpolator`) backs `html"..."` and `html"""..."""` via `Interpolator` (`lit`,
+`val`, `finish`, `finish_strict`, `text`, `html`, `latch_error`, `with_buffer`). `html.strict.begin`
+in `namespace html.strict` (`strict.blood`) backs `html.strict"..."?` and `html.strict"""..."""?`
+via `html.strict.Interpolator`, delegating to `html.begin` and `Interpolator.finish_strict`.
+`html"..."` is infallible and fails closed: rejected URLs become `about:invalid`, disallowed holes
+emit nothing (`x-invalid` in tag/attribute names; `""` for an empty unquoted attribute value), and
+malformed templates or incomplete tracked constructs return `Html.empty()` (ordinary HTML elements
+such as `<p>` do not require matching end tags). `html.strict"..."?` surfaces the first latched
+`Error`. Empty templates (`html""`, `html.strict""`) perform zero heap allocations; initial
+capacity hints are clamped. Static literals allow normal HTML comments (including MSO conditional
+comments), `<!DOCTYPE>`, and inline `<svg>`/`<math>`. Raw NUL (`0x00`) becomes literal `U+FFFD` in
+static text (including static unquoted attributes), data, RCDATA, quoted attributes, and raw
+blocks; interpolated values emit `&#65533;` in unquoted attributes, `\00fffd ` in CSS strings, and
+`\ufffd` in JS strings; dynamic URL attributes keep raw NUL from interpolated text until
+`Url.parse` trims leading/trailing or rejects embedded NUL.
+
+- `Render` (`fn render_into(v: Self, mut b: Interpolator)`) is pure and implemented for `()`, `str`,
+  `bool`, `u8`..`u64`, `i8`..`i64`, `f32` (shortest decimal without trailing `.0`, sharing
+  `push_f32_shortest_compact` with `css.blood`), `f64` (matching `Buffer.f64`), `Html`, `Css`,
+  `Css.Value`, `Style`, `Js`, `Url`, `Srcset`, `Attr`, `Attrs`, `Json<T>` (`T: std.Json`, via
+  `html.json(move value)`), `Option<T>`, `Vec<T>`, and `[T]` (`T: Render`). For borrowed
+  `view str` values in template holes, pass `slice.to_owned()` (or call `Interpolator.text(slice)`
+  inside `render_into`); for fixed-size arrays `[T; N]`, pass a slice `arr[0..N]`. Calling
+  `Interpolator.lit` inside `render_into` is refused with `DisallowedHole("literal")`. `Vec<T>` and
+  `[T]` dispatch each element through `Interpolator.val`, and every `Interpolator.val` and write
+  call runs the same context preflight as an outer hole (so nested empty values such as `()` or
+  `Option.None` are also refused in disallowed sub-lexer states). Replacing `mut b` inside
+  `render_into` (for example via `std.mem.replace`) discards swapped-in output and any forged error,
+  preserves the earliest trusted error still latched when the first replacing callback began, and
+  marks `b` malformed (`MalformedTemplate`).
+- `Interpolator.with_buffer` runs `f: (mut Buffer) -> ()` in a nested mark scope only in data
+  context (inheriting `Buffer`'s subtree guards and closing any unpaired text-only element opened
+  via `Buffer.open` with `InvalidTag`). Both `Interpolator.val` and `Interpolator.with_buffer` move
+  any prior latched error outside the callback without cloning, so `Buffer.error` inside `f` reports
+  only errors latched during `f`; the earlier error is restored on return (except inside
+  `Buffer.render` when an un-rolled-back `Buffer.clear` committed before return or before a later
+  nested replacement; directly replacing a callback's `mut` builder still restores the error from
+  before that callback). Calling `Buffer.clear` inside a template marks it malformed, restoring any
+  error latched before `with_buffer` (or, if none, keeping a pre-`clear` error from `f` restored by
+  a failing `with_rollback` or `element_with`; an un-rolled-back `clear` clears errors latched
+  earlier in `f`), discarding errors latched after `clear`, and otherwise latching
+  `MalformedTemplate`. `Buffer`, `Tag`, `Interpolator`, and `html.strict.Interpolator` are
+  non-cloneable and track a lazily minted runtime-root-unique ID (`std.sync.next_unique_id` inside
+  `std.sync.Atomic<u64>`, unique until 64-bit wraparound; marks, holes, and scoped callbacks are
+  runtime-only). Replacing a callback's `mut Interpolator`, `mut Buffer`, or `mut Tag` (including
+  inside nested `element_with`, `void_element_with`, or `with_rollback`) is checked at every scope
+  exit before restoring counters: it discards swapped-in bytes and forged errors (the moved-out
+  prefix cannot be regrown, matching `Buffer.clear`), rotates the `Buffer` ID so enclosing scopes
+  also observe the replacement, preserves the earliest trusted error still latched when the first
+  replacing callback began (not resurrecting errors erased by a committed `clear` before a nested
+  replacement in `Buffer` scopes or `Buffer.render`, while in templates restoring any error latched
+  before `with_buffer` and discarding post-`clear` errors from `f`, restoring the pre-callback
+  error on direct replacement, and restoring the pre-call error on a failing
+  `with_rollback`/`element_with` body), and otherwise
+  latches `MalformedTemplate`.
+
+| Context | `str`/num/`bool` | `Html` | `Url`/`Srcset` | CSS types | `Js`/`Json` | `Attr`/`Attrs` |
+| --- | --- | --- | --- | --- | --- | --- |
+| Data | text-esc | raw (HTML) | text-esc | text-esc | text-esc | no |
+| RCDATA/RAWTEXT | text-esc | text-esc | text-esc | text-esc | text-esc | no |
+| Attr list (`<div $a>`) | no | no | no | no | no | emit |
+| Quoted plain attr | attr-esc | attr-esc | attr-esc | attr-esc | `Json` only | no |
+| Unquoted plain attr | unq-esc | no | unq-esc | no | no | no |
+| URL attr / `ping` | `Url.parse` | no | `Url` only | no | no | no |
+| `srcset` (whole, 1) | no | no | `Srcset` only | no | no | no |
+| `srcdoc` (whole) | 2x esc | attr-esc | no | no | no | no |
+| `style` attr (code) | no | no | no | attr-esc | no | no |
+| `<style>` | quoted str | no | no | code only | no | no |
+| `<script>` | quoted str | no | no | no | code only | no |
+| JS-expr attr | no | no | no | no | `Js` only | no |
+| Name, `on*`, comment, CDATA, end | no | no | no | no | no | no |
+
+Here "CSS types" means `Css`, `Style`, and `Css.Value`; `no` latches `DisallowedHole`; `attr-esc`
+(and `Js`/`Url`/`Srcset` in attribute values; `Json` is quoted-only) uses unquoted escaping when
+the attribute is unquoted; `raw (HTML)` means unrestricted HTML only; `srcset (whole, 1)` covers
+`srcset` and `imagesrcset` and accepts at most one sealed `Srcset` with no static bytes;
+`srcdoc (whole)` forbids mixing static bytes with holes; `quoted str` excludes CSS `url(...)` and
+pending escapes, and includes JS template text outside `${...}`; and the last row covers tag names,
+attribute names, `on*`, comments/declarations, CDATA, and end tags (rejected even for `()` and
+`Option.None`).
+
+- **Attributes and trust boundaries:** `Interpolator` shares `attr.blood`'s attribute classification
+  and `AttrFilter`. Dynamic URL attributes decode character references (`DecodeContext.Attribute`)
+  across the full value and run `Url.parse` (per ASCII-whitespace token for `ping`), catching split
+  or entity-encoded schemes; a sole sealed `Url` hole passes through (`data:`, `cid:`,
+  `about:invalid`; `ping` still rejects ASCII whitespace). `srcset`/`imagesrcset` reject mixing
+  static bytes with holes or concatenating multiple `Srcset` holes (clearing the value), and
+  `srcdoc` rejects mixing static bytes with holes (clearing the value). `Attr`/`Attrs` spreads
+  insert separating spaces only when needed, propagate latched `Attr`/`Attrs` errors, and strip
+  `src`, `href`, `xlink:href`, and `type` on `<script>` (latching `InvalidAttr`). By contrast, a
+  direct `<script src="$url">` (or `href`/`xlink:href` on foreign `<script>`) is checked only as a
+  URL attribute and therefore permits scheme-allowed external origins such as `https:`; origin
+  allowlisting (including `<base>`) and `<meta http-equiv="refresh">` content validation are outside
+  this attribute matrix. `=` immediately in attribute-list position and static `"`, `'`, `<`, `=`,
+  or `` ` `` in unquoted attribute values fail as `MalformedTemplate`.
+- **Raw text and sub-lexers:** HTML `<style>`, `<script>`, and `TEXT_ONLY_TAGS` (`buffer.blood`)
+  neutralize closing tags (and `<!--` in `<script>`) across hole and chunk edges (`<\2f `, `<\/`,
+  `<\!--`, `&lt;`). HTML `<script>` tracks WHATWG script-data escaped/double-escaped states and
+  refuses holes inside them (marking the template malformed). Separate conservative sub-lexers live
+  in `interpolator/css.blood` and `interpolator/js.blood`. The CSS lexer recognizes `<!--` as a
+  standalone CDO token boundary (so `<!--url(...)` still enters `url(...)`), refuses holes in
+  comments, pending escapes (including 1-6 digit hex escapes and their optional single whitespace
+  terminator), and `url(...)` through its closing `)` (treating `#url`/`@url` as non-function
+  tokens), and fails closed on unescaped string newlines, escaped or non-ASCII/NUL function names,
+  and non-whitespace tokens between a quoted `url("...")` string and `)`. The JS lexer avoids
+  keyword tables and guessed token boundaries: it treats bare `/` as a regex only at script start,
+  after a proven division `/`, or after `( [ { , ; : ? = ! ~ & | ^ * % < >`, and as division only on
+  the same line after a closed string/template/regex literal, `]`, or plain ASCII decimal digits not
+  continuing an identifier or non-ASCII byte. A line terminator invalidates a previously proven
+  division goal (turning `Div` into `Ambiguous`, while a `Regex` goal such as after `=` stays
+  `Regex`). The lexer stays `Ambiguous` for the rest of the `<script>` on bare `/` after anything
+  else (including identifiers and keywords such as `a / b` or `return /.../`, `)`, `}`, `.`, `+`,
+  `-`, `#`, `@`, non-ASCII bytes, and a line terminator following a division goal), on `\` or
+  static raw NUL in code, `#!`, Annex B `<!--`, line-start `-->`, template `${`,
+  nested `[` in regex classes, and unescaped newlines in strings/regexes; it
+  also refuses holes in incomplete string/template escapes (`\`, `\r`, `\xHH`, `\uHHHH`, `\u{...}`,
+  and `\0`..`\7` digit runs). Inside `<svg>`/`<math>`, `<style>` and `<script>` are parsed in HTML5
+  Data state: `Css`/`Js` escape `<`, `>`, `&`, and NUL, literal HTML newlines (`CRLF` and bare `CR`
+  to `LF`, WHATWG §13.2.3.5) are normalized across chunk boundaries before decoding entities for
+  sub-lexing (shared with `style` attributes; outer holes and nested `Interpolator.val` or write
+  calls inside `render_into` right after a trailing literal `CR` are refused and taint the
+  sub-lexer), trailing `<` before a
+  hole becomes `&lt;`, open `&[A-Za-z0-9#]*`
+  suffixes are tracked incrementally across static segments and refuse following holes, and
+  non-closing tag starts fail
+  as `MalformedTemplate`. `Json<T>` in `<script>` uses `escape_js_value_into` (same `__proto__`
+  caveat as below).
+- **Foreign and restricted HTML:** the scanner tracks `<svg>`, `<math>`, `<select>`, and
+  `<template>` using `buffer.blood`'s constants (`RESTRICTED_HTML_TAGS`, `TEXT_ONLY_TAGS`,
+  `FOREIGN_BREAKOUT_TAGS`, `FONT_BREAKOUT_ATTRS`, `FOREIGN_BLOCKED_TAGS`, and `INTEGRATION_*`).
+  Unclassified `Html` is refused inside those subtrees with `InvalidTag("html")` (matching
+  `Buffer.html`; use `with_buffer` for dynamic `<option>` or SVG children). SVG `<title>`, `<desc>`,
+  `<foreignObject>`, MathML text integration points, and HTML-encoded `annotation-xml` (first
+  `encoding` wins, including entities, dynamic values, and spread `Attr`/`Attrs`) enforce
+  `Buffer`'s integration-point tag subset and exact top-of-stack end tags; unmatched foreign end
+  tags fail as `MalformedTemplate`. `FOREIGN_BREAKOUT_TAGS` pop the enclosing foreign run (`font`
+  only with `FONT_BREAKOUT_ATTRS`). `FOREIGN_BLOCKED_TAGS` allow static attributes and refuse all
+  dynamic attribute values and spreads. Inside `RESTRICTED_HTML_TAGS`, `svg`/`math` fail with
+  `InvalidTag`, `<style>`/`<script>` refuse all holes, and non-closing tag starts inside
+  `<style>`/`<script>`/`TEXT_ONLY_TAGS` fail as `MalformedTemplate`. `<plaintext>` fails as
+  `MalformedTemplate`, `<frameset>` fails with `InvalidTag`, and incomplete tag syntax (such as
+  `<div` or an unclosed attribute), unclosed comments/CDATA, unclosed raw/text-only elements, or
+  unclosed tracked subtrees fail as `MalformedTemplate` on finish (ordinary HTML elements such as
+  `<p>` are not tracked).
+
 ## `Buffer`, `Tag`, and combinators
 
 `Buffer` builds an HTML document in one doubling buffer with conservative HTML/SVG/MathML context
@@ -130,16 +276,22 @@ copying valid UTF-8 again.
   prior marks), `len`, `is_empty`, `as_bytes() -> [u8]`, `to_str() -> str` (copies, matching
   `std.text.Builder.to_str` because `std.bytes.Bytes` cannot borrow a `view str`), `error`,
   `mark() -> Buffer.Mark` (opaque `Copy` checkpoint), `rollback(mark) -> bool` (restores byte
-  length, text-only guard, and clears errors latched after `mark`; rejects marks from another scope
-  or invalidated by `clear` or an earlier state-changing `rollback` that truncated bytes or cleared
-  a latched error in the same scope; `mark` must come from the same `Buffer`), and `with_rollback`
-  (nested mark scope; restores length, markup context, text-only state, and latched error on
-  failure, or leaves `b` empty in top-level HTML with the saved error if `body` called `clear`).
+  length, text-only guard, and clears errors latched after `mark`; rejects marks from another
+  `Buffer` until 64-bit ID wraparound, from another scope, or invalidated by `clear`, callback
+  replacement, or an earlier state-changing `rollback` that truncated bytes or cleared a latched
+  error in the same scope), and `with_rollback` (nested mark scope; restores length, markup context,
+  text-only state, and latched error on failure, or leaves `b` empty in top-level HTML with the
+  saved error if `body` called `clear`, or with the earliest trusted error still latched when the
+  first replacing callback began, or before `with_rollback` on direct replacement or failure, else
+  `MalformedTemplate(0)` if `body` replaced its `mut Buffer`).
 - Content: `doctype` (unrestricted HTML only), `raw_trusted`, `html` (assumes a balanced HTML
   fragment in unrestricted HTML; text-only escaping takes precedence and escapes `h` without
   latching an error, even inside `svg` -> `title` or other restricted subtrees; otherwise refused
   inside `<svg>`, `<math>`, `<select>`, and `<template>` subtrees with `InvalidTag("html")`),
-  `text`, `u64`, `i64`, `f64(n, decimals = .None)`, `js_string`, `js_value`, `css_string`, and
+  `render(value)` (renders any `Render` value straight into `b` in its current data or text-only
+  context, preserving latched errors and `Mark`/`with_rollback`, replacing emitted NUL with
+  `U+FFFD`), `text`, `u64`, `i64`, `f64(n, decimals = .None)`, `js_string`, `js_value`,
+  `css_string`, and
   `comment` (WHATWG §13.1.6: NUL to `U+FFFD`, breaks `<!--`, `-->`, `--!>`, leading `>`/`->`, and
   trailing `-`; refused inside text-only elements).
 - Elements and attributes: `open`, `close`, `element`, `void_element`, `element_with`, and
@@ -162,8 +314,9 @@ copying valid UTF-8 again.
   refused there. Foreign content refuses WHATWG §13.2.6.5 breakout start tags and SVG animation tags
   that can target URL/style attributes (`FOREIGN_BREAKOUT_TAGS` and `FOREIGN_BLOCKED_TAGS` in
   `buffer.blood`). `element_with` runs in a nested mark scope and rolls back its partial bytes,
-  context, text-only state, and latched error if `body` fails (same `clear` handling as
-  `with_rollback`). Outside integration points, HTML void helpers accept only `HTML_VOID_TAGS`
+  context, text-only state, and latched error if `body` fails (same `clear` and callback-replacement
+  handling as `with_rollback`; `void_element_with` likewise guards `mut Tag`). Outside integration
+  points, HTML void helpers accept only `HTML_VOID_TAGS`
   (WHATWG §13.1.2) plus empty `svg`/`math` roots (outside `select`/`template`); void helpers emit
   `/>` for foreign elements (including empty `svg`/`math` roots) and refuse text-only tags in all
   contexts. Where allowed (including SVG `title`), text-only elements (`TEXT_ONLY_TAGS` in
@@ -186,7 +339,9 @@ copying valid UTF-8 again.
   elements and anywhere inside `<svg>`, `<math>`, `<select>`, and `<template>` subtrees (including
   integration points). The three script helpers strip conflicting `src`, `href`, and `xlink:href`
   (plus `type` for `json_script`), latching `InvalidAttr`.
-- Combinators: `build`, `each`, `each_indexed`, `when`, `format_message` (escapes literal text,
+- Combinators: `build`, `each`, `each_indexed`, `join(xs, separator)` (renders `[T]` for
+  `T: Render` in data context with an `Html` separator, failing closed like `html"..."`), `when`,
+  `format_message` (escapes literal text,
   substitutes `{name}` from `slots`, keeps unknown/empty/unclosed placeholders literal-escaped),
   `comment`, and `format_f64` (delegates to `std.text.fmt_f64_fixed`, clamping `decimals` to 18).
 

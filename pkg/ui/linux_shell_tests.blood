@@ -4283,6 +4283,7 @@ int main(void) {
         assert ran.stderr.contains("no Vulkan graphics adapter")
     }
 }
+
 test "a Linux frame leaves out only the instances it cannot upload, and says so once" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

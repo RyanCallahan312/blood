@@ -1056,17 +1056,42 @@ priv fn guard_expr_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) ->
     }
 }
 
+/// Evaluate each 0-column deterministic component pair of a top-level row
+/// `=`/`IS` comparison in forward order without mutating `q`. Returns `false`
+/// once an eligible component evaluates to false or NULL.
+priv fn eval_row_cmp_const_parts(q: Query, t: TableRef, op: u8, set_id: u64, sql: SqlState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    let w = q.sets[set_id].width.to_u64()
+    let base = q.sets[set_id].probe_first.to_u64()
+    if w == 0 || w > std.u64.MAX / 2 || !expr_args_in_bounds(q.args.len(), base, w * 2) { return true }
+    let row = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql }
+    for j in 0..w {
+        let ae = q.args[base + j]
+        let be = q.args[base + w + j]
+        if ae.raw.to_u64() >= q.facts.len() || be.raw.to_u64() >= q.facts.len() { continue }
+        if expr_has_src_ge(q, t, ae, 0, 0) || expr_has_src_ge(q, t, be, 0, 0) { continue }
+        if expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0) ||
+            expr_has_param_or_sub_mode(q, ae, true, 0) || expr_has_param_or_sub_mode(q, be, true, 0) {
+            continue
+        }
+        tmp.clear()
+        let res = cmp_row_exprs(q, row, op, 1, base + j, base + w + j, mut tmp)?
+        if !(res is .Int(1)) { return false }
+    }
+    true
+}
+
 /// Evaluate each independently eligible component of a top-level row `=`/`IS` comparison in
-/// forward order. When `pass2` is `true`, evaluates only 0-column pure constants (ignoring
-/// `skipped_prior` and never mutating `q`). When `pass2` is `false`, evaluates components at
-/// prefix join level `lvl`, evaluating and pinning eligible nondeterministic components once.
-/// Returns `false` if any component evaluates to false or NULL.
+/// forward order. When `pass2` is `true`, delegates to `eval_row_cmp_const_parts` for 0-column
+/// pure constants (ignoring `skipped_prior` and never mutating `q`). When `pass2` is `false`,
+/// evaluates components at prefix join level `lvl`, evaluating and pinning eligible
+/// nondeterministic components once. Returns `false` if any component evaluates to false or NULL.
 priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, set_id: u64, lvl: u64, pass2: bool, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if pass2 { return eval_row_cmp_const_parts(q, t, op, set_id, tuple.sql, mut tmp)? }
     let w: u64 = q.sets[set_id].width.to_u64()
     let base: u64 = q.sets[set_id].probe_first.to_u64()
     if w == 0 { return true }
     if w > std.u64.MAX / 2 || !expr_args_in_bounds(q.args.len(), base, w * 2) {
-        if !pass2 { skipped_prior = true }
+        skipped_prior = true
         return true
     }
     let arg_cnt: u64 = w * 2
@@ -1077,18 +1102,7 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
         let ae: ExprId = q.args[base + j]
         let be: ExprId = q.args[base + w + j]
         if ae.raw.to_u64() >= q.facts.len() || be.raw.to_u64() >= q.facts.len() {
-            if !pass2 { skipped_prior = true }
-            continue
-        }
-        if pass2 {
-            if expr_has_src_ge(q, t, ae, lvl, 0) || expr_has_src_ge(q, t, be, lvl, 0) { continue }
-            if expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0) ||
-                expr_has_param_or_sub_mode(q, ae, true, 0) || expr_has_param_or_sub_mode(q, be, true, 0) {
-                continue
-            }
-            tmp.clear()
-            let res: Val = cmp_row_exprs(q, row, op, 1, base + j, base + w + j, mut tmp)?
-            if !(res is .Int(1)) { return false }
+            skipped_prior = true
             continue
         }
         if !pair_at_level(q, t, ae, be, lvl) { continue }
@@ -1190,71 +1204,98 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
 }
 
 @derive(Copy, Eq)
-priv enum ConstGuardPass { TvfScalar, Scalar, RowCmp }
+priv enum WhereConstGuard { Pass, EmptyRange, Rejected }
 
-/// Evaluate 0-column deterministic top-level `AND` conjuncts of `e` in forward
-/// order before scanning any row, matching SQLite `where.c` constant-term
-/// hoisting without allocating a scratch `Vec`. Returns `false` once a constant
-/// conjunct evaluates to false or NULL, and sets `saw_row_cmp` when a scalar
-/// pass skips a `RowListCmp` term for Pass 2.
-priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, pass: ConstGuardPass, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+priv fn is_plain_guard_alias(q: Query, e: ExprId, node: ExprNode) -> bool {
+    (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) == 0 &&
+        find_sub_by_target(q, e) is .None
+}
+
+/// Pass 1: evaluate 0-column deterministic top-level `AND` conjuncts of `e` in
+/// forward order before scanning any row, unwrapping non-subquery `.Alias`
+/// nodes without allocating a scratch `Vec`. Returns `false` once a constant
+/// conjunct evaluates to false or NULL, and sets `saw_row_cmp` when a top-level
+/// `=`/`IS` `RowListCmp` term (even one referencing columns in other
+/// components) is deferred to Pass 2.
+priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
     let node = q.exprs[e.raw]
     match node.kind {
         .And(a, b) => {
-            if !eval_const_guards_in(q, t, a, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)? { return false }
-            return eval_const_guards_in(q, t, b, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)?
+            if !eval_const_guards_in(q, t, a, sql, depth + 1, mut saw_row_cmp, mut tmp)? { return false }
+            return eval_const_guards_in(q, t, b, sql, depth + 1, mut saw_row_cmp, mut tmp)?
         }
-        .Alias(inner) if !(pass is .TvfScalar) &&
-            (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) == 0 &&
-            find_sub_by_target(q, e) is .None => {
-            return eval_const_guards_in(q, t, inner, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)?
+        .Alias(inner) if is_plain_guard_alias(q, e, node) => {
+            return eval_const_guards_in(q, t, inner, sql, depth + 1, mut saw_row_cmp, mut tmp)?
         }
         _ => (),
     }
-    if expr_has_src_ge(q, t, e, 0, 0) { return true }
-    let is_row_cmp = pass2_row_cmp_target(q, e) is .Some
-    if pass is .RowCmp {
-        if !is_row_cmp { return true }
-    } else if is_row_cmp {
+    if pass2_row_cmp_target(q, e) is .Some {
         saw_row_cmp = true
         return true
     }
+    if expr_has_src_ge(q, t, e, 0, 0) { return true }
     if expr_has_param_or_sub_mode(q, e, true, 0) || expr_has_nondet(q, e, 0) { return true }
     tmp.clear()
     let empty = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql }
     predicate(q, empty, e, mut tmp)? is .True
 }
 
+/// Pass 2: visit top-level `AND` conjuncts of `e` in reverse order (unwrapping
+/// non-subquery `.Alias` nodes without allocating a scratch `Vec`) and evaluate
+/// each eligible 0-column deterministic component pair of `=`/`IS` `RowListCmp`
+/// terms in forward order via `eval_row_cmp_const_parts`.
+priv fn eval_const_row_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, depth: u32, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .And(a, b) => {
+            if !eval_const_row_guards_in(q, t, b, sql, depth + 1, mut tmp)? { return false }
+            return eval_const_row_guards_in(q, t, a, sql, depth + 1, mut tmp)?
+        }
+        .Alias(inner) if is_plain_guard_alias(q, e, node) => {
+            return eval_const_row_guards_in(q, t, inner, sql, depth + 1, mut tmp)?
+        }
+        _ => (),
+    }
+    if pass2_row_cmp_target(q, e) is .Some((op, sid)) {
+        return eval_row_cmp_const_parts(q, t, op, sid, sql, mut tmp)?
+    }
+    true
+}
+
 /// Evaluate statement-constant `WHERE` (or grouped `HAVING`) conjuncts in
-/// SQLite `where.c` order (Pass 1 scalar terms before Pass 2 `RowListCmp`
-/// terms) when the caller has already verified any rowid range is non-empty.
+/// SQLite `where.c` order (Pass 1 scalar terms forward, then Pass 2 `=`/`IS`
+/// `RowListCmp` 0-column components with conjuncts reversed and components
+/// forward) when the caller has already verified any rowid range is non-empty.
 priv fn eval_where_const_guards(q: Query, t: TableRef, e: ExprId, sql: SqlState) -> bool fails { Error } {
     let tmp = std.bytes.Bytes.new()
     let saw_row_cmp = false
-    if !eval_const_guards_in(q, t, e, sql, .Scalar, 0, mut saw_row_cmp, mut tmp)? { return false }
+    if !eval_const_guards_in(q, t, e, sql, 0, mut saw_row_cmp, mut tmp)? { return false }
     if !saw_row_cmp { return true }
-    eval_const_guards_in(q, t, e, sql, .RowCmp, 0, mut saw_row_cmp, mut tmp)?
+    eval_const_row_guards_in(q, t, e, sql, 0, mut tmp)?
 }
 
-/// Like `eval_where_const_guards`, skipping evaluation when contradictory
-/// rowid bounds already prove the scan empty (matching SQLite `where.c`).
-priv fn where_const_guards_ok(q: Query, t: TableRef, sql: SqlState) -> bool fails { Error } {
-    let .Some(fe) = q.filter else { return true }
+/// Evaluate statement-constant `WHERE` conjuncts (including `q.defer_filter`
+/// for a decorrelated child whose fallible `WHERE` was moved out of `q.filter`).
+/// Returns `.EmptyRange` without evaluating constants when `narrow_bound` proves
+/// the rowid range empty. For leading equality contradictions such as
+/// `rowid = 1 AND rowid = 2 AND ...` this matches SQLite; `narrow_bound` also
+/// folds range contradictions such as `rowid > 5 AND rowid < 3`, where SQLite
+/// still evaluates constant conjuncts (pre-existing).
+priv fn check_where_const_guards(q: Query, t: TableRef, sql: SqlState) -> WhereConstGuard fails { Error } {
+    let filter = if q.filter is .Some { q.filter } else { q.defer_filter }
+    let .Some(fe) = filter else { return .Pass }
     if !t.without_rowid {
         let range = RowRange {}
         narrow_bound(q, t, fe, [], mut range)
-        if range.lo > range.hi { return true }
+        if range.lo > range.hi { return .EmptyRange }
     }
-    eval_where_const_guards(q, t, fe, sql)?
-}
-
-priv fn eval_tvf_const_guards(q: Query, t: TableRef, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
-    let saw_row_cmp = false
-    eval_const_guards_in(q, t, e, tuple.sql, .TvfScalar, 0, mut saw_row_cmp, mut tmp)?
+    if eval_where_const_guards(q, t, fe, sql)? { .Pass } else { .Rejected }
 }
 
 priv fn eval_tvf_row_guards(mut q: Query, t: TableRef, lvl: u64, pass2: bool, e: ExprId, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if pass2 { return eval_const_row_guards_in(q, t, e, tuple.sql, 0, mut tmp)? }
     let raw: Vec<ExprId> = []
     flatten_and(q, e, mut raw)
     let i: u64 = raw.len()

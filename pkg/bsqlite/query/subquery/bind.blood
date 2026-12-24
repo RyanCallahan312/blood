@@ -8,6 +8,10 @@ priv fn bind_row_set(mut q: Query, sub_i: u64, target: ExprId, probe: ExprId, ki
     if kind is .RowScalar {
         let k: u64 = sub.row_count.to_u64()
         if rel.cols.len() != k + 1 { fail Error.Sql { at } }
+        if rel.const_err is .Some(err) {
+            bind_deferred_row_err(mut q, target, probe, sub, err)
+            return
+        }
         let keys: Vec<Val> = []
         let payload: Vec<Val> = []
         for row in rel.rows {
@@ -128,7 +132,8 @@ priv fn bind_row_set(mut q: Query, sub_i: u64, target: ExprId, probe: ExprId, ki
 }
 
 priv fn bind_set(mut q: Query, target: ExprId, probe: ExprId, kind: TestKind, inner_first: bool, rel: Relation) fails { Error } {
-    if find_sub_by_target(q, target) is .Some(sub_i) {
+    let sub_idx = find_sub_by_target(q, target)
+    if sub_idx is .Some(sub_i) {
         let sub = q.subqueries[sub_i]
         if kind is .RowScalar || sub.row_count >= 2 || sub.row_pair != 0 {
             bind_row_set(mut q, sub_i, target, probe, kind, inner_first, rel)?
@@ -137,6 +142,11 @@ priv fn bind_set(mut q: Query, target: ExprId, probe: ExprId, kind: TestKind, in
     }
     let k: u64 = if kind is .Scalar { 1 } else { 0 }
     if rel.cols.len() != k + 1 { fail Error.Unsupported }
+    if rel.const_err is .Some(err) {
+        let .Some(si) = sub_idx else { fail .Corrupt }
+        bind_deferred_err(mut q, target, probe, q.subqueries[si].kind, rel.cols[0].affinity, err)
+        return
+    }
     let keys: Vec<Val> = []
     let payload: Vec<Val> = []
     let payload_json: Vec<bool> = []
@@ -194,6 +204,15 @@ priv fn bind_deferred_err(mut q: Query, target: ExprId, probe: ExprId, kind: Sub
     q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe: p, id: std.u32.MAX, kind: TestKind.DeferredErr(err) })
     q.exprs[target.raw].json_lit = .None
     if kind is .ScalarValue { q.exprs[target.raw].affinity = aff }
+}
+
+priv fn bind_deferred_row_err(mut q: Query, target: ExprId, probe: ExprId, sub: Subquery, err: Error) {
+    let sid = q.sets.len().to_u32()
+    let m = empty_row_membership(sub.row_first, sub.row_count)
+    m.deferred_args = sub_arg_count(sub).to_u32()
+    q.sets.push(move m)
+    q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
+    q.exprs[target.raw].json_lit = .None
 }
 
 priv fn enclosing_sub_step(q: Query, cur: ExprId) -> Option<(ExprId, bool)> {

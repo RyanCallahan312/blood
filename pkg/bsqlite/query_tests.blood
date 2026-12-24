@@ -3436,5 +3436,36 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert tp_rows(mut db, "SELECT count(*) FROM tn WHERE flag = 1 AND 0") == "0"
         assert (try db.exec("UPDATE tn SET flag = 2 WHERE flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
         assert (try db.exec("DELETE FROM tn WHERE flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        // Pass 2 hoists 0-column RowListCmp components independently, in reverse conjunct order and forward component order.
+        assert (try db.query("SELECT 1 FROM tn WHERE flag = 1 AND (flag, abs(-9223372036854775808)) = (1, 1)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM tn WHERE flag = 1 AND (flag, abs(-9223372036854775808)) IS (1, 1)")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE (1, abs(-9223372036854775808)) = (1, 1) AND (1, 2) = (1, 1)") == ""
+        assert (try db.query("SELECT 1 FROM tn WHERE (1, 2) = (3, 4) AND (1, abs(-9223372036854775808)) = (1, 1)")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE (1, abs(-9223372036854775808)) = (2, 1)") == ""
+        // Non-subquery SELECT aliases unwrap uniformly for relation guards (joins and TVFs).
+        assert (try db.query("SELECT tn.flag = 1 AND abs(-9223372036854775808) > 0 AS c FROM tn JOIN tu ON 1 WHERE c")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT j.value = 1 AND abs(-9223372036854775808) > 0 AS c FROM json_each('[null]') j WHERE c")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 0 AND 1 AS c FROM json_each('bad') j WHERE c") == ""
+        // Contradictory rowid equality bounds skip grouped HAVING hoisting, while ungrouped HAVING still runs on the single aggregate row.
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE rowid = 1 AND rowid = 2 GROUP BY flag HAVING abs(-9223372036854775808) > 0") == ""
+        assert (try db.query("SELECT count(*) FROM tn WHERE rowid = 1 AND rowid = 2 HAVING abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        // Decorrelated child subqueries hoist constant conjuncts from defer_filter and defer the error until an outer row evaluates the subquery.
+        assert tp_exec_err(mut db, "CREATE TABLE td(id INT, flag INT, v INT); INSERT INTO td VALUES (1, NULL, 5); CREATE TABLE od(id INT); INSERT INTO od VALUES (1); CREATE TABLE od99(id INT); INSERT INTO od99 VALUES (99); CREATE TABLE ode(id INT);") == "OK"
+        assert (try db.query("SELECT (SELECT v FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT (SELECT v FROM td WHERE td.id = od99.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od99")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT (SELECT v FROM td WHERE td.id = ode.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM ode") == ""
+        assert tp_rows(mut db, "SELECT (SELECT v FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od WHERE od.id = 999") == ""
+        assert (try db.query("SELECT (SELECT sum(v) FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT (SELECT sum(v) FROM td WHERE td.id = od99.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od99")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT (SELECT sum(v) FROM td WHERE td.id = ode.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM ode") == ""
+        assert (try db.query("SELECT id FROM od WHERE id IN (SELECT id FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0 ORDER BY id)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM od99 WHERE id IN (SELECT id FROM td WHERE td.id = od99.id AND flag = 1 AND abs(-9223372036854775808) > 0 ORDER BY id)")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT id FROM ode WHERE id IN (SELECT id FROM td WHERE td.id = ode.id AND flag = 1 AND abs(-9223372036854775808) > 0 ORDER BY id)") == ""
+        assert (try db.query("SELECT (1, 2) = (SELECT id, v FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM od")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT (1, 2) = (SELECT id, v FROM td WHERE td.id = ode.id AND flag = 1 AND abs(-9223372036854775808) > 0) FROM ode") == ""
+        assert (try db.query("SELECT (SELECT v FROM (SELECT * FROM td) s WHERE s.id = od.id AND s.flag = 1 AND abs(-9223372036854775808) > 0) FROM od")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT (SELECT v FROM (SELECT * FROM td) s WHERE s.id = ode.id AND s.flag = 1 AND abs(-9223372036854775808) > 0) FROM ode") == ""
+        assert tp_rows(mut db, "SELECT (SELECT count(*) FROM td WHERE td.id = od.id AND 0 AND abs(-9223372036854775808) > 0) FROM od") == "0"
+        assert tp_rows(mut db, "SELECT id FROM od WHERE NULL AND (SELECT v FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) > 0") == ""
     }
 }

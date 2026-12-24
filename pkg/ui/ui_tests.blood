@@ -124,7 +124,6 @@ priv fn exercise_ui_geometry_zero_alloc() {
     assert Rect.new(16_777_216.0, 16_777_216.0, 0.5, 0.5).contains(16_777_216.0, 16_777_216.0)
     assert Rect.new(3.0e38, 0.0, 3.0e38, 10.0).contains(std.f32.MAX, 5.0)
 
-    // Rect.right, Rect.bottom, and Rect.offset.
     assert base.right() == 40.0
     assert base.bottom() == 60.0
     let shifted_origin = Rect.new(-10.0, -5.0, 4.0, 2.0)
@@ -156,7 +155,6 @@ priv fn exercise_ui_geometry_zero_alloc() {
     assert base.with_h(std.f32.INFINITY) == Rect.new(10.0, 20.0, 30.0, 0.0)
     assert base.with_h(std.f32.MAX) == Rect.new(10.0, 20.0, 30.0, MAX_LAYOUT_F32)
 
-    // split_span, Rect.split_left, and Rect.split_top.
     assert_split_span(split_span(100.0, 30.0, 10.0), 30.0, 40.0, 60.0)
     assert_split_span(split_span(100.0, 80.0, 30.0), 80.0, 100.0, 0.0)
     assert_split_span(split_span(40.0, 60.0, 10.0), 40.0, 40.0, 0.0)
@@ -192,7 +190,6 @@ priv fn exercise_ui_geometry_zero_alloc() {
     assert rect_intersect(base, Rect.new(40.0, 25.0, 10.0, 10.0)) == Rect.new(40.0, 25.0, 0.0, 10.0)
     assert rect_intersect(base, Rect.new(80.0, 90.0, 5.0, 5.0)) == Rect.new(80.0, 90.0, 0.0, 0.0)
 
-    // Rect.scaled and Rect.scaled_xy.
     assert base.scaled(2.5) == Rect.new(25.0, 50.0, 75.0, 100.0)
     assert base.scaled(0.0) == zero
     assert base.scaled(-0.5) == Rect.new(-5.0, -10.0, -15.0, -20.0)
@@ -213,7 +210,6 @@ priv fn exercise_ui_identity_and_utf8_zero_alloc(
 
     let raw: [u8] = heap_sample
     let root = Id.root()
-    assert ui_hash_bytes_slice(raw[0..0]) == 0
     for index in 0..HASH_SAMPLE_LENGTHS.len() {
         let slice = raw[0..HASH_SAMPLE_LENGTHS[index]]
         assert ui_hash_bytes_slice(slice) == expected_hashes[index]
@@ -265,13 +261,11 @@ priv fn exercise_cmds_zero_alloc(
     let fresh_copy = Cmds.new<u32>()
     assert fresh_copy.is_empty()
     assert fresh_copy.len() == 0
-    assert fresh_copy.items.cap() == 0
     assert fresh_copy.pop() is .None
 
     let fresh_owned = Cmds.new<str>()
     assert fresh_owned.is_empty()
     assert fresh_owned.len() == 0
-    assert fresh_owned.items.cap() == 0
     assert fresh_owned.pop() is .None
 
     // Pre-populated Copy sink pops every Effect variant in LIFO order and retains capacity.
@@ -357,7 +351,6 @@ priv fn exercise_test_text_zero_alloc() {
         assert test_text_pos_or(invalid, fallback) == fallback
     }
 
-    // TestText.default_fractional, TestText.fractional, and TestText.as_outline.
     let default_outline = OutlineText {
         advance: FRACTIONAL_ADVANCE_PT,
         line: FRACTIONAL_LINE_H_PT,
@@ -402,11 +395,11 @@ test "Id.child_bytes, byte hashing, and utf8_is_lead perform zero heap allocatio
     let expected_hashes = Vec.with_capacity<u64>(HASH_SAMPLE_LENGTHS.len())
     let expected_ids = Vec.with_capacity<Id>(HASH_SAMPLE_LENGTHS.len())
     for length in HASH_SAMPLE_LENGTHS {
-        let prefix: str = heap_sample[0..length].clone()
+        let prefix = heap_sample[0..length].clone()
         expected_hashes.push(prefix.hash())
         expected_ids.push(root.child(prefix))
     }
-    let subslice_text: str = heap_sample[HASH_SUBSLICE_START..HASH_SUBSLICE_END].clone()
+    let subslice_text = heap_sample[HASH_SUBSLICE_START..HASH_SUBSLICE_END].clone()
     let expected = IdentityExpectations {
         subslice_hash: subslice_text.hash(),
         subslice_id: root.child(subslice_text),

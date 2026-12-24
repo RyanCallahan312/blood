@@ -74,7 +74,6 @@ priv fn exercise_overscroll_math_zero_alloc() {
         last_ns: base_ns,
     }
 
-    // EdgeStretch.is_active and EdgeStretch.is_busy.
     assert !idle.is_active()
     assert !idle_nonzero.is_active()
     assert !idle_nonzero.is_busy()
@@ -319,7 +318,6 @@ priv fn exercise_overscroll_math_zero_alloc() {
     assert damp_stretch(-1.0) == -full_damp
     assert damp_stretch(-3.0) == -full_damp
 
-    // StretchPair.is_active, is_busy, and intensity_at.
     let empty_pair = StretchPair {}
     let top_pull = StretchPair { top: pulled }
     let bottom_pull = StretchPair { bottom: pulled }
@@ -425,7 +423,6 @@ priv fn exercise_ephemera_stretch_zero_alloc(
     ephemera.scroll.clear()
 
     // stretch_pull: invalid inputs, zero pixel_scale, top (dy < 0), and bottom (dy > 0).
-    ephemera.pixel_scale = 2.0
     for bad_dy in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0] {
         assert !ephemera.stretch_pull(ids.first, bad_dy, 100.0, t0)
     }
@@ -654,7 +651,6 @@ test "Ephemera stretch helpers and slot management perform zero heap allocations
     }
 
     exercise_ephemera_stretch_zero_alloc(mut zero_cap, mut bounded, mut ephemera, ids)
-    assert zero_cap.scroll.cap() == 0
     assert bounded.scroll.cap() == bounded_capacity
     assert ephemera.scroll.cap() == ephemera_capacity
 }

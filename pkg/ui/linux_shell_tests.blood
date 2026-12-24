@@ -6352,3 +6352,113 @@ int main(void) {
         assert ran.status is .Code(0)
     }
 }
+
+test "Linux shell initializes theme_light from UI_WINDOW_LIGHT and forwards theme changes to UiGpu" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define UI_LINUX_HAS_WGPU 1
+#include "pkg/ui/linux/shell_linux.c"
+
+static int dummy_gpu;
+static int theme_calls;
+static UiGpu *last_gpu;
+static bool last_light;
+
+UiGpu *ui_gpu_create(const UiSurface *, uint32_t, uint32_t, float) { return (UiGpu *)&dummy_gpu; }
+void ui_gpu_destroy(UiGpu *) {}
+void ui_gpu_enable_transparency(UiGpu *) {}
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_save_png(UiGpu *, const char *) { return true; }
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    theme_calls++;
+    last_gpu = g;
+    last_light = light;
+}
+
+int main(void) {
+    uint64_t dark = blood_ui_open(64u, 64u, (const uint8_t *)"dark", 4u,
+                                  UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X);
+    if (!dark || theme_calls != 1 || last_gpu != (UiGpu *)&dummy_gpu || last_light) return 1;
+    if (g_linux_shell_at[linux_host_slot(dark)]->theme_light) return 2;
+
+    uint64_t light = blood_ui_open(64u, 64u, (const uint8_t *)"light", 5u,
+                                   UI_WINDOW_HEADLESS_DAEMON | UI_WINDOW_SCALE_1X | UI_WINDOW_LIGHT);
+    if (!light || theme_calls != 2 || last_gpu != (UiGpu *)&dummy_gpu || !last_light) return 3;
+    if (!g_linux_shell_at[linux_host_slot(light)]->theme_light) return 4;
+
+    if (blood_ui_set_theme(light, 0uLL) != 1uLL || theme_calls != 3 || last_light) return 5;
+    if (blood_ui_set_theme(light, 1uLL) != 1uLL || theme_calls != 4 || !last_light) return 6;
+    if (blood_ui_set_theme(light, 2uLL) != 0uLL || theme_calls != 4 || !last_light) return 7;
+
+    (void)blood_ui_close(dark);
+    (void)blood_ui_close(light);
+
+    // Windowed shells still report 0 for native chrome support while updating the GPU clear theme.
+    static LinuxShell ws = { .kind = UI_SURFACE_XCB, .w_pt = 64u, .h_pt = 64u, .wake_fds = { -1, -1 } };
+    pthread_mutex_init(&ws.mu, NULL);
+    ui_shell_core_init(&ws.core, true);
+    ws.gpu = (UiGpu *)&ws;
+    uint64_t wh = ui_host_table_alloc(&g_shells, &ws);
+    if (!wh) return 8;
+    if (blood_ui_set_theme(wh, 1uLL) != 0uLL) return 9;
+    if (!ws.theme_light || theme_calls != 5 || last_gpu != (UiGpu *)&ws || !last_light) return 10;
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux wgpu renderer clears opaque frames to the active dark or light theme background" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdlib.h>
+#include "pkg/ui/linux/wgpu_linux.c"
+
+static bool near_u8(uint8_t got, uint8_t want) {
+    return abs((int)got - (int)want) <= 1;
+}
+
+static void noop_post(void *ctx, void *dev, void *enc, void *tgt, uint32_t w, uint32_t h) {
+    (void)ctx; (void)dev; (void)enc; (void)tgt; (void)w; (void)h;
+}
+
+static void render_empty(UiGpu *g, uint8_t *px, size_t n) {
+    assert(ui_gpu_render_scene(g, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0.0f) > 0);
+    assert(ui_gpu_read_pixels(g, px, (uint64_t)n) == (uint64_t)n);
+}
+
+int main(void) {
+    UiGpu *g = ui_gpu_create(NULL, 16, 16, 1.0f);
+    assert(g);
+    static uint8_t px[16 * 16 * 4];
+
+    // Headless view_fmt is BGRA8UnormSrgb: default dark backing is sRGB (22, 22, 24).
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 24) && near_u8(px[1], 22) && near_u8(px[2], 22) && px[3] == 255);
+
+    // Light backing matches macOS content_bg sRGB (236, 236, 236).
+    ui_gpu_set_theme(g, true);
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 236) && near_u8(px[1], 236) && near_u8(px[2], 236) && px[3] == 255);
+
+    // A hooked post-pass frame still clears to transparent black.
+    assert(ui_gpu_post_next(g, noop_post, NULL));
+    render_empty(g, px, sizeof(px));
+    assert(px[0] == 0 && px[1] == 0 && px[2] == 0 && px[3] == 0);
+
+    // Switching back to dark restores (22, 22, 24).
+    ui_gpu_set_theme(g, false);
+    render_empty(g, px, sizeof(px));
+    assert(near_u8(px[0], 24) && near_u8(px[1], 22) && near_u8(px[2], 22) && px[3] == 255);
+
+    ui_gpu_destroy(g);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+    }
+}

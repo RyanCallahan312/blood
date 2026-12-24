@@ -592,3 +592,137 @@ test "allow_alias folds colliding Blood enum variant names and rejects distinct 
     assert wide.diagnostics[0].code is .InvalidEnum
     assert wide.diagnostics[1].code is .BloodNameCollision
 }
+
+test "message fields, oneofs, map entries, and nested types share one namespace" {
+    for body in [
+        "int32 item = 1; int32 item = 2;",
+        "oneof o { int32 item = 1; int32 item = 2; }",
+        "oneof o { int32 item = 1; } int32 item = 2;",
+        "int32 item = 1; message item {}",
+        "message item {} int32 item = 1;",
+        "int32 item = 1; enum item { A = 0; }",
+        "enum item { A = 0; } int32 item = 1;",
+        "oneof item { int32 a = 1; } message item {}",
+        "oneof item { int32 a = 1; } enum item { A = 0; }",
+        "oneof o { int32 item = 1; } message item {}",
+        "oneof o { int32 item = 1; } enum item { A = 0; }",
+        "map<string, int32> item = 1; message item {}",
+        "map<string, int32> item = 1; enum item { A = 0; }",
+        "oneof item { int32 item = 1; }",
+        "oneof item { int32 a = 1; } oneof other { int32 item = 2; }",
+        "oneof other { int32 item = 1; } oneof item { int32 a = 2; }",
+        "int32 item = 1; oneof item { int32 a = 2; }",
+        "oneof item { int32 a = 1; } int32 item = 2;",
+        "enum E { item = 0; } message item {}",
+        "enum E { item = 0; } enum item { B = 0; }",
+        "enum item { item = 0; }",
+    ] {
+        let d = one_diag("dup.proto", wrap_field(body))
+        assert d.code is .BloodNameCollision
+        assert d.related is .Some
+        assert d.message.contains("item")
+    }
+
+    for body in [
+        "map<string, int32> stock = 1; int32 StockEntry = 2;",
+        "int32 StockEntry = 1; map<string, int32> stock = 2;",
+        "map<string, int32> stock = 1; oneof o { int32 StockEntry = 2; }",
+        "oneof o { int32 StockEntry = 1; } map<string, int32> stock = 2;",
+        "map<string, int32> stock = 1; enum E { StockEntry = 0; }",
+        "map<string, int32> URL = 1; int32 URLEntry = 2;",
+        "map<string, int32> URL = 1; oneof URLEntry { int32 a = 2; }",
+        "map<string, int32> URL = 1; message URLEntry {}",
+        "map<string, int32> URL = 1; enum URLEntry { A = 0; }",
+        "map<string, int32> URL = 1; map<string, int32> uRL = 2;",
+        "map<string, int32> _ = 1; int32 Entry = 2;",
+        "map<string, int32> foo = 1; map<string, int32> FooEntry = 2;",
+    ] {
+        let d = one_diag("map_dup.proto", wrap_field(body))
+        assert d.code is .BloodNameCollision
+        assert d.related is .Some
+        assert d.message.contains("Entry")
+    }
+
+    let dup_map = build_one(
+        "dup_map.proto",
+        wrap_field("map<string, int32> stock = 1; map<string, int32> stock = 2;"),
+    )
+    assert dup_map.schema is .None
+    assert (for d in dup_map.diagnostics {
+        if d.message.contains("field 'stock' conflicts") { break true }
+    } else { false })
+    assert (for d in dup_map.diagnostics {
+        if d.message.contains("map entry 'StockEntry'") { break false }
+    } else { true })
+
+    for body in [
+        "map<string, int32> stock = 1; message StockEntry {}",
+        "map<string, int32> stock = 1; enum StockEntry { A = 0; }",
+        "map<string, int32> stock = 1; oneof StockEntry { int32 a = 2; }",
+        "oneof Item { int32 a = 1; } message Item {}",
+        "oneof Item { int32 a = 1; } enum Item { A = 0; }",
+    ] {
+        let res = build_one("both.proto", wrap_field(body))
+        assert res.schema is .None
+        assert (for d in res.diagnostics {
+            if d.code is .BloodNameCollision && d.message.contains("conflicts with a member") {
+                break true
+            }
+        } else { false })
+    }
+
+    let wide = ""
+    for i in 0..9 {
+        wide.push("int32 f${i} = ${i + 1}; ")
+    }
+    let d_wide = one_diag("wide.proto", wrap_field("${wide}message f0 {}"))
+    assert d_wide.code is .BloodNameCollision
+    assert d_wide.message.contains("'f0'")
+
+    let deep = "syntax = \"proto3\"; message Outer { message Inner { int32 x = 1; message x {} } }"
+    let d_deep = one_diag("deep.proto", deep)
+    assert d_deep.code is .BloodNameCollision
+    assert d_deep.message.contains("Outer.Inner")
+
+    for ok in [
+        "int32 M = 1;",
+        "oneof M { int32 a = 1; }",
+        "message M {}",
+        "int32 x = 1; message Inner { int32 x = 1; }",
+        "int32 x = 1; message X {}",
+        "int32 x = 1; enum X { A = 0; }",
+        "oneof fooBar { int32 a = 1; } int32 foo_bar = 2;",
+        "map<string, int32> URL = 1; int32 UrlEntry = 2;",
+        "map<string, int32> foo = 1; int32 key = 2; int32 value = 3;",
+        "map<string, int32> foo = 1; int32 x = 2 [json_name = \"FooEntry\"];",
+        "reserved \"x\"; oneof x { int32 a = 1; }",
+        "reserved \"x\"; message x {}",
+        "reserved \"x\"; enum x { A = 0; }",
+        "reserved \"FooEntry\"; map<string, int32> foo = 1;",
+        "enum E { A = 0; } message N { int32 A = 1; }",
+        "int32 A = 1; message N { enum E { A = 0; } }",
+    ] {
+        expect_valid(wrap_field(ok))
+    }
+
+    let cut_def = "enum Cut { option allow_alias = true; MOO = 0; moo = 0; }"
+    let ok_paired = build_one("pair_ok.proto", wrap_field(cut_def))
+    assert ok_paired.diagnostics.len() == 0
+    let .Some(paired_sc) = ok_paired.schema else { assert false; return }
+    let paired_code = generate_all(paired_sc)[0].content
+    assert paired_code.contains("pub enum M_Cut {")
+    assert count_hits(paired_code, "    Moo,") == 1
+    assert !paired_code.contains("pub const M_Cut.Moo")
+
+    for clash in [
+        "${cut_def} int32 moo = 1;",
+        "int32 moo = 1; ${cut_def}",
+        "${cut_def} oneof moo { int32 a = 1; }",
+        "${cut_def} oneof o { int32 moo = 1; }",
+    ] {
+        let d = one_diag("pair_bad.proto", wrap_field(clash))
+        assert d.code is .BloodNameCollision
+        assert d.related is .Some
+        assert d.message.contains("'moo'")
+    }
+}

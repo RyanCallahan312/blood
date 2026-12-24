@@ -25,6 +25,7 @@ pub linear struct Channel<T> { priv ptr: u64 }
 pub linear struct Sink<T> { priv ptr: u64 }
 pub linear struct Receiver<T> { priv ptr: u64 }
 pub struct SingleFlight<K, V, E> { priv flying: Shared<u64> }
+pub linear struct IoSlot { priv core: u64 }
 namespace std.hot
 pub fn box_new<T: std.Storable>(move value: T) -> u64 { 0 }
 pub fn try_box_new<T: std.Storable + ?Discard>(move value: T) -> std.Result<u64, T> { std.Result.Err(move value) }
@@ -42,6 +43,7 @@ pub struct Wrap { pub site: std.Site }
 pub struct Phantom<T> { pub tag: u64 }
 pub linear struct LinearWrap { pub site: std.Site }
 pub linear struct LinearOk { pub value: u64 }
+pub struct IoSlotWrap { pub slot: std.sync.IoSlot }
 pub enum Choice { Empty, At { site: std.Site } }
 pub fn capture(@caller site: std.Site) -> std.Site { site }
 pub fn capture_via_helper() -> std.Site { capture() }
@@ -131,8 +133,9 @@ pub fn ok(raw: u64, move lin: LinearOk) -> LinearOk {
     let _ = ct_check_program_at(ok_src, "app.ok", "src/main.blood")?
 }
 
-test "std.Storable refuses std.Site and unbounded payloads behind opaque sync handles" {
+test "std.Storable refuses std.Site, unbounded, and type-erased payloads behind opaque sync handles" {
     assert STD_SYNC_SINGLE_FLIGHT_ORIGIN == sn_origin(blood.resolve.origin("std.sync", "SingleFlight", 0))
+    assert STD_SYNC_IO_SLOT_ORIGIN == sn_origin(blood.resolve.origin("std.sync", "IoSlot", 0))
 
     let bad_handles: Vec<str> = [
         "pub fn bad(move h: std.sync.Shared<std.Site>) -> std.Result<u64, std.sync.Shared<std.Site>> { std.hot.try_box_new(move h) }",
@@ -148,6 +151,10 @@ test "std.Storable refuses std.Site and unbounded payloads behind opaque sync ha
         "pub fn bad(move h: std.sync.SingleFlight<u64, std.Site, u64>) -> std.Result<u64, std.sync.SingleFlight<u64, std.Site, u64>> { std.hot.try_box_new(move h) }",
         "pub fn bad(move h: std.sync.SingleFlight<u64, u64, std.Site>) -> std.Result<u64, std.sync.SingleFlight<u64, u64, std.Site>> { std.hot.try_box_new(move h) }",
         "pub fn bad<T: std.Portable + std.Shareable>(move h: std.sync.Shared<T>) -> std.Result<u64, std.sync.Shared<T>> { std.hot.try_box_new(move h) }",
+        "pub fn bad(move s: std.sync.IoSlot) -> std.Result<u64, std.sync.IoSlot> { std.hot.try_box_new(move s) }",
+        "pub fn bad(raw: u64) -> std.sync.IoSlot { std.hot.box_take<std.sync.IoSlot>(raw) }",
+        "pub fn bad(raw: u64, move s: std.sync.IoSlot) { std.hot.box_put(raw, move s) }",
+        "pub fn bad(move w: IoSlotWrap) -> std.Result<u64, IoSlotWrap> { std.hot.try_box_new(move w) }",
     ]
     for decl in bad_handles {
         assert ct_expect_code("${SITE_RULES_HEADER}${decl}", "app.bad", "src/main.blood", "type_argument")?
@@ -172,7 +179,7 @@ test "application code cannot construct or inspect std.Site" {
     assert ct_expect_code("${SITE_RULES_HEADER}pub fn bad() -> u64 { capture().record }", "app.bad", "src/main.blood", blood.code_name(.SealedFieldRead))?
 }
 
-test "std.Site sets SHELL_NEEDS_FIELDS without SHELL_HOLDS_REF and blocks cached shells and linear wrappers" {
+test "std.Site sets SHELL_NEEDS_FIELDS without SHELL_HOLDS_REF and blocks cached shells, linear wrappers, and opaque sync handles" {
     let site_sig = fx_sig([blood.idx_int()], .Struct {
         origin: blood.STD_SITE_ORIGIN,
         fields: [blood.SigField { name: "record", ty: blood.Ordinal.of(0), has_default: false, private: true }],
@@ -232,6 +239,11 @@ test "std.Site sets SHELL_NEEDS_FIELDS without SHELL_HOLDS_REF and blocks cached
     let shared_site_ty = ty(mut s, .Named { slot: blood.SlotPath { slots: [1] }, args: [site_ty] }, fx_at(0))?
     let shared_no_site = call_type_blocker(e, mut s, shared_site_ty, .NoSite, fx_at(0))?
     assert shared_no_site is .Some(b) && blocker_has_site(b)
+
+    // IoSlot blocks NoReferences directly even on a cached shell row, reporting ErasedPayload.
+    e.sigs.sigs[0] = fx_sig([], .Struct { origin: STD_SYNC_IO_SLOT_ORIGIN, fields: [], ownership: .Linear })
+    let io_slot_ty = ty(mut s, .Named { slot: blood.SlotPath { slots: [0] }, args: [] }, fx_at(0))?
+    assert call_type_blocker(e, mut s, io_slot_ty, .NoReferences, fx_at(0))? is .Some(.ErasedPayload)
 }
 
 priv fn make_record_struct_def(origin: [u8; 16]) -> blood.Def {

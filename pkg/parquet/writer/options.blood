@@ -1,0 +1,75 @@
+/// Choices for writing a file.
+namespace parquet
+
+/// Data page layout.
+@derive(Copy, Eq, Show)
+pub enum PageVersion {
+    V1,
+    /// Levels stay uncompressed, and each page states its row count.
+    V2,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColumnOptions {
+    pub codec: CompressionCodec = .Snappy,
+    /// Encoding for values outside a dictionary. `.None` means PLAIN.
+    pub encoding: Option<Encoding> = .None,
+    /// Try dictionary encoding, falling back when the dictionary grows too large or doesn't help.
+    pub dictionary: bool = true,
+    /// Write bounds and counts for the column chunk.
+    pub statistics: bool = true,
+    /// Write a bloom filter with this rate of false positives, such as 0.01.
+    pub bloom_filter_fpp: Option<f64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct WriteOptions {
+    pub page_version: PageVersion = .V1,
+    /// Rows `FileWriter.write_batch` collects before it writes a row group.
+    pub max_row_group_rows: u64 = 1048576,
+    /// Target size of a page before compression. A single row can exceed it.
+    pub max_page_bytes: u64 = 1048576,
+    pub max_page_rows: u64 = 20000,
+    pub max_dictionary_bytes: u64 = 1048576,
+    /// Store a CRC-32 with each page.
+    pub page_crc: bool = true,
+    /// Repeat bounds and counts in each page header, for readers without page index support.
+    pub page_statistics: bool = false,
+    /// Write column and offset indexes, which let readers skip pages.
+    pub page_index: bool = true,
+    /// Longest bound to store for a byte array. A longer one is cut and marked inexact.
+    pub max_bound_bytes: u64 = 64,
+    /// Order floating-point bounds by IEEE 754 totalOrder. Readers that don't know it ignore them.
+    pub float_total_order: bool = false,
+    pub created_by: str = "blood-parquet",
+    pub key_value_metadata: Vec<KeyValue> = [],
+    /// How the caller sorted the rows. The writer records it without checking.
+    pub sorting_columns: Vec<SortingColumn> = [],
+    /// Options for every column without an entry in `columns`.
+    pub column: ColumnOptions = ColumnOptions {},
+    /// Options by dotted column path, such as `tags.list.element`.
+    pub columns: Vec<(str, ColumnOptions)> = [],
+}
+
+/// Options that apply to the column at a dotted path.
+pub fn WriteOptions.for_column(o: WriteOptions, path: str) -> ColumnOptions {
+    for entry in o.columns {
+        if entry.0 == path { return entry.1 }
+    }
+    o.column
+}
+
+/// Whether an encoding can store values of a physical type.
+pub fn Encoding.supports(e: Encoding, pt: PhysicalType) -> bool {
+    match e {
+        .Plain => true,
+        .PlainDictionary | .RleDictionary => pt != .Boolean,
+        .Rle => pt == .Boolean,
+        .BitPacked => false,
+        .DeltaBinaryPacked => pt == .Int32 || pt == .Int64,
+        .DeltaLengthByteArray => pt == .ByteArray,
+        .DeltaByteArray => pt == .ByteArray || pt == .FixedLenByteArray,
+        .ByteStreamSplit => pt != .Boolean && pt != .ByteArray && pt != .Int96,
+        .Alp => pt == .Float || pt == .Double,
+    }
+}

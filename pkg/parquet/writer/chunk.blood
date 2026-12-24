@@ -1,0 +1,394 @@
+/// Writing one column chunk: pages, dictionary, statistics and indexes.
+namespace parquet
+
+/// A finished column chunk. Offsets inside it count from the start of `bytes`.
+priv struct ChunkOutput {
+    priv bytes: Vec<u8>,
+    priv meta: ColumnMetaData,
+    priv column_index: Option<ColumnIndex>,
+    priv offset_index: OffsetIndex,
+}
+
+/// Part of a column that goes into one page.
+@derive(Copy)
+priv struct PageSpan {
+    priv slots: RowRange,
+    priv values: RowRange,
+    priv rows: RowRange,
+}
+
+/// Split a column into pages at row boundaries.
+priv fn split_pages(c: Column, options: WriteOptions) -> Vec<PageSpan> {
+    let out: Vec<PageSpan> = []
+    let top: u16 = c.max_def.to_u16()
+    let fixed: u64 = match c.values.phys_type {
+        .Boolean => 1,
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .ByteArray => 0,
+        .Int96 | .FixedLenByteArray => c.values.width,
+    }
+    let slots: u64 = c.num_slots()
+    let max_rows: u64 = std.num.max(1, options.max_page_rows)
+    if c.max_def == 0 && c.max_rep == 0 && c.values.phys_type != .ByteArray {
+        let per_page: u64 = std.num.clamp(options.max_page_bytes / std.num.max(1, fixed), 1, max_rows)
+        let at: u64 = 0
+        while at < slots {
+            let r = RowRange { start: at, end: std.num.min(at + per_page, slots) }
+            out.push(PageSpan { slots: r, values: r, rows: r })
+            at = r.end
+        }
+        return out
+    }
+    let slot_from: u64 = 0
+    let value_from: u64 = 0
+    let row_from: u64 = 0
+    let value: u64 = 0
+    let row: u64 = 0
+    let size: u64 = 0
+    for i in 0..slots {
+        if c.max_rep == 0 || c.rep_levels[i] == 0 {
+            if i > slot_from && (size >= options.max_page_bytes || row - row_from >= max_rows) {
+                out.push(PageSpan {
+                    slots: RowRange { start: slot_from, end: i },
+                    values: RowRange { start: value_from, end: value },
+                    rows: RowRange { start: row_from, end: row },
+                })
+                slot_from = i
+                value_from = value
+                row_from = row
+                size = 0
+            }
+            row += 1
+        }
+        if c.max_def == 0 || c.def_levels[i] == top {
+            size += if c.values.phys_type == .ByteArray { c.values.offsets[value + 1] - c.values.offsets[value] + 4 } else { fixed }
+            value += 1
+        }
+    }
+    if slots > slot_from {
+        out.push(PageSpan {
+            slots: RowRange { start: slot_from, end: slots },
+            values: RowRange { start: value_from, end: value },
+            rows: RowRange { start: row_from, end: row },
+        })
+    }
+    out
+}
+
+/// Encode values in any encoding except a dictionary one.
+priv fn encode_values(e: Encoding, v: Values, from: u64, to: u64, mut out: Vec<u8>) fails { Error } {
+    match e {
+        .Plain => encode_plain(v, from, to, mut out),
+        .Rle => encode_rle_bools(v, from, to, mut out),
+        .DeltaBinaryPacked => encode_delta_ints(v, from, to, mut out),
+        .DeltaLengthByteArray => encode_delta_length(v, from, to, mut out),
+        .DeltaByteArray => encode_delta_byte_array(v, from, to, mut out),
+        .ByteStreamSplit => encode_byte_stream_split(v, from, to, mut out),
+        .Alp => encode_alp(v, from, to, mut out),
+        other => fail .UnsupportedEncoding { code: encoding_code(other) },
+    }
+}
+
+/// Append levels as RLE and count each one in `histogram`.
+priv fn encode_levels(levels: [u16], max_level: u64, with_length: bool, mut histogram: [i64], mut out: Vec<u8>) {
+    let wide: Vec<u32> = []
+    wide.reserve(levels.len())
+    for level in levels {
+        histogram[level.to_u64()] += 1
+        wide.push(level.to_u32())
+    }
+    let at: u64 = out.len()
+    if with_length { out.push_u32_le(0) }
+    encode_rle(wide, level_bit_width(max_level), mut out)
+    if with_length { out.put_u32_le(at, (out.len() - at - 4).to_u32()) }
+}
+
+/// Convert a byte count for a field the format stores as `i32`.
+priv fn page_size_i32(n: u64) -> i32 fails { Error } {
+    if n > 2147483647 { fail .InvalidArgument { msg: "a page would exceed 2 GiB" } }
+    n.to_i32()
+}
+
+/// Statistics of a page or chunk from its bounds, shortening long byte strings.
+priv fn make_statistics(b: Bounds, order: SortOrder, leaf: LeafColumn, nulls: u64, limit: u64) -> Statistics {
+    let st = Statistics.empty()
+    st.null_count = .Some(nulls.to_i64())
+    if order == .Float { st.nan_count = .Some(b.nan_count.to_i64()) }
+    let .Some(min) = b.min else { return st }
+    let .Some(max) = b.max else { return st }
+    let (low, low_exact) = short_bound(min, false, order, leaf, limit)
+    let (high, high_exact) = short_bound(max, true, order, leaf, limit)
+    st.has_min_value = true
+    st.has_max_value = true
+    st.is_min_value_exact = .Some(low_exact)
+    st.is_max_value_exact = .Some(high_exact)
+    // The older fields are only right for signed order.
+    if order == .Signed && (leaf.phys_type == .Int32 || leaf.phys_type == .Int64) {
+        st.has_legacy_min = true
+        st.has_legacy_max = true
+        st.legacy_min = low.clone()
+        st.legacy_max = high.clone()
+    }
+    st.min_value = move low
+    st.max_value = move high
+    st
+}
+
+/// A bound to store, and whether it's the exact value.
+priv fn short_bound(bound: [u8], is_max: bool, order: SortOrder, leaf: LeafColumn, limit: u64) -> (Vec<u8>, bool) {
+    if order == .Bytes && leaf.phys_type == .ByteArray {
+        let text: bool = leaf.logical_type is .Some(.String) | .Some(.Enum) | .Some(.Json)
+        let cut = if is_max { shorten_max(bound, limit, text) } else { shorten_min(bound, limit, text) }
+        if move cut is .Some(b) { return (move b, false) }
+    }
+    let whole: Vec<u8> = []
+    whole.push_bytes(bound)
+    (move whole, true)
+}
+
+/// How page bounds are sorted, ignoring pages that hold only nulls.
+priv fn boundary_order(ix: ColumnIndex, order: SortOrder) -> BoundaryOrder {
+    let ascending: bool = true
+    let descending: bool = true
+    let previous: Option<u64> = .None
+    for i in 0..ix.null_pages.len() {
+        if ix.null_pages[i] { continue }
+        if previous is .Some(p) {
+            let low = order.compare(ix.min_values[p], ix.min_values[i])
+            let high = order.compare(ix.max_values[p], ix.max_values[i])
+            if low == .Greater || high == .Greater { ascending = false }
+            if low == .Less || high == .Less { descending = false }
+        }
+        previous = .Some(i)
+    }
+    if ascending { .Ascending } else if descending { .Descending } else { .Unordered }
+}
+
+/// Write a whole column chunk.
+priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scratch: CompressScratch) -> ChunkOutput fails { Error } {
+    let column = options.for_column(leaf.dotted_path())
+    let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
+    let asks_dictionary: bool = column.encoding is .Some(.RleDictionary) | .Some(.PlainDictionary)
+    let encoding: Encoding = if asks_dictionary { .Plain } else { column.encoding ?? .Plain }
+    let try_dictionary: bool = (column.dictionary || asks_dictionary) && leaf.phys_type != .Boolean && c.values.len() > 0
+    let dictionary = new_dictionary(leaf.phys_type, c.values.width)
+    let data: Vec<u8> = []
+    let uncompressed: u64 = 0
+    let dictionary_pages: i32 = 0
+    let other_pages: i32 = 0
+    let total = Bounds {}
+    let total_rep: Vec<i64> = Vec.filled(leaf.max_rep + 1, 0)
+    let total_def: Vec<i64> = Vec.filled(leaf.max_def + 1, 0)
+    let index = ColumnIndex {}
+    let indexable: bool = order != .Undefined && options.page_index && column.statistics
+    let offsets = OffsetIndex {}
+    let levels: Vec<u8> = []
+    let values: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let indices: Vec<u32> = []
+    let first_page: bool = true
+    for span in split_pages(c, options) {
+        let slots: u64 = span.slots.end - span.slots.start
+        let present: u64 = span.values.end - span.values.start
+        levels.clear()
+        values.clear()
+        packed.clear()
+        let page_encoding: Encoding = encoding
+        if try_dictionary {
+            indices.clear()
+            let limit: u64 = std.num.max(1, options.max_dictionary_bytes)
+            let known: u64 = dictionary.keys.len()
+            try_dictionary = intern_values(mut dictionary, c.values, span.values.start, span.values.end, limit, mut indices)
+            if try_dictionary {
+                let width: u64 = std.num.max(1, bits_needed(std.num.max(1, dictionary.keys.len()) - 1))
+                values.push_byte(width.to_u8())
+                encode_rle(indices, width, mut values)
+                page_encoding = .RleDictionary
+                // Drop a dictionary that already costs more than plain values would.
+                if first_page && !asks_dictionary && present > 0 && dictionary.size + values.len() >= plain_size(c.values, span.values) {
+                    try_dictionary = false
+                }
+            }
+            if !try_dictionary {
+                values.clear()
+                page_encoding = encoding
+                if known == 0 || first_page { dictionary = new_dictionary(leaf.phys_type, c.values.width) }
+            }
+        }
+        first_page = false
+        if page_encoding != .RleDictionary { encode_values(encoding, c.values, span.values.start, span.values.end, mut values)? }
+        if page_encoding == .RleDictionary { dictionary_pages += 1 } else { other_pages += 1 }
+        let rep: Vec<i64> = Vec.filled(leaf.max_rep + 1, 0)
+        let def: Vec<i64> = Vec.filled(leaf.max_def + 1, 0)
+        let is_v1: bool = options.page_version == .V1
+        if leaf.max_rep > 0 {
+            encode_levels(c.rep_levels.view_of()[span.slots.start..span.slots.end], leaf.max_rep, is_v1, mut rep, mut levels)
+        } else {
+            rep[0] = slots.to_i64()
+        }
+        let rep_len: u64 = levels.len()
+        if leaf.max_def > 0 {
+            encode_levels(c.def_levels.view_of()[span.slots.start..span.slots.end], leaf.max_def, is_v1, mut def, mut levels)
+        } else {
+            def[0] = slots.to_i64()
+        }
+        for k in 0..rep.len() { total_rep[k] += rep[k] }
+        for k in 0..def.len() { total_def[k] += def[k] }
+        let nulls: u64 = slots - present
+        let bounds = if column.statistics {
+            c.values.bounds(span.values.start, span.values.end, order, options.float_total_order)
+        } else {
+            Bounds {}
+        }
+        merge_bounds(mut total, bounds, order, c.values.width)
+        let raw_size: u64 = levels.len() + values.len()
+        let hdr = PageHeader {
+            page_type: .DataPage, uncompressed_page_size: page_size_i32(raw_size)?, compressed_page_size: 0,
+            crc: .None, data_v1: .None, data_v2: .None, dictionary: .None,
+        }
+        if is_v1 {
+            if column.codec == .Uncompressed {
+                packed.push_bytes(levels)
+                packed.push_bytes(values)
+            } else {
+                levels.push_bytes(values)
+                compress_page(column.codec, levels, mut scratch, mut packed)?
+            }
+            hdr.data_v1 = .Some(DataPageHeader {
+                num_values: page_size_i32(slots)?, encoding: page_encoding, def_level_encoding: .Rle, rep_level_encoding: .Rle,
+            })
+        } else {
+            packed.push_bytes(levels)
+            let is_compressed: bool = column.codec != .Uncompressed && values.len() > 0
+            if is_compressed {
+                compress_page(column.codec, values, mut scratch, mut packed)?
+                if packed.len() - levels.len() >= values.len() {
+                    packed.truncate(levels.len())
+                    is_compressed = false
+                }
+            }
+            if !is_compressed { packed.push_bytes(values) }
+            hdr.page_type = .DataPageV2
+            hdr.data_v2 = .Some(DataPageHeaderV2 {
+                num_values: page_size_i32(slots)?, num_nulls: page_size_i32(nulls)?,
+                num_rows: page_size_i32(span.rows.end - span.rows.start)?, encoding: page_encoding,
+                def_levels_byte_length: page_size_i32(levels.len() - rep_len)?, rep_levels_byte_length: page_size_i32(rep_len)?,
+                is_compressed,
+            })
+        }
+        hdr.compressed_page_size = page_size_i32(packed.len())?
+        if options.page_crc { hdr.crc = .Some(std.hash.crc32(packed).to_i32()) }
+        let page_stats: Option<Statistics> = if options.page_statistics && column.statistics {
+            .Some(make_statistics(bounds, order, leaf, nulls, options.max_bound_bytes))
+        } else {
+            .None
+        }
+        let start: u64 = data.len()
+        write_page_header(mut data, hdr, page_stats)
+        uncompressed += data.len() - start + raw_size
+        data.push_bytes(packed)
+        offsets.page_locations.push(PageLocation {
+            offset: start.to_i64(), compressed_page_size: page_size_i32(data.len() - start)?, first_row_index: span.rows.start.to_i64(),
+        })
+        if leaf.phys_type == .ByteArray {
+            let bytes: u64 = if present > 0 { c.values.offsets[span.values.end] - c.values.offsets[span.values.start] } else { 0 }
+            offsets.unencoded_byte_array_data_bytes.push(bytes.to_i64())
+        }
+        if indexable {
+            index.null_pages.push(present == 0)
+            index.null_counts.push(nulls.to_i64())
+            if order == .Float { index.nan_counts.push(bounds.nan_count.to_i64()) }
+            if leaf.max_rep > 0 { index.repetition_level_histograms.append_copy(rep) }
+            if leaf.max_def > 1 { index.definition_level_histograms.append_copy(def) }
+            if bounds.min is .Some(min) && bounds.max is .Some(max) {
+                let (low, _) = short_bound(min, false, order, leaf, options.max_bound_bytes)
+                let (high, _) = short_bound(max, true, order, leaf, options.max_bound_bytes)
+                index.min_values.push(move low)
+                index.max_values.push(move high)
+            } else {
+                // A page of only NaNs has no bounds, and then the format forbids a column index.
+                if present > 0 { indexable = false }
+                index.min_values.push([])
+                index.max_values.push([])
+            }
+        }
+    }
+    let bytes: Vec<u8> = []
+    let encodings: Vec<Encoding> = []
+    let stats: Vec<PageEncodingStats> = []
+    if dictionary_pages > 0 {
+        values.clear()
+        packed.clear()
+        write_dictionary(dictionary, mut values)
+        compress_page(column.codec, values, mut scratch, mut packed)?
+        let hdr = PageHeader {
+            page_type: .DictionaryPage, uncompressed_page_size: page_size_i32(values.len())?,
+            compressed_page_size: page_size_i32(packed.len())?,
+            crc: if options.page_crc { .Some(std.hash.crc32(packed).to_i32()) } else { .None },
+            data_v1: .None, data_v2: .None,
+            dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: .Plain, is_sorted: false }),
+        }
+        write_page_header(mut bytes, hdr, .None)
+        uncompressed += bytes.len() + values.len()
+        bytes.push_bytes(packed)
+        encodings.push(.RleDictionary)
+        encodings.push(.Plain)
+        stats.push(PageEncodingStats { page_type: .DictionaryPage, encoding: .Plain, count: 1 })
+    }
+    let data_type: PageType = if options.page_version == .V1 { .DataPage } else { .DataPageV2 }
+    if dictionary_pages > 0 { stats.push(PageEncodingStats { page_type: data_type, encoding: .RleDictionary, count: dictionary_pages }) }
+    if other_pages > 0 {
+        stats.push(PageEncodingStats { page_type: data_type, encoding, count: other_pages })
+        if !encodings.contains(encoding) { encodings.push(encoding) }
+    }
+    if (leaf.max_def > 0 || leaf.max_rep > 0) && !encodings.contains(.Rle) { encodings.push(.Rle) }
+    let first_data: u64 = bytes.len()
+    for loc in mut offsets.page_locations { loc.offset += first_data.to_i64() }
+    bytes.append_move(move data)
+    if indexable { index.boundary_order = boundary_order(index, order) }
+    let nulls: u64 = c.null_count()
+    let sizes = SizeStatistics {}
+    if leaf.phys_type == .ByteArray { sizes.unencoded_byte_array_data_bytes = .Some(c.values.bytes.len().to_i64()) }
+    if leaf.max_rep > 0 { sizes.repetition_level_histogram = move total_rep }
+    if leaf.max_def > 1 { sizes.definition_level_histogram = move total_def }
+    let chunk_stats: Option<Statistics> = .None
+    if column.statistics {
+        let st = make_statistics(total, order, leaf, nulls, options.max_bound_bytes)
+        if other_pages == 0 && dictionary_pages > 0 { st.distinct_count = .Some(dictionary.keys.len().to_i64()) }
+        chunk_stats = .Some(move st)
+    }
+    let meta = ColumnMetaData {
+        phys_type: leaf.phys_type,
+        encodings: move encodings,
+        path_in_schema: leaf.path.clone(),
+        codec: column.codec,
+        num_values: c.num_slots().to_i64(),
+        total_uncompressed_size: uncompressed.to_i64(),
+        total_compressed_size: bytes.len().to_i64(),
+        data_page_offset: first_data.to_i64(),
+        index_page_offset: .None,
+        dictionary_page_offset: if dictionary_pages > 0 { .Some(0) } else { .None },
+        statistics: move chunk_stats,
+        encoding_stats: move stats,
+        size_statistics: .Some(move sizes),
+    }
+    ChunkOutput {
+        bytes: move bytes,
+        meta: move meta,
+        column_index: if indexable && !index.null_pages.is_empty() { .Some(move index) } else { .None },
+        offset_index: move offsets,
+    }
+}
+
+/// PLAIN size of a range of values.
+priv fn plain_size(v: Values, r: RowRange) -> u64 {
+    let n: u64 = r.end - r.start
+    match v.phys_type {
+        .Boolean => (n + 7) / 8,
+        .Int32 | .Float => n * 4,
+        .Int64 | .Double => n * 8,
+        .ByteArray => n * 4 + v.offsets[r.end] - v.offsets[r.start],
+        .Int96 | .FixedLenByteArray => n * v.width,
+    }
+}

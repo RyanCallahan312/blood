@@ -247,7 +247,7 @@ priv fn key_bytes(key: i64, width: u64) -> Vec<u8> {
 }
 
 /// Widen `into` to cover `more`.
-priv fn Bounds.merge(mut into: Bounds, more: Bounds, order: SortOrder, width: u64) {
+priv fn merge_bounds(mut into: Bounds, more: Bounds, order: SortOrder, width: u64) {
     into.nan_count += more.nan_count
     let .Some(min) = more.min else { return }
     let .Some(max) = more.max else { return }

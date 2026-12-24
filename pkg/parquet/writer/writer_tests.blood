@@ -6,7 +6,7 @@ priv const TYPES: [(PhysicalType, i32); 8] = [
 priv const ENCODINGS: [Encoding; 9] = [
     .Plain, .RleDictionary, .Rle, .DeltaBinaryPacked, .DeltaLengthByteArray, .DeltaByteArray, .ByteStreamSplit, .Alp, .PlainDictionary,
 ]
-priv const CODECS: [CompressionCodec; 6] = [.Uncompressed, .Snappy, .Gzip, .Zstd, .Lz4Raw, .Lz4]
+priv const CODECS: [CompressionCodec; 8] = [.Uncompressed, .Snappy, .Gzip, .Zstd, .Lz4Raw, .Lz4, .Brotli, .Lzo]
 
 /// `n` values of a type, starting with its extremes.
 priv fn sample_values(pt: PhysicalType, length: i32, n: u64) -> Values {
@@ -91,6 +91,21 @@ test "every type, encoding and codec round-trips in V1 pages" {
 
 test "every type, encoding and codec round-trips in V2 pages" {
     check_every_encoding(.V2)?
+}
+
+test "LZO pages hold liblzo2 blocks in Hadoop framing" {
+    let zstd = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<u8> = []
+    // Two blocks, the first in two chunks. Each chunk is "abc" from liblzo2 2.10.
+    let chunk: [u8] = b"\0\0\0\x07\x14abc\x11\0\0"
+    let page: Vec<u8> = [0, 0, 0, 6]
+    page.push_bytes(chunk)
+    page.push_bytes(chunk)
+    page.push_bytes([0u8, 0, 0, 3])
+    page.push_bytes(chunk)
+    decompress_page(.Lzo, page, 9, 100, mut zstd, mut out)?
+    assert out.view_of().eq(b"abcabcabc")
+    assert (try decompress_page(.Lzo, page, 8, 100, mut zstd, mut out)) is .Err(.InvalidLzo)
 }
 
 test "empty and all-null columns round-trip" {

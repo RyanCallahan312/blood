@@ -1486,7 +1486,9 @@ priv fn ll_compute_bands(d: ui.engine.Decl, s: ui.engine.Shown, pal: ui.Theme, t
                         field_slide_cur += 1u64
                     }
                     if has_field && !is_ml {
-                        run_tr = ui.engine.single_line_field_text_band(run_tr, size_pt)
+                        run_tr = single_line_field_text_band(
+                            run_tr, size_pt, s.scale_at(i), s.scale_y_at(i),
+                        )
                     }
                     let tr = ui.Rect.new(run_tr.x + dx, run_tr.y + dy, run_tr.w, run_tr.h)
                     let run_clip = if has_field || is_ml {

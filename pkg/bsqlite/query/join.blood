@@ -1189,16 +1189,69 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
     true
 }
 
-priv fn eval_tvf_const_guards(q: Query, t: TableRef, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
-    let raw: Vec<ExprId> = []
-    flatten_and(q, e, mut raw)
-    for ce in raw {
-        if pass2_row_cmp_target(q, ce) is .Some { continue }
-        if expr_has_src_ge(q, t, ce, 0, 0) { continue }
-        if expr_has_param_or_sub_mode(q, ce, true, 0) || expr_has_nondet(q, ce, 0) { continue }
-        if !eval_pred_fast(q, t, ce, tuple, mut tmp)? { return false }
+@derive(Copy, Eq)
+priv enum ConstGuardPass { TvfScalar, Scalar, RowCmp }
+
+/// Evaluate 0-column deterministic top-level `AND` conjuncts of `e` in forward
+/// order before scanning any row, matching SQLite `where.c` constant-term
+/// hoisting without allocating a scratch `Vec`. Returns `false` once a constant
+/// conjunct evaluates to false or NULL, and sets `saw_row_cmp` when a scalar
+/// pass skips a `RowListCmp` term for Pass 2.
+priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, sql: SqlState, pass: ConstGuardPass, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .And(a, b) => {
+            if !eval_const_guards_in(q, t, a, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)? { return false }
+            return eval_const_guards_in(q, t, b, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)?
+        }
+        .Alias(inner) if !(pass is .TvfScalar) &&
+            (node.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) == 0 &&
+            find_sub_by_target(q, e) is .None => {
+            return eval_const_guards_in(q, t, inner, sql, pass, depth + 1, mut saw_row_cmp, mut tmp)?
+        }
+        _ => (),
     }
-    true
+    if expr_has_src_ge(q, t, e, 0, 0) { return true }
+    let is_row_cmp = pass2_row_cmp_target(q, e) is .Some
+    if pass is .RowCmp {
+        if !is_row_cmp { return true }
+    } else if is_row_cmp {
+        saw_row_cmp = true
+        return true
+    }
+    if expr_has_param_or_sub_mode(q, e, true, 0) || expr_has_nondet(q, e, 0) { return true }
+    tmp.clear()
+    let empty = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql }
+    predicate(q, empty, e, mut tmp)? is .True
+}
+
+/// Evaluate statement-constant `WHERE` (or grouped `HAVING`) conjuncts in
+/// SQLite `where.c` order (Pass 1 scalar terms before Pass 2 `RowListCmp`
+/// terms) when the caller has already verified any rowid range is non-empty.
+priv fn eval_where_const_guards(q: Query, t: TableRef, e: ExprId, sql: SqlState) -> bool fails { Error } {
+    let tmp = std.bytes.Bytes.new()
+    let saw_row_cmp = false
+    if !eval_const_guards_in(q, t, e, sql, .Scalar, 0, mut saw_row_cmp, mut tmp)? { return false }
+    if !saw_row_cmp { return true }
+    eval_const_guards_in(q, t, e, sql, .RowCmp, 0, mut saw_row_cmp, mut tmp)?
+}
+
+/// Like `eval_where_const_guards`, skipping evaluation when contradictory
+/// rowid bounds already prove the scan empty (matching SQLite `where.c`).
+priv fn where_const_guards_ok(q: Query, t: TableRef, sql: SqlState) -> bool fails { Error } {
+    let .Some(fe) = q.filter else { return true }
+    if !t.without_rowid {
+        let range = RowRange {}
+        narrow_bound(q, t, fe, [], mut range)
+        if range.lo > range.hi { return true }
+    }
+    eval_where_const_guards(q, t, fe, sql)?
+}
+
+priv fn eval_tvf_const_guards(q: Query, t: TableRef, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    let saw_row_cmp = false
+    eval_const_guards_in(q, t, e, tuple.sql, .TvfScalar, 0, mut saw_row_cmp, mut tmp)?
 }
 
 priv fn eval_tvf_row_guards(mut q: Query, t: TableRef, lvl: u64, pass2: bool, e: ExprId, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {

@@ -3412,5 +3412,29 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         let re = try st_err.step(mut db)
         assert (try checked_finish(move st_err, mut db)) is .Err(.IntegerOverflow)
         assert re is .Err(.IntegerOverflow)
+        // Statement-constant WHERE and INNER JOIN ON conjuncts still evaluate before scanning on a NULL-only table.
+        assert tp_exec_err(mut db, "CREATE TABLE tn(flag INT); INSERT INTO tn VALUES (NULL); CREATE TABLE tu(k INT); INSERT INTO tu VALUES (1);") == "OK"
+        assert (try db.query("SELECT 1 FROM tn WHERE flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        let const_stmt = db.prepare("SELECT 1 FROM tn WHERE flag = 1 AND abs(-9223372036854775808) > 0")?
+        let const_step = try const_stmt.step(mut db)
+        assert (try checked_finish(move const_stmt, mut db)) is .Err(.IntegerOverflow)
+        assert const_step is .Err(.IntegerOverflow)
+        assert (try db.query_params("SELECT 1 FROM tn WHERE flag = 1 AND abs(?) > 0", [.Int(std.i64.MIN)])) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT flag = 1 AND abs(-9223372036854775808) > 0 AS c FROM tn WHERE c")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM tn WHERE flag = 1 AND (1, abs(-9223372036854775808)) = (1, 1)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM tn WHERE (1, 2) = (1, 1) AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE (1, abs(-9223372036854775808)) = (1, 1) AND 0") == ""
+        assert (try db.query("SELECT 1 FROM tn JOIN tu ON tn.flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM tn LEFT JOIN tu ON tn.flag = 1 AND abs(-9223372036854775808) > 0") == "1"
+        assert (try db.query("SELECT 1 FROM tn GROUP BY flag HAVING flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE 0 GROUP BY flag HAVING abs(-9223372036854775808) > 0") == ""
+        assert tp_rows(mut db, "SELECT count(*) FROM tn HAVING max(flag) = 1 AND abs(-9223372036854775808) > 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE 0 AND abs(-9223372036854775808) > 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE flag = 1 AND 1 = 0 AND abs(-9223372036854775808) > 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE rowid = 1 AND rowid = 2 AND abs(-9223372036854775808) > 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM tn WHERE flag = 1 AND abs(-9223372036854775808) > 0 LIMIT 0") == ""
+        assert tp_rows(mut db, "SELECT count(*) FROM tn WHERE flag = 1 AND 0") == "0"
+        assert (try db.exec("UPDATE tn SET flag = 2 WHERE flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert (try db.exec("DELETE FROM tn WHERE flag = 1 AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
     }
 }

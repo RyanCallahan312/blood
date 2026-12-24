@@ -196,6 +196,7 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
     c.walk.range = range
     let forced = q.sources[0].hint is .Force
     if range.lo > range.hi { c.resume = .End }
+    else if c.remaining > 0 && q.filter is .Some(fe) && !eval_where_const_guards(q, t, fe, live_sql(p))? { c.resume = .End }
     else if !forced && range.lo == range.hi { c.resume = .Point(range.lo) }
     else if c.rowids.len() > 0 { c.at = 0; c.resume = .Rowids }
     else if src.index is .Some(plan) && (forced || q.row_order is .None) {

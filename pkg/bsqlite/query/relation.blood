@@ -1042,8 +1042,7 @@ priv fn tvf_hidden_needs(q: Query, bindings: [CteBinding]) -> (bool, bool) {
 /// joined rows (leaving shared source tables untouched; the caller substitutes empty scratch tables).
 priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -> bool fails { Error } {
     if q.arms.len() > 0 || q.sources.len() == 0 { return true }
-    let has_any_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
-    if !has_any_tvf { return true }
+    let has_any_tvf = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
     let empty_tuple = Tuple { values: [], bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
     let tmp = std.bytes.Bytes.new()
     // Pass 1: hoist 0-column pure scalar + Pass-1 row-list constants (WHERE then INNER JOIN ON
@@ -1076,6 +1075,7 @@ priv fn eval_eager_tvfs(mut q: Query, t: TableRef, mut env: Scope, ids: [u64]) -
     if q.filter is .Some(fe) && !eval_tvf_row_guards(mut q, t, 0, true, fe, empty_tuple, mut pass2_skip, mut no_pins, mut tmp)? {
         return false
     }
+    if !has_any_tvf { return true }
     let src0 = q.sources[0]
     if (src0.tvf_kind is .None) || src0.tvf_args.len() == 0 { return true }
     let rv = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, sql: q.sql }

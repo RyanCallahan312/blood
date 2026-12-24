@@ -433,6 +433,20 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         q.stream = false
         q.need_cmp = q.need
     }
+    if !(env.pass is .Describe) {
+        let sql = live_sql(p)
+        let where_ok = if t.root != 0 { where_const_guards_ok(q, t, sql)? } else { empty_ids.len() == 0 }
+        if !where_ok && t.root != 0 && (!q.has_per_row_sub || !q.has_agg) {
+            let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
+            return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?
+        }
+        if where_ok && (t.root != 0 || ids.len > 0) && q.group_by.len() > 0 && q.having is .Some(he) {
+            if !eval_where_const_guards(q, t, he, sql)? {
+                let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
+                return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?
+            }
+        }
+    }
     if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
         if index is .Some(ix) && is_count_star_eq(q, ix) {
             let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?

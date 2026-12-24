@@ -211,21 +211,43 @@ priv struct ActiveOption {
     priv spellings: Vec<str>,
 }
 
+/// Generated `no-<name>` names (without leading `--`) that `scan.blood` resolves as negations
+/// of `s.args[ai]` on `path`: its long name and each bare alias, skipping empty names, `no-`
+/// names, exact-token aliases, and spellings owned by another argument on `path`.
+priv fn cmpl_negated_names(s: cli.Spec, path: Vec<u64>, ai: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Flag { long, negatable: true, aliases, .. } = s.args[ai].form else { return out }
+    if long.len() > 0 && !long.starts_with("no-")
+        && arg_owns_negate(s, path, ai, "--no-$long") {
+        cmpl_push(mut out, "no-$long")
+    }
+    for alias in aliases {
+        if alias.len() > 0 && !cli.internal.is_exact_alias(alias) && !alias.starts_with("no-")
+            && arg_owns_negate(s, path, ai, "--no-$alias") {
+            cmpl_push(mut out, "no-$alias")
+        }
+    }
+    out
+}
+
 /// Every word a shell may offer at command `cmd` (including its `default_child` chain): its short
-/// and long flags, aliases and child command names, plus `-h`/`--help` and, at the root,
-/// `-V`/`--version` when the spec has one and no spelling in `cmd`, an ancestor, or its
-/// `default_child` chain claims it.
+/// and long flags, aliases, owned generated `--no-` forms, and child command names, plus
+/// `-h`/`--help` and, at the root, `-V`/`--version` when the spec has one and no spelling in
+/// `cmd`, an ancestor, or its `default_child` chain claims it.
 priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
     let c: u64 = cmd.id.to_u64()
     let out: Vec<str> = []
     let seen: Set<str> = Set.new()
+    let path = cmd_path_ids(s, c)
     let chain: Vec<u64> = cmd_default_chain(s, c)
     for scope in chain {
-        for a in s.args {
+        for idx in 0..s.args.len() {
+            let a = s.args[idx]
             if a.cmd == scope {
                 match a.form {
-                    ArgForm.Positional => (),
-                    ArgForm.Flag { short, long, aliases, .. } | ArgForm.Option { short, long, aliases, .. } => {
+                    .Positional => (),
+                    .Flag { short, long, aliases, .. }
+                        | .Option { short, long, aliases, .. } => {
                         if short is .Some(value) {
                             cmpl_push_seen(mut out, mut seen, "-$value")
                         }
@@ -236,6 +258,9 @@ priv fn complete_words(s: cli.Spec, cmd: cli.CmdId) -> Vec<str> {
                             } else {
                                 cmpl_push_seen(mut out, mut seen, "--$alias")
                             }
+                        }
+                        for neg in cmpl_negated_names(s, path, idx) {
+                            cmpl_push_seen(mut out, mut seen, "--$neg")
                         }
                     },
                 }
@@ -337,6 +362,7 @@ priv fn cmpl_cmd_options(s: cli.Spec, cmd: u64) -> Vec<ActiveOption> {
     let out: Vec<ActiveOption> = []
     let seen: Vec<str> = []
     let seen_set: Set<str> = Set.new()
+    let path = cmd_path_ids(s, cmd)
     let scopes: Vec<u64> = cmd_option_scopes(s, cmd)
     for scope in scopes {
         for idx in 0..s.args.len() {
@@ -344,6 +370,11 @@ priv fn cmpl_cmd_options(s: cli.Spec, cmd: u64) -> Vec<ActiveOption> {
             if a.cmd == scope && !(a.form is ArgForm.Positional) {
                 let is_opt: bool = a.form is ArgForm.Option
                 let spellings: Vec<str> = cmpl_spellings(a)
+                if !is_opt {
+                    for neg in cmpl_negated_names(s, path, idx) {
+                        spellings.push("--$neg")
+                    }
+                }
                 let active: Vec<str> = []
                 for spelling in mut spellings {
                     if !seen_set.is_empty() {

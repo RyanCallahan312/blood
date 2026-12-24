@@ -83,13 +83,15 @@ priv fn zsh_builtin_spec(short_flag: str, has_short: bool, long_flag: str, has_l
     zsh_flags(names, .Once, cmpl_zdesc(label))
 }
 
-priv fn zsh_spec(a: cli.Arg) -> str {
+priv fn zsh_spec(a: cli.Arg, negations: Vec<str>) -> str {
     let desc = cmpl_zdesc(cli.internal.first_line(a.help))
     match a.form {
         .Positional => zsh_pos_spec(a, 0),
         .Flag { short, long, aliases, count, .. } => {
             let repeat: ZshRepeat = if count { .Many } else { .Once }
-            zsh_flags(zsh_spellings(short, long, aliases), repeat, desc)
+            let names = zsh_spellings(short, long, aliases)
+            for neg in negations { cmpl_push(mut names, "--$neg") }
+            zsh_flags(names, repeat, desc)
         },
         .Option { short, long, aliases, last_wins, .. } => {
             let names = zsh_spellings(short, long, aliases)
@@ -160,14 +162,17 @@ priv fn zsh_cmd_func(s: cli.Spec, cmd: u64) -> str {
     }
     let arg_specs: Vec<str> = []
     let pos_args: Vec<u64> = []
+    let path = cmd_path_ids(s, cmd)
     let chain: Vec<u64> = cmd_default_chain(s, cmd)
     for scope in chain {
         for idx in 0..s.args.len() {
             let a = s.args[idx]
             if a.cmd == scope {
                 match a.form {
-                    ArgForm.Positional => pos_args.push(idx),
-                    ArgForm.Flag { .. } | ArgForm.Option { .. } => arg_specs.push(zsh_spec(a)),
+                    .Positional => pos_args.push(idx),
+                    .Flag | .Option => {
+                        arg_specs.push(zsh_spec(a, cmpl_negated_names(s, path, idx)))
+                    },
                 }
             }
         }

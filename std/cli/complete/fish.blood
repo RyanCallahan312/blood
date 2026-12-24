@@ -78,18 +78,20 @@ priv fn fish_entries(s: cli.Spec, cmd: u64) -> str {
     let prog = s.cmds[0].name
     let cp: str = "complete -c '${cmpl_fish(prog)}'"
     let cond: str = fish_condition(s, cmd)
+    let path = cmd_path_ids(s, cmd)
     let chain: Vec<u64> = cmd_default_chain(s, cmd)
     for scope in chain {
-        for a in s.args {
+        for idx in 0..s.args.len() {
+            let a = s.args[idx]
             if a.cmd == scope {
                 match a.form {
-                    ArgForm.Positional => {
+                    .Positional => {
                         let hint: ArgHint = cmpl_hint(a)
                         if !(hint.kind is CompleteKind.Auto || hint.kind is CompleteKind.Files) {
                             out.push("$cp -n '$cond' -f${fish_action(hint)}\n")
                         }
                     },
-                    ArgForm.Flag { short, long, aliases, .. } => {
+                    .Flag { short, long, aliases, .. } => {
                         let desc: str = cmpl_fish(cli.internal.first_line(a.help))
                         let line: str = "$cp -n '$cond'"
                         if short is .Some(value) { line.push(" -s '${cmpl_fish(value)}'") }
@@ -97,6 +99,9 @@ priv fn fish_entries(s: cli.Spec, cmd: u64) -> str {
                         out.push(line)
                         for alias in aliases {
                             out.push(fish_alias_entry(cp, cond, alias, desc, false, ArgHint {}))
+                        }
+                        for neg in cmpl_negated_names(s, path, idx) {
+                            out.push(fish_alias_entry(cp, cond, neg, desc, false, ArgHint {}))
                         }
                     },
                     ArgForm.Option { short, long, aliases, .. } => {

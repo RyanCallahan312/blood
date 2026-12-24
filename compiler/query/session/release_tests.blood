@@ -1477,39 +1477,24 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
             let _ = cs.selected.remove(group_root)
 
             // Malformed inputs on `root` fail `.Invalid` even with `closed_full` populated.
-
-            let bad_entry = LinkInputs {
-                request: LinkRequest {
-                    roots: .Main(as_lineage(other_id)), ..link.request.clone()
-                },
-                ..link.clone()
-            }
+            let bad_entry = link.clone()
+            bad_entry.request.roots = .Main(as_lineage(other_id))
             assert (try cs.closed_with_link(root, bad_entry)) is .Err(.Invalid)
 
-            let bad_tests = LinkInputs {
-                request: LinkRequest {
-                    roots: .Tests([as_lineage(main_id)]), ..link.request.clone()
-                },
-                ..link.clone()
-            }
+            let bad_tests = link.clone()
+            bad_tests.request.roots = .Tests([as_lineage(main_id)])
             assert (try cs.closed_with_link(root, bad_tests)) is .Err(.Invalid)
 
-            let bad_target = LinkInputs {
-                request: LinkRequest { target: "wasm32-unknown-unknown", ..link.request.clone() },
-                ..link.clone()
-            }
+            let bad_target = link.clone()
+            bad_target.request.target = "wasm32-unknown-unknown"
             assert (try cs.closed_with_link(root, bad_target)) is .Err(.Invalid)
 
-            let bad_state = LinkInputs {
-                request: LinkRequest { state: .Some(main_id), ..link.request.clone() },
-                ..link.clone()
-            }
+            let bad_state = link.clone()
+            bad_state.request.state = .Some(main_id)
             assert (try cs.closed_with_link(root, bad_state)) is .Err(.Invalid)
 
-            let bad_exports = LinkInputs {
-                request: LinkRequest { exports: [as_lineage(main_id)], ..link.request.clone() },
-                ..link.clone()
-            }
+            let bad_exports = link.clone()
+            bad_exports.request.exports = [as_lineage(main_id)]
             assert (try cs.closed_with_link(root, bad_exports)) is .Err(.Invalid)
 
             let ordered_target = CloseTarget {

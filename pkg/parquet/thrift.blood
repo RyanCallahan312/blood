@@ -60,6 +60,26 @@ pub enum Error {
     ColumnNotFound { name: str },
     InvalidQuery { msg: str },
     SizeLimit,
+    InvalidLz4,
+    InvalidBrotli,
+    InvalidLzo,
+    /// An encoded value stream is malformed.
+    InvalidEncoding { encoding: Encoding },
+    /// Repetition or definition levels are malformed or disagree with the page header.
+    InvalidLevels,
+    /// The page body doesn't match its CRC-32.
+    CrcMismatch,
+    /// A column index, offset index or bloom filter is malformed.
+    InvalidIndex,
+    InvalidSchema { msg: str },
+    /// The caller passed data that can't be written with this schema or these options.
+    InvalidArgument { msg: str },
+    UnsupportedEncryption,
+    /// The file or column is encrypted and no key was given for it.
+    MissingKey { column: str },
+    /// Decryption failed: the key or AAD is wrong, or the bytes were altered.
+    AuthenticationFailed,
+    InvalidVariant { msg: str },
 }
 
 /// Exact two's-complement signed 128-bit integer accumulator (`hi * 2^64 + lo`).

@@ -1,0 +1,137 @@
+/// Leaf columns of a schema, with the levels and annotation of each.
+namespace parquet
+
+/// Deepest group nesting accepted in a schema.
+pub const MAX_SCHEMA_DEPTH: u64 = 256
+
+/// Refuse a schema the query functions can't scan: one with groups or repeated columns.
+priv fn require_flat_schema(schema: Vec<SchemaElement>) fails { Error } {
+    if schema.is_empty() {
+        fail .UnsupportedSchema { msg: "empty schema" }
+    }
+    let .Some(root_children) = schema[0].num_children else {
+        fail .UnsupportedSchema { msg: "root schema element missing num_children" }
+    }
+    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
+        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
+    }
+    for i in 1..schema.len() {
+        if schema[i].phys_type is .None {
+            fail .UnsupportedSchema { msg: "nested group column is not supported" }
+        }
+        if schema[i].repetition is .Some(.Repeated) {
+            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
+        }
+    }
+}
+
+/// Annotation that applies to a schema element: `logicalType` first, then `ConvertedType`.
+pub fn SchemaElement.annotation(e: SchemaElement) -> Option<LogicalType> {
+    if e.logical_type is .Some(lt) {
+        return .Some(lt.clone())
+    }
+    let code = e.converted_type?
+    LogicalType.from_converted(code, e.precision, e.scale)
+}
+
+@derive(Copy)
+priv struct OpenGroup {
+    priv left: u64,
+    priv max_def: u64,
+    priv max_rep: u64,
+}
+
+/// List the leaves of a depth-first schema.
+priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<ColumnOrder>) -> Vec<LeafColumn> fails { Error } {
+    if schema.is_empty() {
+        fail .UnsupportedSchema { msg: "empty schema" }
+    }
+    let .Some(root_children) = schema[0].num_children else {
+        fail .UnsupportedSchema { msg: "root schema element missing num_children" }
+    }
+    if root_children < 0 {
+        fail .InvalidSchema { msg: "negative child count" }
+    }
+    let leaves: Vec<LeafColumn> = Vec.with_capacity(capped_reserve(schema.len()))
+    let open: Vec<OpenGroup> = [OpenGroup { left: root_children.to_u64(), max_def: 0, max_rep: 0 }]
+    let path: Vec<str> = []
+    for i in 1..schema.len() {
+        while open.len() > 0 && open[open.len() - 1].left == 0 {
+            open.truncate(open.len() - 1)
+            if !path.is_empty() { path.truncate(path.len() - 1) }
+        }
+        if open.is_empty() {
+            fail .InvalidSchema { msg: "schema has elements outside the root" }
+        }
+        let top: u64 = open.len() - 1
+        open[top].left -= 1
+        let rep: RepetitionType = schema[i].repetition ?? .Optional
+        let max_def: u64 = open[top].max_def + (if rep == .Required { 0u64 } else { 1u64 })
+        let max_rep: u64 = open[top].max_rep + (if rep == .Repeated { 1u64 } else { 0u64 })
+        let .Some(pt) = schema[i].phys_type else {
+            let .Some(n) = schema[i].num_children else {
+                fail .InvalidSchema { msg: "schema element is neither a group nor a column" }
+            }
+            if n < 0 { fail .InvalidSchema { msg: "negative child count" } }
+            if open.len() >= MAX_SCHEMA_DEPTH { fail .DepthLimit }
+            open.push(OpenGroup { left: n.to_u64(), max_def, max_rep })
+            path.push(schema[i].name.clone())
+            continue
+        }
+        if schema[i].num_children is .Some(n) && n != 0 {
+            fail .InvalidSchema { msg: "column has children" }
+        }
+        let type_length: i32 = schema[i].type_length ?? 0
+        if pt == .FixedLenByteArray && type_length < 0 {
+            fail .InvalidSchema { msg: "negative type_length" }
+        }
+        let annotation = schema[i].annotation()
+        let usable: bool = match annotation {
+            .Some(lt) => lt.fits(pt, type_length),
+            .None => true,
+        }
+        let at: u64 = leaves.len()
+        let order: ColumnOrder = if at < col_orders.len() { col_orders[at] } else { .Undefined }
+        let full_path: Vec<str> = path.clone()
+        full_path.push(schema[i].name.clone())
+        leaves.push(LeafColumn {
+            col_index: at,
+            name: schema[i].name.clone(),
+            phys_type: pt,
+            repetition: rep,
+            type_length,
+            is_unsigned: schema[i].is_unsigned,
+            is_non_lex_bytes: schema[i].is_non_lex_bytes,
+            has_type_defined_order: usable && order == .TypeDefined,
+            path: move full_path,
+            schema_index: i,
+            max_def,
+            max_rep,
+            logical_type: if usable { move annotation } else { .None },
+            order: if usable { order } else { .Undefined },
+        })
+    }
+    for g in open {
+        if g.left != 0 { fail .InvalidSchema { msg: "schema ends inside a group" } }
+    }
+    if col_orders.len() != 0 && col_orders.len() != leaves.len() {
+        for leaf in mut leaves {
+            leaf.order = .Undefined
+            leaf.has_type_defined_order = false
+        }
+    }
+    leaves
+}
+
+/// Dotted path of the leaf, the form tools print and `find_leaf` accepts.
+pub fn LeafColumn.dotted_path(leaf: LeafColumn) -> str {
+    std.text.join(leaf.path, ".")
+}
+
+/// Find a leaf by its dotted path, such as `a.list.element`.
+pub fn find_leaf(meta: FileMetaData, path: str) -> u64 fails { Error } {
+    for i in 0..meta.leaves.len() {
+        if meta.leaves[i].dotted_path() == path { return i }
+    }
+    fail .ColumnNotFound { name: path.clone() }
+}

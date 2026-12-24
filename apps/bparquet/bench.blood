@@ -1,0 +1,35 @@
+/// Timing reads and writes of each column of a file, on one thread and in memory.
+namespace bparquet
+
+/// One line for each column: its path, then the fewest microseconds a read and a write took, and the
+/// size it was written with.
+priv fn time_columns(file: [u8], runs: u64, options: parquet.WriteOptions, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    for i in 0..meta.leaves.len() {
+        let read: u64 = std.u64.MAX
+        let wrote: u64 = std.u64.MAX
+        let size: u64 = 0
+        let columns: Vec<parquet.Column> = []
+        for _ in 0..runs {
+            columns.clear()
+            let timer = std.time.Timer.start()
+            for rg in 0..meta.row_groups.len() { columns.push(parquet.read_column(file, meta, rg, i, parquet.ReadOptions {})?) }
+            read = std.num.min(read, timer.elapsed_ns() / 1000)
+        }
+        let leaf = meta.leaves[i]
+        if leaf.path.len() == 1 {
+            let schema: Vec<parquet.SchemaElement> = [parquet.SchemaElement.group("schema", .Required, 1), meta.schema[leaf.schema_index].clone()]
+            for _ in 0..runs {
+                let timer = std.time.Timer.start()
+                let w = parquet.FileWriter.new(schema.clone(), options.clone())?
+                for k in 0..columns.len() { w.write_row_group(columns.view_of()[k..k + 1])? }
+                let (bytes, _) = parquet.FileWriter.finish(move w)?
+                wrote = std.num.min(wrote, timer.elapsed_ns() / 1000)
+                size = bytes.len()
+            }
+        } else {
+            wrote = 0
+        }
+        out.push_str("${leaf.dotted_path()} ${read} ${wrote} ${size}\n")
+    }
+}

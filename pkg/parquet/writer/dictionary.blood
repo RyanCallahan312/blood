@@ -1,9 +1,17 @@
 /// Collecting a column's distinct values while it's written.
 namespace parquet
 
+/// Slot of the hash table. The key sits beside the entry number, so a lookup touches one cache line.
+@derive(Copy)
+priv struct Slot {
+    priv key: u64 = 0,
+    /// Entry number plus one, or 0 for an empty slot.
+    priv entry: u64 = 0,
+}
+
 priv struct Dictionary {
-    /// Open-addressed table of entry numbers plus one. Its length is a power of two.
-    priv table: Vec<u32> = [],
+    /// Open-addressed table. Its length is a power of two.
+    priv table: Vec<Slot> = [],
     /// Bits of numeric entries, or hashes of byte entries.
     priv keys: Vec<u64> = [],
     /// Byte entries.
@@ -14,24 +22,25 @@ priv struct Dictionary {
 
 priv fn new_dictionary(pt: PhysicalType, width: u64) -> Dictionary {
     let values = Values.new(pt, width.to_i32())
-    Dictionary { table: Vec.filled(1024, 0), values: move values }
+    Dictionary { table: Vec.filled(1024, Slot {}), values: move values }
 }
 
 @inline(always)
 @overflow(wrap)
-priv fn mix_key(key: u64) -> u64 {
-    let h: u64 = key * 0x9e3779b97f4a7c15
-    h ^ (h >> 32)
+priv fn first_slot(key: u64, mask: u64) -> u64 {
+    // Rounded decimals differ in few bits, and only the top bits of the product depend on all of them.
+    let h: u64 = (key ^ (key >> 32)) * 0x9e3779b97f4a7c15
+    h >> mask.leading_zeros()
 }
 
 @overflow(wrap)
 priv fn grow_table(mut d: Dictionary) {
     let size: u64 = d.table.len() * 2
-    d.table = Vec.filled(size, 0)
+    d.table = Vec.filled(size, Slot {})
     for i in 0..d.keys.len() {
-        let at: u64 = mix_key(d.keys[i]) & (size - 1)
-        while d.table[at] != 0 { at = (at + 1) & (size - 1) }
-        d.table[at] = i.to_u32() + 1
+        let at: u64 = first_slot(d.keys[i], size - 1)
+        while d.table[at].entry != 0 { at = (at + 1) & (size - 1) }
+        d.table[at] = Slot { key: d.keys[i], entry: i + 1 }
     }
 }
 
@@ -63,22 +72,22 @@ priv fn intern_numbers(
     for i in from..to {
         let key: u64 = key_at(i)
         let mask: u64 = d.table.len() - 1
-        let at: u64 = mix_key(key) & mask
-        let found: u32 = 0
+        let at: u64 = first_slot(key, mask)
+        let found = Slot {}
         loop {
             found = d.table[at]
-            if found == 0 || d.keys[found.to_u64() - 1] == key { break }
+            if found.entry == 0 || found.key == key { break }
             at = (at + 1) & mask
         }
-        if found == 0 {
+        if found.entry == 0 {
             if d.size + width > limit { return false }
             d.keys.push(key)
             d.size += width
-            found = d.keys.len().to_u32()
+            found = Slot { key, entry: d.keys.len() }
             d.table[at] = found
             if d.keys.len() * 2 > mask { grow_table(mut d) }
         }
-        indices.push(found - 1)
+        indices.push((found.entry - 1).to_u32())
     }
     true
 }
@@ -91,25 +100,23 @@ priv fn intern_bytes(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u6
         let x: [u8] = v.bytes_at(i)
         let key: u64 = std.hash.xxh64(x, 0)
         let mask: u64 = d.table.len() - 1
-        let at: u64 = mix_key(key) & mask
-        let found: u32 = 0
+        let at: u64 = first_slot(key, mask)
+        let found = Slot {}
         loop {
             found = d.table[at]
-            if found == 0 { break }
-            let entry: u64 = found.to_u64() - 1
-            if d.keys[entry] == key && std.bytes.eq(d.values.bytes_at(entry), x) { break }
+            if found.entry == 0 || (found.key == key && std.bytes.eq(d.values.bytes_at(found.entry - 1), x)) { break }
             at = (at + 1) & mask
         }
-        if found == 0 {
+        if found.entry == 0 {
             if d.size + x.len() + prefix > limit { return false }
             d.keys.push(key)
             d.size += x.len() + prefix
             append_values(v, i, i + 1, mut d.values)
-            found = d.keys.len().to_u32()
+            found = Slot { key, entry: d.keys.len() }
             d.table[at] = found
             if d.keys.len() * 2 > mask { grow_table(mut d) }
         }
-        indices.push(found - 1)
+        indices.push((found.entry - 1).to_u32())
     }
     true
 }

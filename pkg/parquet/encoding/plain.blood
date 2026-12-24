@@ -1,12 +1,27 @@
 /// PLAIN values, dictionary lookups and repetition or definition levels for any column type.
 namespace parquet
 
+/// Append `load(src, i)` for each `i` below `count`. It fills a small block and then copies that, because
+/// adding values one by one checks the capacity each time.
 @inline(always)
 @overflow(wrap)
-priv fn push_loaded<T: std.Copy>(src: [u8], count: u64, mut out: Vec<T>, load: ([u8], u64) -> T) {
+priv fn push_loaded<T: std.Copy>(src: [u8], count: u64, zero: T, mut out: Vec<T>, load: ([u8], u64) -> T) {
+    push_blocks(count, zero, mut out) { i => load(src, i) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_blocks<T: std.Copy>(count: u64, zero: T, mut out: Vec<T>, value_at: u64 -> T) {
+    if count == 0 { return }
     out.reserve(count)
-    for i in 0..count {
-        out.push(load(src, i))
+    let block: Vec<T> = Vec.filled(std.num.min(count, 1024), zero.clone())
+    let at: u64 = 0
+    while at < count {
+        let n: u64 = std.num.min(block.len(), count - at)
+        block.truncate(n)
+        for i in 0..n { block[i] = value_at(at + i) }
+        out.append_copy(block)
+        at += n
     }
 }
 
@@ -22,23 +37,23 @@ priv fn decode_plain(src: [u8], count: u64, max_bytes: u64, mut out: Values) fai
     match out.phys_type {
         .Boolean => {
             if count > src.len() * 8 { fail .Truncated }
-            push_loaded(src, count, mut out.bools) { s, i => (s[i >> 3] >> (i & 7).to_u8()) & 1 == 1 }
+            push_loaded(src, count, false, mut out.bools) { s, i => (s[i >> 3] >> (i & 7).to_u8()) & 1 == 1 }
         },
         .Int32 => {
             require_fixed(src, count, 4)?
-            push_loaded(src, count, mut out.i32s) { s, i => std.bytes.load_i32_le(s, i * 4) }
+            push_loaded(src, count, 0i32, mut out.i32s) { s, i => std.bytes.load_i32_le(s, i * 4) }
         },
         .Int64 => {
             require_fixed(src, count, 8)?
-            push_loaded(src, count, mut out.i64s) { s, i => std.bytes.load_i64_le(s, i * 8) }
+            push_loaded(src, count, 0i64, mut out.i64s) { s, i => std.bytes.load_i64_le(s, i * 8) }
         },
         .Float => {
             require_fixed(src, count, 4)?
-            push_loaded(src, count, mut out.f32s) { s, i => std.f32.from_bits(std.bytes.load_u32_le(s, i * 4)) }
+            push_loaded(src, count, 0.0f32, mut out.f32s) { s, i => std.f32.from_bits(std.bytes.load_u32_le(s, i * 4)) }
         },
         .Double => {
             require_fixed(src, count, 8)?
-            push_loaded(src, count, mut out.f64s) { s, i => std.f64.from_bits(std.bytes.load_u64_le(s, i * 8)) }
+            push_loaded(src, count, 0.0f64, mut out.f64s) { s, i => std.f64.from_bits(std.bytes.load_u64_le(s, i * 8)) }
         },
         .ByteArray => decode_plain_byte_arrays(src, count, max_bytes, mut out)?,
         .Int96 | .FixedLenByteArray => {
@@ -162,12 +177,11 @@ priv fn push_levels(levels: [u32], max_level: u64, mut out: Vec<u16>) -> u64 fai
     let at_max: u64 = 0
     let highest: u32 = 0
     let top: u32 = max_level.to_u32()
-    out.reserve(levels.len())
     for level in levels {
-        if level > highest { highest = level }
-        if level == top { at_max += 1 }
-        out.push(level.to_u16())
+        highest = std.num.max(highest, level)
+        at_max += if level == top { 1u64 } else { 0u64 }
     }
     if highest > top { fail .InvalidLevels }
+    push_blocks(levels.len(), 0u16, mut out) { i => levels[i].to_u16() }
     at_max
 }

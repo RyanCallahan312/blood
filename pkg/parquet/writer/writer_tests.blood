@@ -275,3 +275,13 @@ test "a dictionary in ascending order says so" {
         assert d.is_sorted == sorted
     }
 }
+
+test "a file can hold more row groups than an ordinal can count" {
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int32)], WriteOptions { page_index: false })?
+    let row: Vec<Column> = [Column { values: sample_values(.Int32, 0, 1), num_rows: 1 }]
+    for _ in 0..32769u64 { w.write_row_group(row)? }
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    assert meta.num_rows == 32769 && meta.row_groups[32767].ordinal == .Some(32767) && meta.row_groups[32768].ordinal is .None
+    assert read_column(file, meta, 32768, 0, ReadOptions {})?.values.i32s == [std.i32.MIN]
+}

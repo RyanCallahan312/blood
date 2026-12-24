@@ -39,7 +39,9 @@ priv fn emit_scan_decode_one(
     // Every other read of `dec.types` comes first, so the one branch that answers body marks takes it.
     // Runs on post-rewrite `dec` so runtime-marker `CCall`s and `PerfCounter.NowNs` are already `Call`s.
     let target_reach = emit_target_reach_scan(dec.function, dec.types, dec.refs, target)
-    let local = blood.link.unit_local_cones(dec.function, dec.types)
+    let local = blood.link.unit_local_cones(
+        dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags,
+    )
     let alloc_facts = blood.link.unit_local_alloc_facts(dec.function, dec.types.view_of(), dec.refs.view_of(), alloc_tags)
     let resolved: Option<ResolvedCallee> = if need_resolved {
         let rc = try {
@@ -69,7 +71,7 @@ priv fn emit_scan_decode_one(
         uses_arena: dec.function.uses_arena,
         arena_pre_adopt: emit_arena_pre_adopt(dec.function),
         local_arena: local.arena,
-        local_frame: local.frame,
+        local_frame: local.frame || alloc_facts.local_may_alloc,
         local_may_alloc: alloc_facts.local_may_alloc,
         has_heap_budget: alloc_facts.has_heap_budget,
         process: dec.process is blood.link.ProcessUse.Used,

@@ -215,6 +215,12 @@ priv fn cone_test_id(def: u32) -> blood.link.UnitId {
     blood.link.unit_id_name(public_symbol("cone.test_$def"))
 }
 
+priv fn cone_local_bare(f: BirFunction, types: [BirTypeNode]) -> blood.link.UnitCones {
+    let no_refs: [Option<blood.link.DefRef>] = []
+    let no_tags: [(u32, u8)] = []
+    blood.link.unit_local_cones(f, types, no_refs, no_tags)
+}
+
 priv fn cone_test_wire_ids(w: BirWire) -> (Set<blood.link.UnitId>, Set<blood.link.UnitId>) {
     let edges = Map.new<blood.link.UnitId, blood.link.UnitEdges>()
     let local_arena = Map.new<blood.link.UnitId, bool>()
@@ -223,7 +229,7 @@ priv fn cone_test_wire_ids(w: BirWire) -> (Set<blood.link.UnitId>, Set<blood.lin
     for i in 0..w.module.functions.len() {
         let f = w.module.functions[i].function
         let id = cone_test_id(f.def)
-        let c = blood.link.unit_local_cones(f, types)
+        let c = cone_local_bare(f, types.view_of())
         local_arena.insert(id, c.arena)
         local_frame.insert(id, c.frame)
         let callees: Vec<blood.link.UnitId> = []
@@ -259,45 +265,73 @@ test "closed-bundle cones keep fails-only values outside both cones and propagat
         quiet_inst(BirOp.MakeEnum { dst: 0, enum_hash: 9, variant_idx: 0, fields: [] }),
         quiet_inst(BirOp.TraceFail { step: BirFailStep.Raise }),
     ], Option.Some(res_enum))
-    let cf = blood.link.unit_local_cones(fails_fn, types.clone())
-    assert !cf.arena && !cf.frame
-    let arena_op = tls_cone_fn(2, [quiet_inst(BirOp.ArenaAllocSlice { dst: 0, elem_ty: 0, len: 0, init: 0 })], Option.None)
-    let ca = blood.link.unit_local_cones(arena_op, types.clone())
-    assert ca.arena && ca.frame
+    let cf = cone_local_bare(fails_fn, types.view_of())
+    assert !cf.arena
+    assert !cf.frame
+    let arena_op = tls_cone_fn(
+        2, [quiet_inst(BirOp.ArenaAllocSlice { dst: 0, elem_ty: 0, len: 0, init: 0 })], Option.None,
+    )
+    let ca = cone_local_bare(arena_op, types.view_of())
+    assert ca.arena
+    assert ca.frame
     let frame_op = tls_cone_fn(3, [quiet_inst(BirOp.DropSlot { slot: 0 })], Option.None)
-    let cd = blood.link.unit_local_cones(frame_op, types.clone())
-    assert !cd.arena && cd.frame
-    let rec_op = tls_cone_fn(6, [quiet_inst(BirOp.ConstructRec { dst: 0, enum_hash: 9, variant_idx: 0, fields: [] })], Option.None)
-    let cr = blood.link.unit_local_cones(rec_op, types.clone())
-    assert !cr.arena && cr.frame
-    let take_op = tls_cone_fn(7, [quiet_inst(BirOp.TakeRec { dst: 0, owner: 0, enum_hash: 9, variant_idx: 0, field_idx: 0 })], Option.None)
-    let ct = blood.link.unit_local_cones(take_op, types.clone())
-    assert !ct.arena && ct.frame
-    let indirect_op = tls_cone_fn(4, [quiet_inst(BirOp.CallFn { dst: 0, callee: 0, args: [] })], Option.None)
-    let ci = blood.link.unit_local_cones(indirect_op, types.clone())
-    assert ci.arena && ci.frame
-    let extern_op = tls_cone_fn(5, [quiet_inst(BirOp.CCall {
-        dst: 0, errno: Option.None,
-        sig: CSignature { symbol: "cone_ext", kind: FfiKind.Plain, params: [], ret: CRet.Void, errno: false, variadic_from: Option.None, callbacks: [] },
-        args: [],
-    })], Option.None)
-    let ce = blood.link.unit_local_cones(extern_op, types.clone())
-    assert ce.arena && ce.frame
+    let cd = cone_local_bare(frame_op, types.view_of())
+    assert !cd.arena
+    assert cd.frame
+    let rec_op = tls_cone_fn(
+        6,
+        [quiet_inst(BirOp.ConstructRec { dst: 0, enum_hash: 9, variant_idx: 0, fields: [] })],
+        Option.None,
+    )
+    let cr = cone_local_bare(rec_op, types.view_of())
+    assert !cr.arena
+    assert cr.frame
+    let take_op = tls_cone_fn(
+        7,
+        [quiet_inst(BirOp.TakeRec {
+            dst: 0, owner: 0, enum_hash: 9, variant_idx: 0, field_idx: 0,
+        })],
+        Option.None,
+    )
+    let ct = cone_local_bare(take_op, types.view_of())
+    assert !ct.arena
+    assert ct.frame
+    let indirect_op = tls_cone_fn(
+        4, [quiet_inst(BirOp.CallFn { dst: 0, callee: 0, args: [] })], Option.None,
+    )
+    let ci = cone_local_bare(indirect_op, types.view_of())
+    assert ci.arena
+    assert ci.frame
+    let ext_sig = CSignature {
+        symbol: "cone_ext", kind: FfiKind.Plain, params: [], ret: CRet.Void,
+        errno: false, variadic_from: Option.None, callbacks: [],
+    }
+    let extern_op = tls_cone_fn(
+        5, [quiet_inst(BirOp.CCall { dst: 0, errno: Option.None, sig: ext_sig, args: [] })],
+        Option.None,
+    )
+    let ce = cone_local_bare(extern_op, types.view_of())
+    assert ce.arena
+    assert ce.frame
 
     let str_fn = tls_cone_fn(8, [], Option.None)
     str_fn.params = [BirParam { name: "s", slot: 0, ty: 1, convention: ParamConvention.Read }]
     let str_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Str]
-    let cs = blood.link.unit_local_cones(str_fn, str_types)
-    assert !cs.arena && cs.frame
+    let cs = cone_local_bare(str_fn, str_types.view_of())
+    assert !cs.arena
+    assert cs.frame
     let scalar_fn = tls_cone_fn(9, [], Option.None)
     scalar_fn.params = [BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read }]
-    let scalar_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }]
-    let csc = blood.link.unit_local_cones(scalar_fn, scalar_types)
-    assert !csc.arena && !csc.frame
+    let scalar_types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 },
+    ]
+    let csc = cone_local_bare(scalar_fn, scalar_types.view_of())
+    assert !csc.arena
+    assert !csc.frame
     let reg_fn = tls_cone_fn(10, [], Option.None)
     reg_fn.reg_types = [1]
     let reg_types: Vec<BirTypeNode> = [BirTypeNode.Unit, BirTypeNode.Str]
-    let creg = blood.link.unit_local_cones(reg_fn, reg_types)
+    let creg = cone_local_bare(reg_fn, reg_types.view_of())
     assert !creg.arena && creg.frame
 
     let id0 = cone_test_id(0)
@@ -797,4 +831,379 @@ test "Mach-O RtMode.Shared compiles under clang with zero TLVP relocations on ar
             assert asm.contains("__blood_tls_addr_arena_wm") && asm.contains("__blood_tls_addr_rt_tls")
         }
     }
+}
+
+/// Builds a `DropSlot { slot }` instruction paired with `own`.
+priv fn cone_drop_inst(slot: u32, own: Option<OwnershipOp>) -> BirInst {
+    BirInst {
+        ownership: own.clone(), origin: Option<u32>.None,
+        op: BirOp.DropSlot { slot }, body_start: 0, body_len: 0,
+    }
+}
+
+/// Builds a `LayoutId` from a single non-zero test tag.
+priv fn cone_layout_ref(n: u64) -> Option<blood.link.DefRef> {
+    Option.Some(blood.link.DefRef.Layout {
+        id: blood.link.layout_id_content(blood.Hash { a: n, b: 0, c: 0, d: 0 }),
+    })
+}
+
+/// Regression for #4183: plain nominals, whole-slot plain drops, and plain cell loads/stores
+/// stay outside `frame_cone`, while owning, interior-mutable, unknown, or non-plain shapes fail
+/// closed into `frame_cone`.
+test "unit_local_cones skips plain nominals, drops, and cells while failing closed" {
+    let i64_ty = BirTypeNode.Scalar { scalar: BirScalar.I64 }
+    let u64_ty = BirTypeNode.Scalar { scalar: BirScalar.U64 }
+    // 0: Unit, 1: Struct(0), 2: Enum(1), 3: [Struct(0); 2], 4: (i64, Enum(1)),
+    // 5: [Struct(0)], 6: mut Struct(0), 7: view Struct(0), 8: u64, 9: i64
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit,
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Enum { def: 1 },
+        BirTypeNode.Array { elem: 1, len: 2 },
+        BirTypeNode.Tuple { items: [9, 2] },
+        BirTypeNode.Slice { elem: 1 },
+        BirTypeNode.Mut { elem: 1 },
+        BirTypeNode.View { elem: 1 },
+        u64_ty,
+        i64_ty,
+    ]
+    let tv = types.view_of()
+    let refs: Vec<Option<blood.link.DefRef>> = [cone_layout_ref(100), cone_layout_ref(101)]
+    let rv = refs.view_of()
+    let clean: [(u32, u8)] = []
+
+    // Clean struct/enum (direct and wrapped in Array/Tuple/Slice/Mut/View) leave frame_cone.
+    for ty in [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32] {
+        let f = tls_cone_fn(10, [], Option.None)
+        f.params = [BirParam { name: "p", slot: 0, ty, convention: ParamConvention.Read }]
+        let c = blood.link.unit_local_cones(f, tv, rv, clean)
+        assert !c.arena
+        assert !c.frame
+    }
+
+    // Empty refs, None ref, non-layout Unit ref, and out-of-range ref all fail closed.
+    let f_pair = tls_cone_fn(11, [], Option.None)
+    f_pair.return_type = 1
+    let c_bare = cone_local_bare(f_pair, tv)
+    assert c_bare.frame
+    let bad_none: Vec<Option<blood.link.DefRef>> = [Option.None]
+    assert blood.link.unit_local_cones(f_pair, tv, bad_none.view_of(), clean).frame
+    let bad_unit: Vec<Option<blood.link.DefRef>> = [
+        Option.Some(blood.link.DefRef.Unit { id: cone_test_id(50) }),
+    ]
+    assert blood.link.unit_local_cones(f_pair, tv, bad_unit.view_of(), clean).frame
+    let f_enum = tls_cone_fn(12, [], Option.None)
+    f_enum.return_type = 2
+    let short_refs: Vec<Option<blood.link.DefRef>> = [cone_layout_ref(100)]
+    assert blood.link.unit_local_cones(f_enum, tv, short_refs.view_of(), clean).frame
+
+    // OWNS, UNKNOWN, and INTERIOR_MUT tags stay in frame_cone (including nested in composites);
+    // an unrelated STATIC_TEXT bit alone does not trigger frame_cone.
+    for bit in [
+        blood.link.ALLOC_TAG_OWNS,
+        blood.link.ALLOC_TAG_UNKNOWN,
+        blood.link.ALLOC_TAG_INTERIOR_MUT,
+    ] {
+        let tags: Vec<(u32, u8)> = [(0u32, bit)]
+        for ty in [1u32, 3u32, 5u32, 6u32] {
+            let f = tls_cone_fn(13, [], Option.None)
+            f.reg_types = [ty]
+            assert blood.link.unit_local_cones(f, tv, rv, tags.view_of()).frame
+        }
+        let etags: Vec<(u32, u8)> = [(1u32, bit)]
+        let fe = tls_cone_fn(14, [], Option.None)
+        fe.reg_types = [4]
+        assert blood.link.unit_local_cones(fe, tv, rv, etags.view_of()).frame
+    }
+    let st_only: Vec<(u32, u8)> = [(0u32, blood.link.ALLOC_TAG_STATIC_TEXT)]
+    assert !blood.link.unit_local_cones(f_pair, tv, rv, st_only.view_of()).frame
+
+    // Whole-slot DropSlot on plain Ordinary/Lexical/LendingTemp (and guarded flag: Some) is clean.
+    let root0 = BirPlace { root: 0, projections: [] }
+    let ok_own = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Root { at: root0.clone() }, flag: Option.None, reuse: Option.None,
+    })
+    for own_kind in [
+        BirSlotOwn.Ordinary, BirSlotOwn.Lexical, BirSlotOwn.LendingTemp { loan: 0 },
+    ] {
+        let f = tls_cone_fn(20, [cone_drop_inst(0, ok_own)], Option.None)
+        f.slots = [BirSlot {
+            id: 0, name: "p", ty: 1, kind: BirSlotKind.Local, ownership: own_kind,
+        }]
+        let c = blood.link.unit_local_cones(f, tv, rv, clean)
+        assert !c.arena
+        assert !c.frame
+    }
+    let flag_own = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Root { at: root0.clone() }, flag: Option.Some(0), reuse: Option.None,
+    })
+    let f_flag = tls_cone_fn(21, [cone_drop_inst(0, flag_own)], Option.None)
+    f_flag.slots = [BirSlot {
+        id: 0, name: "p", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical,
+    }]
+    assert !blood.link.unit_local_cones(f_flag, tv, rv, clean).frame
+
+    // DropSlot fail-closed cases: owning slot, CellDrop, None ownership, out-of-range slot,
+    // projection, wrong root, BirMem.Through, reuse: Some, and OwnershipOp.Drop on non-DropSlot.
+    let plain_slot = BirSlot { id: 0, name: "p", ty: 1, kind: BirSlotKind.Local }
+    let own_tags: Vec<(u32, u8)> = [(0u32, blood.link.ALLOC_TAG_OWNS)]
+    let f_do = tls_cone_fn(22, [cone_drop_inst(0, ok_own)], Option.None)
+    f_do.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_do, tv, rv, own_tags.view_of()).frame
+
+    let f_cd = tls_cone_fn(23, [cone_drop_inst(0, ok_own)], Option.None)
+    f_cd.slots = [BirSlot {
+        id: 0, name: "c", ty: 1, kind: BirSlotKind.Temp, ownership: BirSlotOwn.CellDrop,
+    }]
+    assert blood.link.unit_local_cones(f_cd, tv, rv, clean).frame
+
+    let f_dn = tls_cone_fn(24, [cone_drop_inst(0, Option.None)], Option.None)
+    f_dn.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_dn, tv, rv, clean).frame
+
+    let f_oor = tls_cone_fn(25, [cone_drop_inst(1, ok_own)], Option.None)
+    f_oor.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_oor, tv, rv, clean).frame
+
+    let proj_place = BirPlace {
+        root: 0, projections: [BirProj.Field { field_idx: 0, field_ty: 9 }],
+    }
+    let proj_own = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Root { at: proj_place }, flag: Option.None, reuse: Option.None,
+    })
+    let f_proj = tls_cone_fn(26, [cone_drop_inst(0, proj_own)], Option.None)
+    f_proj.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_proj, tv, rv, clean).frame
+
+    let wrong_root = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Root { at: BirPlace { root: 1, projections: [] } },
+        flag: Option.None, reuse: Option.None,
+    })
+    let f_wr = tls_cone_fn(27, [cone_drop_inst(0, wrong_root)], Option.None)
+    f_wr.slots = [plain_slot.clone(), BirSlot { id: 1, name: "q", ty: 1, kind: BirSlotKind.Local }]
+    assert blood.link.unit_local_cones(f_wr, tv, rv, clean).frame
+
+    let thru_own = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Through { at: root0.clone(), loan: 0, path: [] },
+        flag: Option.None, reuse: Option.None,
+    })
+    let f_thru = tls_cone_fn(28, [cone_drop_inst(0, thru_own)], Option.None)
+    f_thru.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_thru, tv, rv, clean).frame
+
+    let reuse_own = Option.Some(OwnershipOp.Drop {
+        access: BirMem.Root { at: root0.clone() }, flag: Option.None, reuse: Option.Some(0),
+    })
+    let f_reuse = tls_cone_fn(29, [cone_drop_inst(0, reuse_own)], Option.None)
+    f_reuse.slots = [plain_slot.clone()]
+    assert blood.link.unit_local_cones(f_reuse, tv, rv, clean).frame
+
+    let rogue_drop = BirInst {
+        ownership: ok_own, origin: Option<u32>.None,
+        op: BirOp.Const { dst: 0, value: BirLiteral.Unit }, body_start: 0, body_len: 0,
+    }
+    let f_rogue = tls_cone_fn(30, [rogue_drop], Option.None)
+    f_rogue.slots = [plain_slot]
+    assert blood.link.unit_local_cones(f_rogue, tv, rv, clean).frame
+
+    // CellLoad and CellStore on plain struct/scalar/view stay outside frame_cone;
+    // out-of-range reg, attached ownership, or owning/unknown reg type fail closed.
+    let f_cl = tls_cone_fn(31, [quiet_inst(BirOp.CellLoad { dst: 0, addr: 1 })], Option.None)
+    f_cl.reg_types = [1, 8]
+    assert !blood.link.unit_local_cones(f_cl, tv, rv, clean).frame
+    assert blood.link.unit_local_cones(f_cl, tv, rv, own_tags.view_of()).frame
+    let f_clv = tls_cone_fn(32, [quiet_inst(BirOp.CellLoad { dst: 0, addr: 1 })], Option.None)
+    f_clv.reg_types = [7, 8]
+    assert !blood.link.unit_local_cones(f_clv, tv, rv, clean).frame
+    let f_cl_oor = tls_cone_fn(33, [quiet_inst(BirOp.CellLoad { dst: 2, addr: 1 })], Option.None)
+    f_cl_oor.reg_types = [1, 8]
+    assert blood.link.unit_local_cones(f_cl_oor, tv, rv, clean).frame
+    let cl_own = BirInst {
+        ownership: Option.Some(OwnershipOp.End { loan: 0 }), origin: Option<u32>.None,
+        op: BirOp.CellLoad { dst: 0, addr: 1 }, body_start: 0, body_len: 0,
+    }
+    let f_cl_own = tls_cone_fn(34, [cl_own], Option.None)
+    f_cl_own.reg_types = [1, 8]
+    assert blood.link.unit_local_cones(f_cl_own, tv, rv, clean).frame
+
+    let f_cs = tls_cone_fn(35, [quiet_inst(BirOp.CellStore { addr: 1, val: 0 })], Option.None)
+    f_cs.reg_types = [1, 8]
+    assert !blood.link.unit_local_cones(f_cs, tv, rv, clean).frame
+    assert blood.link.unit_local_cones(f_cs, tv, rv, own_tags.view_of()).frame
+    let f_cs_oor = tls_cone_fn(36, [quiet_inst(BirOp.CellStore { addr: 1, val: 2 })], Option.None)
+    f_cs_oor.reg_types = [1, 8]
+    assert blood.link.unit_local_cones(f_cs_oor, tv, rv, clean).frame
+    let cs_own = BirInst {
+        ownership: Option.Some(OwnershipOp.End { loan: 0 }), origin: Option<u32>.None,
+        op: BirOp.CellStore { addr: 1, val: 0 }, body_start: 0, body_len: 0,
+    }
+    let f_cs_own = tls_cone_fn(37, [cs_own], Option.None)
+    f_cs_own.reg_types = [1, 8]
+    assert blood.link.unit_local_cones(f_cs_own, tv, rv, clean).frame
+}
+
+/// Regression for #4183 R1: mutable `Buf` projections hidden behind `tag == 0` nominals or
+/// `View` + `CellLoad`, out-of-range `addr`, unsupported/OOR ownership rows, and cyclic/nested
+/// type memoization all behave soundly.
+test "unit_local_cones catches hidden Buf projections, OOR addr/ownership, and type cycles" {
+    let i64_ty = BirTypeNode.Scalar { scalar: BirScalar.I64 }
+    let u64_ty = BirTypeNode.Scalar { scalar: BirScalar.U64 }
+    // 0: Unit, 1: i64, 2: u64, 3: Wrap struct (tag 0, hides mut buf<i64>),
+    // 4: mut buf<i64>, 5: buf<i64>, 6: view Vec (tag 0), 7: [i64],
+    // 8: [[i64; 2]; 2], 9: (i64, (i64, i64)), 10: Str, 11: [11] (plain self-cycle),
+    // 12: (12, 10) (self-cycle whose second branch reaches Str)
+    let types: Vec<BirTypeNode> = [
+        BirTypeNode.Unit,
+        i64_ty,
+        u64_ty,
+        BirTypeNode.Struct { def: 0 },
+        BirTypeNode.Mut { elem: 5 },
+        BirTypeNode.Buf { elem: 1 },
+        BirTypeNode.View { elem: 3 },
+        BirTypeNode.Slice { elem: 1 },
+        BirTypeNode.Array { elem: 13, len: 2 },
+        BirTypeNode.Tuple { items: [1, 14] },
+        BirTypeNode.Str,
+        BirTypeNode.Slice { elem: 11 },
+        BirTypeNode.Tuple { items: [12, 10] },
+        BirTypeNode.Array { elem: 1, len: 2 },
+        BirTypeNode.Tuple { items: [1, 1] },
+    ]
+    let tv = types.view_of()
+    let refs: Vec<Option<blood.link.DefRef>> = [cone_layout_ref(200)]
+    let rv = refs.view_of()
+    let clean: [(u32, u8)] = []
+
+    // Place w.m.Deref[0]: crosses buf<i64> only via BirProj, never in slot/reg types.
+    let buf_place = BirPlace {
+        root: 0,
+        projections: [
+            BirProj.Field { field_idx: 0, field_ty: 4 },
+            BirProj.Deref { elem_ty: 5, mutable: true },
+            BirProj.Index { index: 1, elem_ty: 1, bounds: Bounds.Checked },
+        ],
+    }
+    let slice_place = BirPlace {
+        root: 0,
+        projections: [BirProj.Index { index: 1, elem_ty: 1, bounds: Bounds.Checked }],
+    }
+    let wrap_slot = BirSlot { id: 0, name: "w", ty: 3, kind: BirSlotKind.Local }
+    let view_slot = BirSlot { id: 0, name: "v", ty: 6, kind: BirSlotKind.Local }
+    let slice_slot = BirSlot { id: 0, name: "s", ty: 7, kind: BirSlotKind.Local }
+    let root0 = BirPlace { root: 0, projections: [] }
+
+    // Path A: StorePlace, SwapPlaces, Fill, Replace, Call ByPlace crossing Buf through Wrap.
+    let f_st = tls_cone_fn(
+        40, [quiet_inst(BirOp.StorePlace { place: buf_place.clone(), src: 0 })], Option.None,
+    )
+    f_st.slots = [wrap_slot.clone()]
+    f_st.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_st, tv, rv, clean).frame
+
+    let f_sw = tls_cone_fn(
+        41,
+        [quiet_inst(BirOp.SwapPlaces { a: slice_place.clone(), b: buf_place.clone() })],
+        Option.None,
+    )
+    f_sw.slots = [wrap_slot.clone()]
+    f_sw.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_sw, tv, rv, clean).frame
+
+    let fill_inst = BirInst {
+        ownership: Option.Some(OwnershipOp.Fill {
+            access: BirMem.Root { at: buf_place.clone() },
+            src: BirValueUse.Inspect { reg: 0 },
+        }),
+        origin: Option<u32>.None,
+        op: BirOp.Const { dst: 0, value: BirLiteral.Unit },
+        body_start: 0, body_len: 0,
+    }
+    let f_fill = tls_cone_fn(42, [fill_inst], Option.None)
+    f_fill.slots = [wrap_slot.clone()]
+    f_fill.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_fill, tv, rv, clean).frame
+
+    let repl_inst = BirInst {
+        ownership: Option.Some(OwnershipOp.Replace {
+            access: BirMem.Root { at: buf_place.clone() },
+            src: BirValueUse.Inspect { reg: 0 },
+        }),
+        origin: Option<u32>.None,
+        op: BirOp.Const { dst: 0, value: BirLiteral.Unit },
+        body_start: 0, body_len: 0,
+    }
+    let f_repl = tls_cone_fn(43, [repl_inst], Option.None)
+    f_repl.slots = [wrap_slot.clone()]
+    f_repl.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_repl, tv, rv, clean).frame
+
+    // Path B: CellLoad of view + Call ByPlace Read crossing Buf (SharedInteriorMut COW).
+    let call_buf = BirOp.Call {
+        dst: 0, callee: 0,
+        args: [BirCallArg.ByPlace { place: buf_place, convention: ParamConvention.Read }],
+    }
+    let f_cb = tls_cone_fn(
+        44, [quiet_inst(BirOp.CellLoad { dst: 0, addr: 1 }), quiet_inst(call_buf)], Option.None,
+    )
+    f_cb.slots = [view_slot]
+    f_cb.reg_types = [6, 2]
+    assert blood.link.unit_local_cones(f_cb, tv, rv, clean).frame
+
+    // Control: Call ByPlace Read and StorePlace on a plain slice [i64] stay outside frame_cone.
+    let call_sl = BirOp.Call {
+        dst: 0, callee: 0,
+        args: [BirCallArg.ByPlace { place: slice_place.clone(), convention: ParamConvention.Read }],
+    }
+    let f_sl = tls_cone_fn(
+        45,
+        [quiet_inst(BirOp.StorePlace { place: slice_place, src: 0 }), quiet_inst(call_sl)],
+        Option.None,
+    )
+    f_sl.slots = [slice_slot]
+    f_sl.reg_types = [1, 2]
+    assert !blood.link.unit_local_cones(f_sl, tv, rv, clean).frame
+
+    // Out-of-range addr on CellLoad / CellStore fails closed.
+    let f_cla = tls_cone_fn(46, [quiet_inst(BirOp.CellLoad { dst: 0, addr: 9 })], Option.None)
+    f_cla.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_cla, tv, rv, clean).frame
+    let f_csa = tls_cone_fn(47, [quiet_inst(BirOp.CellStore { addr: 9, val: 0 })], Option.None)
+    f_csa.reg_types = [1, 2]
+    assert blood.link.unit_local_cones(f_csa, tv, rv, clean).frame
+
+    // Unsupported OwnershipOp rows and OOR DropValue fail closed; plain in-range stays clean.
+    for own in [
+        OwnershipOp.ScopeEnd { slots: [0] },
+        OwnershipOp.BeginEdit { dst: 0, access: BirMem.Root { at: root0.clone() }, pair: 0 },
+        OwnershipOp.CommitEdit {
+            pair: 0, access: BirMem.Root { at: root0 }, src: BirValueUse.Inspect { reg: 0 },
+        },
+        OwnershipOp.DropValue { src: BirValueUse.Consume { reg: 9 } },
+    ] {
+        let inst = BirInst {
+            ownership: Option.Some(own.clone()), origin: Option<u32>.None,
+            op: BirOp.Const { dst: 0, value: BirLiteral.Unit }, body_start: 0, body_len: 0,
+        }
+        let fo = tls_cone_fn(48, [inst], Option.None)
+        fo.slots = [wrap_slot.clone()]
+        fo.reg_types = [1]
+        assert blood.link.unit_local_cones(fo, tv, rv, clean).frame
+    }
+    let dv_ok = BirInst {
+        ownership: Option.Some(OwnershipOp.DropValue { src: BirValueUse.Consume { reg: 0 } }),
+        origin: Option<u32>.None,
+        op: BirOp.Const { dst: 0, value: BirLiteral.Unit }, body_start: 0, body_len: 0,
+    }
+    let f_dv = tls_cone_fn(49, [dv_ok], Option.None)
+    f_dv.reg_types = [3]
+    assert !blood.link.unit_local_cones(f_dv, tv, rv, clean).frame
+
+    // Nested composites, repeated memo hits, plain self-cycle, and cycle reaching Str.
+    let f_nest = tls_cone_fn(50, [], Option.None)
+    f_nest.reg_types = [8, 9, 8, 9, 11, 11]
+    assert !blood.link.unit_local_cones(f_nest, tv, rv, clean).frame
+    let f_cyc_bad = tls_cone_fn(51, [], Option.None)
+    f_cyc_bad.reg_types = [11, 12]
+    assert blood.link.unit_local_cones(f_cyc_bad, tv, rv, clean).frame
 }

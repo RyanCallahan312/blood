@@ -1202,13 +1202,7 @@ priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, 
 priv enum GuardClause { Where, Having }
 
 @derive(Copy, Eq)
-priv enum GuardPass { Scalar, RowCmp }
-
-/// True when `e` is a subquery target or carries a lifted-subquery hint.
-priv fn expr_is_sub_target(q: Query, e: ExprId) -> bool {
-    (q.exprs[e.raw].hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 ||
-        find_sub_by_target(q, e) is .Some
-}
+priv enum GuardPass { Validate, Scalar, RowCmp }
 
 /// The `WHERE` expression inspected by pre-scan constant guards, falling back
 /// to `q.defer_filter` for a decorrelated child whose fallible `WHERE` was
@@ -1219,75 +1213,11 @@ priv fn const_guard_filter(q: Query) -> Option<ExprId> {
 
 /// True when `e` is a 0-column, subquery-free, statement-constant expression
 /// eligible for pre-scan hoisting (sharing `scalar_is_nonconst` via
-/// `CallVolatility.NonConst`).
+/// `CallVolatility.NonConst` and `empty_in_has_ep_func`).
 priv fn expr_is_const_guard(q: Query, t: TableRef, e: ExprId) -> bool {
     !expr_has_src_ge(q, t, e, 0, 0) &&
         !expr_has_param_or_sub_mode(q, e, true, 0) &&
         !expr_has_volatile_call(q, e, .NonConst, 0)
-}
-
-priv fn is_bound_operand(q: Query, e: ExprId) -> bool {
-    if q.parameter is .Some(pe) && pe.raw == e.raw { return true }
-    for op in q.operands {
-        if op.node.raw == e.raw { return true }
-    }
-    false
-}
-
-/// True when `e` is a parse-time non-NULL literal (or a parse-time
-/// `sqlite3ExprInt32` fold) under unary `+`/`-` without `COLLATE`, matching
-/// SQLite 3.55.0's `sqlite3PExprIsNull`. Bound `?` sites stay `false` because
-/// they are `TK_VARIABLE` at parse time.
-priv fn expr_is_parse_nonnull_lit(q: Query, e: ExprId, depth: u32) -> bool {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
-    let node = q.exprs[e.raw]
-    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) || is_bound_operand(q, e) {
-        return false
-    }
-    match node.kind {
-        .Lit(v) => !(v is .Null),
-        .Positive(inner) | .Neg(inner) => expr_is_parse_nonnull_lit(q, inner, depth + 1),
-        .IsNull | .InList | .SetTest | .And => expr_parse_folded_bool(q, e, depth + 1) is .Some,
-        _ => false,
-    }
-}
-
-/// Returns `.Some(false)` when SQLite 3.55.0's parser folds `e` to
-/// `sqlite3ExprInt32(0)` (setting `EP_IsFalse` before name resolution), and
-/// `.Some(true)` when it folds `e` to `sqlite3ExprInt32(1)`. Unlike `FALSE`
-/// and `SELECT` aliases (resolved after parsing), a parse-time `.Some(false)`
-/// also folds an enclosing `AND` in `sqlite3ExprAnd` when neither side has
-/// `EP_HasFunc`.
-priv fn expr_parse_folded_bool(q: Query, e: ExprId, depth: u32) -> Option<bool> {
-    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
-    let node = q.exprs[e.raw]
-    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) { return .None }
-    if plain_const_class(q, e) is .Some(c) {
-        return match c {
-            .LitZero => .Some(false),
-            .ConstTrue if node.kind is .Lit => .Some(true),
-            _ => .None,
-        }
-    }
-    let next = depth + 1
-    match node.kind {
-        .IsNull(x) => if expr_is_parse_nonnull_lit(q, x.operand, next) { .Some(x.negated) } else { .None },
-        .InList(x) if x.count == 0 => if !empty_in_has_ep_func(q, e) { .Some(x.negated) } else { .None },
-        .SetTest(x) => match x.kind {
-            .RowListIn(neg, 0) if !empty_in_has_ep_func(q, e) => .Some(neg),
-            _ => .None,
-        }
-        .And(a, b) => {
-            let fa = expr_parse_folded_bool(q, a, next) is .Some(false)
-            let fb = expr_parse_folded_bool(q, b, next) is .Some(false)
-            if (fa || fb) && !expr_has_ep_func(q, a, 0) && !expr_has_ep_func(q, b, 0) {
-                .Some(false)
-            } else {
-                .None
-            }
-        }
-        _ => .None,
-    }
 }
 
 /// True when SQLite 3.55.0's `havingToWhere` skips `e` because
@@ -1309,60 +1239,298 @@ priv fn having_empty_in_operand(q: Query, e: ExprId) -> Option<ExprId> {
     }
 }
 
+priv const GBOP_GROUPBY: u8 = 1
+priv const GBOP_INEXACT: u8 = 2
+priv const GBOP_NOAFF: u8 = 4
+priv const GBOP_TEXT: u8 = 8
+
+@derive(Copy, Eq)
+priv enum GbOpKind { Compare, Other }
+
+priv fn unwrap_plain_alias(q: Query, e: ExprId) -> ExprId {
+    let cur = e
+    let steps = 0u32
+    while steps < MAX_EXPR_DEPTH && cur.raw.to_u64() < q.exprs.len() {
+        if expr_is_sub_target(q, cur) { break }
+        match q.exprs[cur.raw].kind {
+            .Alias(inner) => { cur = inner; steps += 1 }
+            _ => break,
+        }
+    }
+    cur
+}
+
+priv fn col_is_binary_group_by(q: Query, col: u32) -> bool {
+    for g in q.group_by {
+        if g.raw.to_u64() >= q.facts.len() || !(expr_coll(q, g) is .Binary) { continue }
+        let gu = unwrap_plain_alias(q, g)
+        if gu.raw.to_u64() >= q.exprs.len() || expr_is_sub_target(q, gu) { continue }
+        match q.exprs[gu.raw].kind {
+            .Col(ci) if ci == col => return true,
+            .Rowid if col == ROWID_COL => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// True when `e` matches a `GROUP BY` term whose effective collation is
+/// `BINARY`, mirroring SQLite 3.55.0's `exprIsBinaryGroupByTerm`.
+priv fn is_binary_group_by_term(q: Query, e: ExprId) -> bool {
+    let eu = unwrap_plain_alias(q, e)
+    if eu.raw.to_u64() >= q.exprs.len() || eu.raw.to_u64() >= q.facts.len() || expr_is_sub_target(q, eu) {
+        return false
+    }
+    match q.exprs[eu.raw].kind {
+        .Col(ci) => return col_is_binary_group_by(q, ci),
+        .Rowid => return col_is_binary_group_by(q, ROWID_COL),
+        _ => (),
+    }
+    if expr_has_param_or_sub_mode(q, eu, true, 0) { return false }
+    for g in q.group_by {
+        if g.raw.to_u64() >= q.facts.len() || !(expr_coll(q, g) is .Binary) { continue }
+        let gu = unwrap_plain_alias(q, g)
+        if gu.raw.to_u64() >= q.exprs.len() || gu.raw.to_u64() >= q.facts.len() || expr_is_sub_target(q, gu) {
+            continue
+        }
+        if expr_has_param_or_sub_mode(q, gu, true, 0) || expr_has_volatile_call(q, gu, .NonConst, 0) { continue }
+        if q.facts[eu.raw].aff == q.facts[gu.raw].aff && same_expr(q, eu, q, gu) { return true }
+    }
+    false
+}
+
+priv fn gb_operand_bits(q: Query, e: ExprId) -> u8 {
+    if e.raw.to_u64() >= q.exprs.len() || e.raw.to_u64() >= q.facts.len() { return 0 }
+    let aff = q.facts[e.raw].aff
+    let m = 0u8
+    if is_binary_group_by_term(q, e) {
+        m |= GBOP_GROUPBY
+        if aff is .None { m |= GBOP_NOAFF }
+        let eu = unwrap_plain_alias(q, e)
+        let is_concat = q.exprs[eu.raw].kind is .Bin(bn) && bn.op == OP_CONCAT
+        if !(aff is .Text) && !is_concat { m |= GBOP_INEXACT }
+    }
+    if aff is .Text { m |= GBOP_TEXT }
+    m
+}
+
+priv fn gb_op_safe(kind: GbOpKind, m: u8) -> bool {
+    if (m & GBOP_GROUPBY) == 0 { return true }
+    match kind {
+        .Other => (m & GBOP_INEXACT) == 0,
+        .Compare => (m & (GBOP_NOAFF | GBOP_TEXT)) != (GBOP_NOAFF | GBOP_TEXT),
+    }
+}
+
+/// True when SQLite 3.55.0's `sqlite3ExprIsConstantOrGroupBy` permits moving a
+/// `HAVING` conjunct `e` into `WHERE`: `e` contains only statement constants
+/// and `BINARY`-collated `GROUP BY` terms, and any potentially numeric
+/// (`GBOP_INEXACT`) `GROUP BY` term appears only in logical operators or safe
+/// comparisons (`exprGroupByOperandUnsafe`; `IS [NOT] TRUE/FALSE` is `TK_TRUTH`
+/// and row values are `TK_VECTOR`, both treated as `.Other`). After pushdown,
+/// `eval_const_guards_in` still evaluates only 0-column constant (or
+/// syntactically false) split conjuncts.
+priv fn having_can_push_to_where(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() || expr_is_sub_target(q, e) {
+        return false
+    }
+    if is_binary_group_by_term(q, e) { return true }
+    let next = depth + 1
+    match q.exprs[e.raw].kind {
+        .Lit | .Truth => true,
+        .Col | .Rowid | .Star | .Agg | .Win | .Name | .Extension => false,
+        .CmpCol(x) => col_is_binary_group_by(q, x.col),
+        .Alias(x) | .Not(x) => having_can_push_to_where(q, x, next),
+        .IsNull(x) => having_can_push_to_where(q, x.operand, next),
+        .And(a, b) | .Or(a, b) => having_can_push_to_where(q, a, next) && having_can_push_to_where(q, b, next),
+        .Positive(x) | .Neg(x) => gb_op_safe(.Other, gb_operand_bits(q, x)) && having_can_push_to_where(q, x, next),
+        .Bin(x) => {
+            let is_cmp = (x.op >= CMP_EQ && x.op <= CMP_GE) ||
+                ((x.op == CMP_IS || x.op == CMP_IS_NOT) && expr_truth_literal(q, x.rhs) is .None)
+            let kind: GbOpKind = if is_cmp { .Compare } else { .Other }
+            let m = gb_operand_bits(q, x.lhs) | gb_operand_bits(q, x.rhs)
+            gb_op_safe(kind, m) && having_can_push_to_where(q, x.lhs, next) && having_can_push_to_where(q, x.rhs, next)
+        }
+        .Between(x) => {
+            let m = gb_operand_bits(q, x.operand) | gb_operand_bits(q, x.lo) | gb_operand_bits(q, x.hi)
+            gb_op_safe(.Compare, m) && having_can_push_to_where(q, x.operand, next) &&
+                having_can_push_to_where(q, x.lo, next) && having_can_push_to_where(q, x.hi, next)
+        }
+        .Like(x) => {
+            let m = gb_operand_bits(q, x.operand) | gb_operand_bits(q, x.pattern) |
+                (match x.escape { .Some(es) => gb_operand_bits(q, es), .None => 0 })
+            gb_op_safe(.Other, m) && having_can_push_to_where(q, x.operand, next) &&
+                having_can_push_to_where(q, x.pattern, next) &&
+                (match x.escape { .Some(es) => having_can_push_to_where(q, es, next), .None => true })
+        }
+        .InList(x) => {
+            if x.count == 0 {
+                return !empty_in_has_ep_func(q, e) || having_can_push_to_where(q, x.operand, next)
+            }
+            if !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) { return false }
+            let m = gb_operand_bits(q, x.operand)
+            for k in 0..x.count.to_u64() {
+                let mx = gb_operand_bits(q, q.args[x.first.to_u64() + k])
+                if (mx & GBOP_INEXACT) != 0 { mx |= GBOP_NOAFF }
+                m |= mx
+            }
+            if !gb_op_safe(.Compare, m) || !having_can_push_to_where(q, x.operand, next) { return false }
+            for k in 0..x.count.to_u64() {
+                if !having_can_push_to_where(q, q.args[x.first.to_u64() + k], next) { return false }
+            }
+            true
+        }
+        .Call(c) => {
+            if scalar_is_nonconst(c.func) { return false }
+            if !expr_args_in_bounds(q.args.len(), c.first.to_u64(), c.count.to_u64()) { return false }
+            let m = 0u8
+            for k in 0..c.count.to_u64() { m |= gb_operand_bits(q, q.args[c.first.to_u64() + k]) }
+            if !gb_op_safe(.Other, m) { return false }
+            for k in 0..c.count.to_u64() {
+                if !having_can_push_to_where(q, q.args[c.first.to_u64() + k], next) { return false }
+            }
+            true
+        }
+        .SetTest(x) => {
+            if !is_pure_row_list_kind(x.kind) { return false }
+            if x.kind is .RowListIn(_, 0) && !empty_in_has_ep_func(q, e) { return true }
+            let .Some((base, n, visit_probe)) = set_test_children(q, x) else { return false }
+            let m = if visit_probe { gb_operand_bits(q, x.probe) } else { 0 }
+            for k in 0..n { m |= gb_operand_bits(q, q.args[base + k]) }
+            if !gb_op_safe(.Other, m) { return false }
+            if visit_probe && !having_can_push_to_where(q, x.probe, next) { return false }
+            for k in 0..n {
+                if !having_can_push_to_where(q, q.args[base + k], next) { return false }
+            }
+            true
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HavingStep {
+    SkipFalse,
+    SplitAnd(ExprId, ExprId),
+    UnwrapAlias(ExprId),
+    UnwrapEmptyIn(ExprId),
+    PushToWhere,
+    KeepInHaving,
+}
+
+/// Single owner of SQLite 3.55.0's `havingToWhere` step on a grouped `HAVING`
+/// node, shared by `eval_const_guards_in`, `mark_cond_expr`, and
+/// `clone_cond_alias`.
+priv fn having_push_step(q: Query, e: ExprId) -> HavingStep {
+    if having_is_always_false(q, e) { return .SkipFalse }
+    let node = q.exprs[e.raw]
+    if node.collate is .None {
+        match node.kind {
+            .And(a, b) => return .SplitAnd(a, b),
+            .Alias(inner) if !expr_is_sub_target(q, e) => return .UnwrapAlias(inner),
+            _ => (),
+        }
+        if having_empty_in_operand(q, e) is .Some(inner) {
+            return .UnwrapEmptyIn(inner)
+        }
+    }
+    if having_can_push_to_where(q, e, 0) { .PushToWhere } else { .KeepInHaving }
+}
+
 /// Shared zero-allocation traversal of top-level `AND` conjuncts of `e` for
-/// pre-scan statement-constant guards, unwrapping non-subquery `.Alias` nodes.
+/// bind-time split validation and pre-scan statement-constant guards, matching
+/// SQLite 3.55.0's `havingToWhere` followed by `sqlite3WhereSplit` (which
+/// strips `COLLATE` and `likely`/`unlikely`/`likelihood` via `likely_inner`).
+/// - Under `.Having`: skips `ExprAlwaysFalse` terms, splits uncollated `.And`
+///   and non-subquery `.Alias`, unwraps bare uncollated `expr IN ()` carrying
+///   `EP_HasFunc` to `expr`, and for any remaining leaf checks
+///   `having_can_push_to_where` before re-entering as `.Where`.
+/// - Under `.Where`: splits `.And`, unwraps non-subquery `.Alias` and
+///   `likely_inner`, and rejects bare `EP_HasFunc` `RowListIn(false, 0)` with
+///   `Error.Sql` (SQLite splits `0 AND (a, b)` into a standalone `TK_VECTOR`
+///   and reports `row value misused`).
+/// - `.Validate`: visits every split leaf without short-circuiting or
+///   evaluating expressions (used by `validate_split_empty_row_in`).
 /// - `.Scalar` (Pass 1, forward): rejects syntactically false `.Where`
-///   conjuncts (such as `abs(x) IN ()` or `abs(x) IN () OR 0`), evaluates
-///   0-column statement-constant conjuncts with `BoolEval.AbsorbConst` so
-///   intact absorbed `.And`/`.Or` subtrees skip bypassed siblings, and sets
-///   `saw_row_cmp` when an eligible `=`/`IS` `RowListCmp` term is deferred.
+///   conjuncts, evaluates 0-column statement-constant conjuncts with
+///   `BoolEval.AbsorbConst`, and sets `saw_row_cmp` for `=`/`IS` `RowListCmp`.
 /// - `.RowCmp` (Pass 2, reverse): visits conjuncts in reverse order and
 ///   evaluates each eligible 0-column statement-constant component pair of
 ///   `=`/`IS` `RowListCmp` terms in forward order via `eval_row_cmp_const_parts`.
-/// Under `.Having`, applies SQLite 3.55.0's `havingToWhere` eligibility: skips
-/// `ExprAlwaysFalse` terms (including parse-time `sqlite3ExprAnd` folds),
-/// unwraps bare uncollated `expr IN ()` carrying `EP_HasFunc` to `expr`,
-/// requires a `COLLATE`-wrapped `AND`/`.Alias` to be wholly constant before
-/// re-entering as `.Where` (matching `whereSplit` after pushdown), and requires
-/// a whole `RowListCmp` conjunct to satisfy `expr_is_const_guard` (SQLite never
-/// pushes a `TK_VECTOR` containing a `GROUP BY` column or non-constant call).
 priv fn eval_const_guards_in(q: Query, t: TableRef, e: ExprId, clause: GuardClause, pass: GuardPass, sql: SqlState, depth: u32, mut saw_row_cmp: bool, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
-    if clause is .Having && having_is_always_false(q, e) { return true }
     let node = q.exprs[e.raw]
-    let can_split = clause is .Where || node.collate is .None
     let next = depth + 1
+    if clause is .Having {
+        return match having_push_step(q, e) {
+            .SkipFalse | .KeepInHaving => true,
+            .SplitAnd(a, b) => {
+                let (first, second) = if pass is .RowCmp { (b, a) } else { (a, b) }
+                if !eval_const_guards_in(q, t, first, .Having, pass, sql, next, mut saw_row_cmp, mut tmp)? { return false }
+                eval_const_guards_in(q, t, second, .Having, pass, sql, next, mut saw_row_cmp, mut tmp)?
+            }
+            .UnwrapAlias(inner) | .UnwrapEmptyIn(inner) =>
+                eval_const_guards_in(q, t, inner, .Having, pass, sql, next, mut saw_row_cmp, mut tmp)?,
+            .PushToWhere =>
+                eval_const_guards_in(q, t, e, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)?,
+        }
+    }
     match node.kind {
-        .And(a, b) if can_split => {
-            let (first, second) = match pass { .Scalar => (a, b), .RowCmp => (b, a) }
-            if !eval_const_guards_in(q, t, first, clause, pass, sql, next, mut saw_row_cmp, mut tmp)? { return false }
-            return eval_const_guards_in(q, t, second, clause, pass, sql, next, mut saw_row_cmp, mut tmp)?
+        .And(a, b) => {
+            let (first, second) = if pass is .RowCmp { (b, a) } else { (a, b) }
+            if !eval_const_guards_in(q, t, first, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)? { return false }
+            return eval_const_guards_in(q, t, second, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)?
         }
-        .Alias(inner) if can_split && !expr_is_sub_target(q, e) => {
-            return eval_const_guards_in(q, t, inner, clause, pass, sql, next, mut saw_row_cmp, mut tmp)?
+        .Alias(inner) if !expr_is_sub_target(q, e) => {
+            return eval_const_guards_in(q, t, inner, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)?
         }
-        .And | .Alias if !can_split => {
-            if !expr_is_const_guard(q, t, e) { return true }
-            return eval_const_guards_in(q, t, e, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)?
+        .Call => {
+            if likely_inner(q, e) is .Some(inner) {
+                return eval_const_guards_in(q, t, inner, .Where, pass, sql, next, mut saw_row_cmp, mut tmp)?
+            }
+        }
+        .SetTest(st) if st.kind is .RowListIn(false, 0) && empty_in_has_ep_func(q, e) => {
+            fail .Sql { at: 0 }
         }
         _ => (),
     }
-    if clause is .Having && having_empty_in_operand(q, e) is .Some(inner) {
-        return eval_const_guards_in(q, t, inner, .Having, pass, sql, next, mut saw_row_cmp, mut tmp)?
-    }
+    if pass is .Validate { return true }
     if pass2_row_cmp_target(q, e) is .Some((op, sid)) {
-        if clause is .Having && !expr_is_const_guard(q, t, e) { return true }
         return match pass {
             .Scalar => { saw_row_cmp = true; true }
             .RowCmp => eval_row_cmp_const_parts(q, t, op, sid, sql, mut tmp)?,
+            .Validate => true,
         }
     }
     if pass is .RowCmp { return true }
-    if clause is .Where && is_const_false(expr_eval_class(q, e, true, false, 0)) { return false }
+    if is_const_false(expr_eval_class(q, e, true, false, 0)) { return false }
     if !expr_is_const_guard(q, t, e) { return true }
     tmp.clear()
     let empty = RowView { table: t, payload: b"", types: [], offsets: [], values: [], aggs: [], rowid: 0, absorb: .AbsorbConst, sql }
     predicate(q, empty, e, mut tmp)? is .True
+}
+
+/// Bind-time check rejecting bare function-bearing empty row `IN ()` terms
+/// that SQLite 3.55.0 splits into a standalone `TK_VECTOR` predicate in
+/// `WHERE`, `JOIN ... ON` (including `LEFT JOIN`), or a pushable grouped
+/// `HAVING` term (even under `0 AND ...` or `LIMIT 0`). Trigger `WHEN` guards
+/// (`!filter_uses_where_split(q)`) and ungrouped `HAVING` do not pass through
+/// `whereSplit`.
+priv fn validate_split_empty_row_in(q: Query, t: TableRef) fails { Error } {
+    if q.sets.len() == 0 { return }
+    let tmp = std.bytes.Bytes.new()
+    let saw_row_cmp = false
+    let sql = SqlState {}
+    if filter_uses_where_split(q) && q.filter is .Some(fe) {
+        let _ = eval_const_guards_in(q, t, fe, .Where, .Validate, sql, 0, mut saw_row_cmp, mut tmp)?
+    }
+    for src in q.sources {
+        if src.on is .Some(oe) {
+            let _ = eval_const_guards_in(q, t, oe, .Where, .Validate, sql, 0, mut saw_row_cmp, mut tmp)?
+        }
+    }
+    if q.group_by.len() > 0 && q.having is .Some(he) {
+        let _ = eval_const_guards_in(q, t, he, .Having, .Validate, sql, 0, mut saw_row_cmp, mut tmp)?
+    }
 }
 
 /// Single ordered driver for pre-scan statement-constant guards across `WHERE`

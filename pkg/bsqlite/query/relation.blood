@@ -655,6 +655,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                         q.sets.push(empty_row_membership(0, rel.cols.len().to_u32()))
                         q.exprs[target.raw].kind = ExprKind.SetTest(SetTest { probe, id: sid, kind: TestKind.DeferredErr(err) })
                         q.exprs[target.raw].json_lit = .None
+                        q.has_deferred_err = true
                         continue
                     } else if sub_meta.row_pair == 2 {
                         let lhs_target: u64 = sub_meta.row_first.to_u64()

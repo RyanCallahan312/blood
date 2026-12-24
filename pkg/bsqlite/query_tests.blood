@@ -3326,7 +3326,7 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert (try db.query("SELECT id FROM t WHERE id = 2 AND NOT (flag = 1 OR abs(v) > 0)")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT id FROM t WHERE id = 1 AND NOT (flag = 1 AND abs(v) > 0)")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT flag = 1 AND abs(v) > 0 FROM t WHERE id = 1")) is .Err(.IntegerOverflow)
-        // COLLATE stays transparent on top-level WHERE conjuncts and blocks polarity under OR, NOT, IS, HAVING, FILTER, and CASE.
+        // COLLATE stays transparent on top-level WHERE/ON and pushed grouped HAVING conjuncts and blocks polarity under OR, NOT, IS, unpushed HAVING, FILTER, and CASE.
         assert tp_rows(mut db, "SELECT id FROM t WHERE (flag = 1 AND abs(v) > 0) COLLATE binary") == "3"
         assert tp_rows(mut db, "SELECT id FROM t WHERE id = 1 AND ((flag = 1 AND abs(v) > 0) COLLATE binary)") == ""
         assert (try db.query("SELECT id FROM t WHERE ((flag = 1 AND abs(v) > 0) COLLATE binary) OR id = 1")) is .Err(.IntegerOverflow)
@@ -3467,7 +3467,7 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert tp_rows(mut db, "SELECT (SELECT v FROM (SELECT * FROM td) s WHERE s.id = ode.id AND s.flag = 1 AND abs(-9223372036854775808) > 0) FROM ode") == ""
         assert tp_rows(mut db, "SELECT (SELECT count(*) FROM td WHERE td.id = od.id AND 0 AND abs(-9223372036854775808) > 0) FROM od") == "0"
         assert tp_rows(mut db, "SELECT id FROM od WHERE NULL AND (SELECT v FROM td WHERE td.id = od.id AND flag = 1 AND abs(-9223372036854775808) > 0) > 0") == ""
-        // Decorrelated child on the LHS of AND / OR shares bool_class_rhs_first so a non-subquery RHS can reject first.
+        // Decorrelated child on the LHS of AND / OR shares bool_eval_plan so a non-subquery RHS can reject first.
         assert tp_exec_err(mut db, "CREATE TABLE ofn(id INT, f INT); INSERT INTO ofn VALUES (99, NULL); CREATE TABLE of0(id INT, f INT); INSERT INTO of0 VALUES (99, 0); CREATE TABLE of1(id INT, f INT); INSERT INTO of1 VALUES (99, 1);") == "OK"
         assert tp_rows(mut db, "SELECT id FROM ofn WHERE (SELECT v FROM td WHERE td.id = ofn.id AND flag = 1 AND abs(-9223372036854775808) > 0) > 0 AND ofn.f") == ""
         assert tp_rows(mut db, "SELECT id FROM ofn WHERE ofn.f AND (SELECT v FROM td WHERE td.id = ofn.id AND flag = 1 AND abs(-9223372036854775808) > 0) > 0") == ""
@@ -3579,6 +3579,139 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (abs(v) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
         assert tp_rows(mut db, "SELECT (SELECT value FROM json_each(t.j)) AND ((1 IS NULL) AND (SELECT 1)) FROM (SELECT 'bad' j) t") == "0"
         assert tp_rows(mut db, "SELECT (SELECT value FROM json_each(t.j)) OR (1 IS NOT NULL) FROM (SELECT 'bad' j) t") == "1"
+        // DeferredErr absorb-before-reorder: ConstTrueSub/ConstFalseSub LHS must not swap behind a fallible RHS.
+        assert tp_exec_err(mut db, "CREATE TABLE oa(id INT, v INT); INSERT INTO oa VALUES (1, -9223372036854775808); CREATE TABLE tda(id INT, v INT); INSERT INTO tda VALUES (1, 1);") == "OK"
+        assert tp_rows(mut db, "SELECT (1 OR (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808))) OR abs(oa.v) FROM oa") == "1"
+        assert tp_rows(mut db, "SELECT (FALSE AND (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808))) AND abs(oa.v) FROM oa") == "0"
+        assert tp_rows(mut db, "SELECT (0 AND (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808))) AND abs(oa.v) FROM oa") == "0"
+        assert tp_rows(mut db, "SELECT ((SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808)) OR 1) OR abs(oa.v) FROM oa") == "1"
+        assert tp_rows(mut db, "SELECT ((SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808)) AND FALSE) AND abs(oa.v) FROM oa") == "0"
+        assert tp_rows(mut db, "SELECT (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808)) OR (abs(oa.v) OR 1) FROM oa") == "1"
+        assert tp_rows(mut db, "SELECT (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808)) AND (abs(oa.v) AND 0) FROM oa") == "0"
+        assert tp_rows(mut db, "SELECT (SELECT tda.v FROM tda WHERE tda.id = oa.id AND abs(-9223372036854775808)) AND ((abs(oa.v) AND 0) COLLATE binary) FROM oa") == "0"
+        // Single bound parameter under unary minus/plus keeps parameter provenance (not folded into a source literal).
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -? IS NULL", [.Int(1)])?.rows.len() == 0
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING +? IS NULL", [.Int(1)])?.rows.len() == 0
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -(-?) IS NULL", [.Int(1)])?.rows.len() == 0
+        assert (try db.query_params("SELECT 1 FROM te WHERE x AND (abs(-9223372036854775808) OR (-? IS NOT NULL))", [.Int(1)])) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE x AND (abs(-9223372036854775808) OR (-1 IS NOT NULL))") == ""
+        let ph_neg = db.prepare("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -? IS NULL")?
+        let ph_neg_run = try {
+            ph_neg.bind(1, .Int(1))?
+            assert ph_neg.step(mut db)? == .Done
+        }
+        checked_finish(move ph_neg, mut db)?
+        if ph_neg_run is .Err(e) { fail e }
+        // Top-level likely/unlikely/likelihood unwrap in WHERE/ON splitting and polarity; nested contexts stay in value mode.
+        assert (try db.query("SELECT 1 FROM te WHERE likely(abs(-9223372036854775808) AND 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM te WHERE unlikely(abs(-9223372036854775808) AND 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM te WHERE likelihood(abs(-9223372036854775808) AND 0, 0.5)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM te WHERE likely(x AND abs(-9223372036854775808))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM te WHERE likely(likely(abs(-9223372036854775808) AND 0))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM te WHERE (likely(abs(-9223372036854775808) AND 0)) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT likely(abs(-9223372036854775808) AND 0) AS c FROM te WHERE c")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE likely(0 AND abs(-9223372036854775808))") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE likely(abs(-9223372036854775808) OR 1)") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE NOT likely(abs(-9223372036854775808) AND 0)") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE likely(abs(-9223372036854775808) AND 0) = 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE likely(abs(x) IN ()) AND abs(-9223372036854775808)") == ""
+        assert (try db.query("SELECT 1 FROM te WHERE x AND (abs(-9223372036854775808) OR likely(1))")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE likely(flag AND abs(v))") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE unlikely(flag AND abs(v))") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE likelihood(flag AND abs(v), 0.25)") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE likely(NOT (flag OR abs(v)))") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE (likely(flag AND abs(v))) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th WHERE likely(1 BETWEEN NULL AND abs(-9223372036854775808))") == ""
+        assert tp_rows(mut db, "SELECT 1 WHERE likely(1 BETWEEN NULL AND abs(-9223372036854775808))") == ""
+        assert (try db.query("SELECT 1 FROM th WHERE NOT likely(1 BETWEEN NULL AND abs(-9223372036854775808))")) is .Err(.IntegerOverflow)
+        // Row-dependent conditional BETWEEN with a fallible bound fails closed via reject_indexed_between.
+        assert (try db.query("SELECT 1 FROM th WHERE likely(1 BETWEEN flag AND abs(v))")) is .Err(.Unsupported)
+        assert (try db.query("SELECT 1 FROM th WHERE 1 BETWEEN flag AND abs(v)")) is .Err(.Unsupported)
+        assert tp_rows(mut db, "SELECT likely(flag AND abs(v)) AS c FROM th WHERE c") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM (SELECT 1 AS k) b LEFT JOIN th ON likely(th.flag AND abs(th.v))") == "1"
+        assert (try db.query("SELECT 1 FROM th WHERE NOT likely(flag OR abs(v))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th WHERE likely(flag AND abs(v)) OR (flag = 2)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th WHERE CASE WHEN likely(flag AND abs(v)) THEN 1 ELSE 2 END = 2")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th WHERE likely(flag AND abs(v)) IS TRUE")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th WHERE likely(flag AND abs(v)) IS NULL")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT likely(flag AND abs(v)) FROM th")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th GROUP BY flag HAVING likely(flag AND abs(v))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 FROM th GROUP BY flag HAVING likely(abs(-9223372036854775808) AND 0)")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING likely(0)") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING likely(flag AND 1 = 0)") == ""
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING likely(v AND 1 = 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (likely(flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        // Pushed grouped HAVING terms inherit WhereTop polarity (including COLLATE, likely, aliases, and empty IN ()).
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (NOT (NULL OR abs(-9223372036854775808))) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING likely(NOT (NULL OR abs(-9223372036854775808)))") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (1 BETWEEN NULL AND abs(-9223372036854775808)) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING likely(1 BETWEEN NULL AND abs(-9223372036854775808))") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te GROUP BY x HAVING (likely(NOT (NULL OR abs(-9223372036854775808)))) IN ()") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM th GROUP BY flag HAVING (flag AND likely(NOT (NULL OR abs(-9223372036854775808)))) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT (v AND likely(NOT (NULL OR abs(-9223372036854775808)))) AS c FROM th GROUP BY flag HAVING c") == ""
+        assert tp_rows(mut db, "SELECT likely(0 AND abs(-9223372036854775808)) AS c FROM th GROUP BY flag HAVING c") == ""
+        assert tp_rows(mut db, "SELECT likely(0 AND 1 = 0) AS c, sum(abs(v)) FROM th GROUP BY flag HAVING c") == ""
+        assert tp_rows(mut db, "SELECT (likely(NOT (NULL OR abs(-9223372036854775808)))) IN () AS c FROM th GROUP BY flag HAVING c") == ""
+        assert (try db.query("SELECT count(*) FROM th HAVING likely(NOT (NULL OR abs(-9223372036854775808)))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT count(*) FROM th HAVING (NOT (NULL OR abs(-9223372036854775808))) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY (SELECT 1) + flag HAVING (((SELECT 1) + flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -1 IS NULL")) is .Err(.IntegerOverflow)
+        // Grouped HAVING pushdown of COLLATE-wrapped / grouped terms matches sqlite3ExprIsConstantOrGroupBy.
+        assert tp_exec_err(mut db, "CREATE TABLE tht(k TEXT COLLATE NOCASE, v INT); INSERT INTO tht VALUES ('a', -9223372036854775808); CREATE TABLE ths(k TEXT, v INT); INSERT INTO ths VALUES ('a', -9223372036854775808); CREATE TABLE thn(k, v INT); INSERT INTO thn VALUES (1, -9223372036854775808);") == "OK"
+        assert (try db.query("SELECT 1 FROM te GROUP BY x HAVING (x AND abs(-9223372036854775808)) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (flag AND 1 = 0) COLLATE binary") == ""
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (v AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING ((flag = 1) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING ((flag IS 1) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (flag COLLATE nocase AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag + 1 HAVING ((flag + 1) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT flag AS g, sum(abs(v)) FROM th GROUP BY g HAVING (g AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY rowid HAVING (rowid AND 1 = 0) COLLATE binary") == ""
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (flag + 1 AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (abs(flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (flag IS TRUE AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (CAST('1' AS TEXT) IN (flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag + 0 HAVING ((flag + 0) = CAST('1' AS TEXT) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM tht GROUP BY k HAVING (k AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM tht GROUP BY k COLLATE binary HAVING (k AND 1 = 0) COLLATE binary") == ""
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag COLLATE nocase HAVING (flag AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM ths GROUP BY k HAVING (length(k) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM ths GROUP BY k HAVING (k, 2) = (1, 1)") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM ths GROUP BY k HAVING (length(k) IN ()) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM ths GROUP BY k HAVING (CAST('1' AS TEXT) IN (k) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM thn GROUP BY k HAVING ((k = CAST('1' AS TEXT)) AND 1 = 0) COLLATE binary") == ""
+        // Bare function-bearing empty row IN () split into a standalone WHERE/ON/pushed-HAVING term fails with Error.Sql.
+        for bad_row_in in [
+            "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (1, abs(1)) IN ()",
+            "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING ((1, abs(1)) IN ()) COLLATE binary",
+            "SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (flag AND (1, abs(1)) IN ()) COLLATE binary",
+            "SELECT sum(abs(v)) FROM ths GROUP BY k HAVING (k, abs(1)) IN ()",
+            "SELECT 1 FROM te GROUP BY x HAVING 0 AND (1, abs(1)) IN ()",
+            "SELECT 1 FROM te GROUP BY x HAVING 1 = 0 AND (1, abs(1)) IN ()",
+            "SELECT 1 FROM te GROUP BY x HAVING (1, abs(1)) IN () LIMIT 0",
+            "SELECT 1 FROM te WHERE (x, abs(1)) IN ()",
+            "SELECT 1 FROM te WHERE (1, abs(1)) IN ()",
+            "SELECT 1 FROM te WHERE ((x, abs(1)) IN ()) COLLATE binary",
+            "SELECT 1 FROM te WHERE 0 AND (x, abs(1)) IN ()",
+            "SELECT 1 FROM te WHERE (x, abs(1)) IN () LIMIT 0",
+            "SELECT 1 WHERE (1, abs(1)) IN ()",
+            "SELECT 1 FROM th WHERE likely((flag, abs(1)) IN ())",
+            "SELECT 1 FROM te JOIN th ON (te.x, abs(1)) IN ()",
+            "SELECT 1 FROM te LEFT JOIN th ON (te.x, abs(1)) IN ()",
+        ] {
+            assert (try db.query(bad_row_in)) is .Err(.Sql)
+        }
+        assert (try db.exec("DELETE FROM te WHERE (x, abs(1)) IN ()")) is .Err(.Sql)
+        assert (try db.exec("UPDATE te SET x = 1 WHERE (x, abs(1)) IN ()")) is .Err(.Sql)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (v AND (1, abs(1)) IN ()) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE ((x, abs(1)) IN ()) OR 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE (x, abs(1)) NOT IN ()") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE NOT ((x, abs(1)) IN ())") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE (x, 1) IN ()") == ""
+        assert tp_rows(mut db, "SELECT count(*) FROM te HAVING (1, abs(1)) IN ()") == ""
+        assert tp_rows(mut db, "SELECT (1, abs(1)) IN ()") == "0"
+        assert tp_exec_err(mut db, "DELETE FROM th WHERE likely(flag AND abs(v))") == "OK"
+        assert tp_rows(mut db, "SELECT count(*) FROM th") == "1"
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING 0 AND 1 = 0")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING 1 = 0 AND 0")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING (1 IS NULL) AND 1 = 0")) is .Err(.IntegerOverflow)

@@ -1111,6 +1111,7 @@ priv fn bind_query(mut q: Query, t: TableRef) fails { Error } {
             if q.facts[ae.raw].aggregate { fail Error.Unsupported }
         }
     }
+    validate_split_empty_row_in(q, t)?
     // A FROM-less SELECT produces at most one row; after binding names and
     // checking nested aggregates, drop ORDER BY so `SELECT 1 ORDER BY count(*)`
     // stays non-aggregate (and `WHERE 0` yields zero rows). Keep ORDER BY when

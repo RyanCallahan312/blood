@@ -1956,6 +1956,71 @@ priv fn plain_const_class(q: Query, e: ExprId) -> Option<ExprEvalClass> {
     }
 }
 
+/// True when `e` is a bound parameter site recorded in `q.parameter` (single
+/// parameter in `query_params`) or `q.operands` (prepared statements).
+priv fn is_bound_operand(q: Query, e: ExprId) -> bool {
+    if q.parameter is .Some(pe) && pe.raw == e.raw { return true }
+    for op in q.operands {
+        if op.node.raw == e.raw { return true }
+    }
+    false
+}
+
+/// True when `e` is a parse-time non-NULL literal (or a parse-time
+/// `sqlite3ExprInt32` fold) under unary `+`/`-` without `COLLATE`, matching
+/// SQLite 3.55.0's `sqlite3PExprIsNull`. Bound `?` sites stay `false` because
+/// they are `TK_VARIABLE` at parse time.
+priv fn expr_is_parse_nonnull_lit(q: Query, e: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
+    let node = q.exprs[e.raw]
+    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) || is_bound_operand(q, e) {
+        return false
+    }
+    match node.kind {
+        .Lit(v) => !(v is .Null),
+        .Positive(inner) | .Neg(inner) => expr_is_parse_nonnull_lit(q, inner, depth + 1),
+        .IsNull | .InList | .SetTest | .And => expr_parse_folded_bool(q, e, depth + 1) is .Some,
+        _ => false,
+    }
+}
+
+/// Returns `.Some(false)` when SQLite 3.55.0's parser folds `e` to
+/// `sqlite3ExprInt32(0)` (setting `EP_IsFalse` before name resolution), and
+/// `.Some(true)` when it folds `e` to `sqlite3ExprInt32(1)` (`IS NOT NULL` on
+/// a parse-time non-NULL literal or empty `NOT IN ()` without `EP_HasFunc`).
+/// Positive integer literals are intentionally excluded here because
+/// `expr_is_parse_nonnull_lit` handles `.Lit` directly. Unlike `FALSE` and
+/// `SELECT` aliases (resolved after parsing), a parse-time `.Some(false)` also
+/// folds an enclosing `AND` in `sqlite3ExprAnd` when neither side has
+/// `EP_HasFunc`.
+priv fn expr_parse_folded_bool(q: Query, e: ExprId, depth: u32) -> Option<bool> {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return .None }
+    let node = q.exprs[e.raw]
+    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) { return .None }
+    if plain_const_class(q, e) is .Some(c) {
+        return if c is .LitZero { .Some(false) } else { .None }
+    }
+    let next = depth + 1
+    match node.kind {
+        .IsNull(x) => if expr_is_parse_nonnull_lit(q, x.operand, next) { .Some(x.negated) } else { .None },
+        .InList(x) if x.count == 0 => if !empty_in_has_ep_func(q, e) { .Some(x.negated) } else { .None },
+        .SetTest(x) => match x.kind {
+            .RowListIn(neg, 0) if !empty_in_has_ep_func(q, e) => .Some(neg),
+            _ => .None,
+        }
+        .And(a, b) => {
+            let fa = expr_parse_folded_bool(q, a, next) is .Some(false)
+            let fb = expr_parse_folded_bool(q, b, next) is .Some(false)
+            if (fa || fb) && !expr_has_ep_func(q, a, 0) && !expr_has_ep_func(q, b, 0) {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}
+
 priv fn combine_and_class(ca: ExprEvalClass, cb: ExprEvalClass, drop_ok: bool) -> ExprEvalClass {
     if (ca is .LitZero || cb is .LitZero) && drop_ok { return .LitZero }
     let has_s: bool = is_sub_bearing(ca) || is_sub_bearing(cb)
@@ -2181,20 +2246,37 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
 @derive(Copy, Eq)
 priv enum BoolOp { And, Or }
 
-/// Shared SQLite `exprEvalRhsFirst` operand-order rule for `.And` and `.Or`:
-/// evaluate the right operand first when the left carries a subquery and the
-/// right either does not or is the absorbing syntactic constant.
-priv fn bool_class_rhs_first(ca: ExprEvalClass, cb: ExprEvalClass, op: BoolOp) -> bool {
-    let absorbs = match op { .And => is_const_false(cb), .Or => is_const_true(cb) }
-    is_sub_bearing(ca) && (absorbs || !is_sub_bearing(cb))
+@derive(Copy)
+priv enum BoolPlan { Absorb(Val), LeftFirst, RightFirst }
+
+priv fn bool_class_absorbs(c: ExprEvalClass, op: BoolOp) -> bool {
+    match op { .And => is_const_false(c), .Or => is_const_true(c) }
 }
 
-priv fn bool_rhs_class(q: Query, b: ExprId, cb_nc: ExprEvalClass) -> ExprEvalClass {
-    if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
+/// Shared SQLite absorb-before-reorder rule for `.And` and `.Or`: returns
+/// `.Absorb(0|1)` when either uncollated operand is the absorbing syntactic
+/// constant (so a `ConstTrueSub` LHS of `OR` or `ConstFalseSub` LHS of `AND`
+/// is never swapped behind a fallible RHS), or when a subquery-bearing LHS
+/// swaps behind a root-collated absorbing RHS; otherwise applies
+/// `exprEvalRhsFirst` (`.RightFirst` when `a` carries a subquery and `b` does
+/// not).
+priv fn bool_eval_plan(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
+    let ca = expr_eval_class(q, a, false, true, 0)
+    let cb_nc = expr_eval_class(q, b, false, true, 0)
+    let absorb_val: Val = match op { .And => .Int(0), .Or => .Int(1) }
+    if bool_class_absorbs(ca, op) || bool_class_absorbs(cb_nc, op) {
+        return .Absorb(absorb_val)
+    }
+    let cb = if q.exprs[b.raw].collate is .Some { expr_eval_class(q, b, true, true, 0) } else { cb_nc }
+    if is_sub_bearing(ca) {
+        if bool_class_absorbs(cb, op) { return .Absorb(absorb_val) }
+        if !is_sub_bearing(cb) { return .RightFirst }
+    }
+    .LeftFirst
 }
 
 @cold
-priv fn eval_bool_rhs_first_sub(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> bool {
+priv fn eval_bool_plan_deferred(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
     let has_deferred = for sub in q.subqueries {
         if sub.target.raw.to_u64() < q.exprs.len() &&
             q.exprs[sub.target.raw].kind is .SetTest(st) &&
@@ -2203,19 +2285,18 @@ priv fn eval_bool_rhs_first_sub(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> b
             break true
         }
     } else { false }
-    if !has_deferred { return false }
-    let ca = expr_eval_class(q, a, false, true, 0)
-    let cb_nc = expr_eval_class(q, b, false, true, 0)
-    bool_class_rhs_first(ca, bool_rhs_class(q, b, cb_nc), op)
+    if !has_deferred { return .LeftFirst }
+    bool_eval_plan(q, a, b, op)
 }
 
-/// True when `eval_expr` should evaluate `b` before `a` because `a` reaches a
-/// `TestKind.DeferredErr` subquery and `bool_class_rhs_first` picks `b` first.
-/// Already-folded uncorrelated subqueries stay in source order so top-level
+/// Absorb-before-reorder plan for `eval_expr` when `q.has_deferred_err` is set
+/// and `a` reaches a `TestKind.DeferredErr` subquery. Queries without a bound
+/// `DeferredErr` skip the subquery scan in one byte check; already-folded
+/// uncorrelated subqueries stay in source order so top-level
 /// `WHERE (SELECT 0) AND abs(v) > 0` still short-circuits before `abs(v)`.
 @inline
-priv fn eval_bool_rhs_first(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> bool {
-    q.subqueries.len() != 0 && eval_bool_rhs_first_sub(q, a, b, op)
+priv fn eval_bool_plan(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
+    if q.has_deferred_err { eval_bool_plan_deferred(q, a, b, op) } else { .LeftFirst }
 }
 
 /// Syntactic boolean absorption for an intact `.And` or `.Or` node when
@@ -2240,22 +2321,16 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
     let next = depth + 1
     match q.exprs[e.raw].kind {
         .And(a, b) => {
-            let ca = expr_eval_class(q, a, false, true, 0)
-            let cb_nc = expr_eval_class(q, b, false, true, 0)
-            if is_const_false(ca) || is_const_false(cb_nc) {
-                pin_expr_val(mut q, e, Val.Int(0), mut pinned)
+            let plan = bool_eval_plan(q, a, b, .And)
+            if plan is .Absorb(v) {
+                pin_expr_val(mut q, e, v, mut pinned)
                 return .Skip
             }
-            let cb = bool_rhs_class(q, b, cb_nc)
-            let swap = bool_class_rhs_first(ca, cb, .And)
+            let swap = plan is .RightFirst
             let in_a: bool = expr_reaches(q, a, target, 0)
             let in_b: bool = expr_reaches(q, b, target, 0)
             if swap && in_a && !in_b {
                 // SQLite evaluates the non-subquery operand of AND before a subquery operand.
-                if is_const_false(cb) {
-                    pin_expr_val(mut q, e, Val.Int(0), mut pinned)
-                    return .Skip
-                }
                 if first_pending_per_row(q, b, done) is .Some(sj) { return .Defer(sj) }
                 let _ = pin_absorbed_consts(mut q, b, mut pinned, 0)
                 tmp.clear()
@@ -2272,10 +2347,6 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                 return sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
             }
             if swap && in_b && !in_a {
-                if is_const_false(cb) {
-                    pin_expr_val(mut q, e, Val.Int(0), mut pinned)
-                    return .Skip
-                }
                 return sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
             }
             if in_a {
@@ -2292,22 +2363,16 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
             sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
         }
         .Or(a, b) => {
-            let ca = expr_eval_class(q, a, false, true, 0)
-            let cb_nc = expr_eval_class(q, b, false, true, 0)
-            if is_const_true(ca) || is_const_true(cb_nc) {
-                pin_expr_val(mut q, e, Val.Int(1), mut pinned)
+            let plan = bool_eval_plan(q, a, b, .Or)
+            if plan is .Absorb(v) {
+                pin_expr_val(mut q, e, v, mut pinned)
                 return .Skip
             }
-            let cb = bool_rhs_class(q, b, cb_nc)
-            let swap = bool_class_rhs_first(ca, cb, .Or)
+            let swap = plan is .RightFirst
             let in_a: bool = expr_reaches(q, a, target, 0)
             let in_b: bool = expr_reaches(q, b, target, 0)
             if swap && in_a && !in_b {
                 // SQLite evaluates the non-subquery operand of OR before a subquery operand.
-                if is_const_true(cb) {
-                    pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                    return .Skip
-                }
                 if first_pending_per_row(q, b, done) is .Some(sj) { return .Defer(sj) }
                 let _ = pin_absorbed_consts(mut q, b, mut pinned, 0)
                 tmp.clear()
@@ -2324,10 +2389,6 @@ priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: E
                 return sub_needed_in_expr_mode(mut q, row, a, target, eff_mode, done, mut tmp, mut pinned, next)?
             }
             if swap && in_b && !in_a {
-                if is_const_true(cb) {
-                    pin_expr_val(mut q, e, Val.Int(1), mut pinned)
-                    return .Skip
-                }
                 return sub_needed_in_expr_mode(mut q, row, b, target, eff_mode, done, mut tmp, mut pinned, next)?
             }
             if in_a {

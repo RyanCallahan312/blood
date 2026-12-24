@@ -450,7 +450,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             eval_leading_tvf(q, t, mut env, ids)?
         }
     }
-    let run_ids: [u64] = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
+    let run_ids = if empty_ids.len() > 0 { empty_ids.view_of() } else { ids }
     if p.fast_paths && mode.trusted_indexes && mode.depth == 0 && t.root >= 2 && !t.without_rowid && !q.has_per_row_sub {
         if index is .Some(ix) && is_count_star_eq(q, ix) {
             let n: u64 = count_index_eq(mut p, ix, q.lits.view_of())?

@@ -1,0 +1,242 @@
+/// Reading and writing files without holding them in memory.
+namespace parquet.io
+
+/// An open Parquet file. It keeps only the footer in memory. Give it back with `close`.
+pub struct FileReader {
+    priv fd: std.os.Fd,
+    priv len: u64,
+    priv path: str,
+    priv meta: parquet.FileMetaData,
+    priv options: parquet.ReadOptions,
+}
+
+/// Open a file and read its footer. `options` apply to every later read.
+pub fn FileReader.open(path: str, move options: parquet.ReadOptions) -> FileReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let (len, meta) = read_footer(fd, options.limits)?
+    FileReader { fd: move fd, len, path: path.clone(), meta: move meta, options: move options }
+}
+
+priv fn read_footer(fd: std.os.Fd, limits: parquet.Limits) -> (u64, parquet.FileMetaData) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let len: u64 = std.sys.Fs.size(fd)?
+    (len, parquet.fetch_metadata(len, limits) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?)
+}
+
+pub fn FileReader.close(move r: FileReader) needs { std.sys.Fs } {
+    let FileReader { fd, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn FileReader.metadata(r: FileReader) -> view parquet.FileMetaData from { r } {
+    r.meta
+}
+
+/// Read a leaf column of one row group, or only `rows` of it. A chunk in another file, as `_metadata`
+/// files name them, is read from there.
+pub fn FileReader.read_column(
+    r: FileReader,
+    row_group: u64,
+    column: u64,
+    rows: Option<Vec<parquet.RowRange>>,
+) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let options = r.options.clone()
+    if rows is .Some(asked) { options.rows = .Some(asked.clone()) }
+    if row_group < r.meta.row_groups.len() && column < r.meta.leaves.len() {
+        if r.meta.row_groups[row_group].columns[column].file_path is .Some(other) {
+            return r.read_external(other, row_group, column, move options)?
+        }
+    }
+    read_chunk(r.fd, r.len, r.meta, row_group, column, move options)?
+}
+
+priv fn read_chunk(
+    fd: std.os.Fd,
+    len: u64,
+    meta: parquet.FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: parquet.ReadOptions,
+) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let index: Option<parquet.OffsetIndex> = .None
+    if options.rows.is_some() {
+        index = parquet.fetch_offset_index(len, meta, row_group, column) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+    }
+    parquet.fetch_column(len, meta, row_group, column, move options, index) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+}
+
+priv fn FileReader.read_external(
+    r: FileReader,
+    other: str,
+    row_group: u64,
+    column: u64,
+    move options: parquet.ReadOptions,
+) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    parquet.check_relative_path(other)?
+    let flavor = std.path.host_flavor()
+    let dir: str = std.path.parent_in(flavor, r.path) ?? ""
+    let path: str = if dir.is_empty() { other.clone() } else { std.path.join_in(flavor, dir, other) }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len: u64 = std.sys.Fs.size(fd)?
+    read_chunk(fd, len, r.meta, row_group, column, move options)?
+}
+
+/// Read top-level fields of a row group as nested arrays, or only `rows` of them. An empty `fields`
+/// means all.
+pub fn FileReader.read_table(
+    r: FileReader,
+    row_group: u64,
+    fields: [str],
+    rows: Option<Vec<parquet.RowRange>>,
+) -> parquet.Table needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    for name in fields {
+        if r.meta.leaves.find_index({ l => l.path[0] == name }) is .None { fail .ColumnNotFound { name: name.clone() } }
+    }
+    let columns: Vec<Option<parquet.Column>> = []
+    let num_rows: u64 = 0
+    for i in 0..r.meta.leaves.len() {
+        let wanted: bool = fields.is_empty()
+        for name in fields { wanted = wanted || r.meta.leaves[i].path[0] == name }
+        if !wanted {
+            columns.push(.None)
+            continue
+        }
+        let c = r.read_column(row_group, i, rows)?
+        num_rows = c.num_rows
+        columns.push(.Some(move c))
+    }
+    parquet.assemble(r.meta, move columns, num_rows)?
+}
+
+/// Rows of a row group that satisfy every condition, reading as few pages as its indexes allow.
+pub fn FileReader.find_rows(
+    r: FileReader,
+    row_group: u64,
+    conditions: [parquet.Condition],
+) -> Vec<parquet.RowRange> needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    if row_group >= r.meta.row_groups.len() { fail .InvalidArgument { msg: "no such row group" } }
+    for c in r.meta.row_groups[row_group].columns {
+        if c.file_path is .Some(path) { fail .ExternalChunk { path: path.clone() } }
+    }
+    parquet.find_rows(r.len, r.meta, row_group, conditions, r.options) { at, n => std.sys.Fs.read_exact_at(r.fd, at, n)? }?
+}
+
+/// Start reading leaves of a row group together, some rows at a time. Pass the result to `next_batch`.
+pub fn FileReader.batches(
+    r: FileReader,
+    row_group: u64,
+    columns: [u64],
+    rows: Option<Vec<parquet.RowRange>>,
+) -> parquet.BatchReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let options = r.options.clone()
+    if rows is .Some(asked) { options.rows = .Some(asked.clone()) }
+    let indexes: Vec<Option<parquet.OffsetIndex>> = []
+    for c in columns {
+        if row_group < r.meta.row_groups.len() && c < r.meta.leaves.len() {
+            if r.meta.row_groups[row_group].columns[c].file_path is .Some(path) { fail .ExternalChunk { path: path.clone() } }
+        }
+        if options.rows.is_some() {
+            indexes.push(parquet.fetch_offset_index(r.len, r.meta, row_group, c) { at, n => std.sys.Fs.read_exact_at(r.fd, at, n)? }?)
+        }
+    }
+    parquet.BatchReader.new(r.len, r.meta, row_group, columns, options, indexes)?
+}
+
+/// Next rows of a batched read, or an empty list at its end.
+pub fn FileReader.next_batch(
+    r: FileReader,
+    mut batches: parquet.BatchReader,
+    max_rows: u64,
+) -> Vec<parquet.Column> needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    batches.next(max_rows) { at, n => std.sys.Fs.read_exact_at(r.fd, at, n)? }?
+}
+
+/// Writes a file through a temporary one beside it, which takes the final name in `finish`. Each row
+/// group goes to disk as soon as it's complete.
+pub struct FileWriter {
+    priv file: std.sys.AtomicFile,
+    priv writer: parquet.FileWriter,
+}
+
+pub fn FileWriter.create(
+    path: str,
+    move schema: Vec<parquet.SchemaElement>,
+    move options: parquet.WriteOptions,
+) -> FileWriter needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let writer = parquet.FileWriter.new(move schema, move options)?
+    FileWriter { file: std.sys.AtomicFile.create(path, 0o644)?, writer: move writer }
+}
+
+/// Leaf columns in the order `write_batch` and `write_row_group` take them.
+pub fn FileWriter.leaves(w: FileWriter) -> [parquet.LeafColumn] from { w } {
+    w.writer.leaves()
+}
+
+/// Write one row group with exactly these rows.
+pub fn FileWriter.write_row_group(mut w: FileWriter, columns: [parquet.Column]) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    w.writer.write_row_group(columns)?
+    w.file.write_all(w.writer.take_output())?
+}
+
+/// Add rows, writing a row group whenever enough have collected.
+pub fn FileWriter.write_batch(mut w: FileWriter, columns: [parquet.Column]) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    w.writer.write_batch(columns)?
+    w.file.write_all(w.writer.take_output())?
+}
+
+/// Add rows given as nested arrays, one for each top-level field.
+pub fn FileWriter.write_table(mut w: FileWriter, columns: Vec<parquet.Array>, num_rows: u64) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    w.writer.write_table(columns, num_rows)?
+    w.file.write_all(w.writer.take_output())?
+}
+
+/// Write the footer and give the file its final name. Returns the metadata, which
+/// `parquet.merge_metadata` takes.
+pub fn FileWriter.finish(move w: FileWriter) -> parquet.FileMetaData needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let FileWriter { file, writer } = move w
+    let meta = write_rest(file, move writer) catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit(move file)?
+    meta
+}
+
+priv fn write_rest(file: std.sys.AtomicFile, move writer: parquet.FileWriter) -> parquet.FileMetaData needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let (rest, meta) = parquet.FileWriter.finish(move writer)?
+    file.write_all(rest)?
+    meta
+}
+
+/// Create a file, let `body` add its rows, and finish it. When `body` fails, nothing is left behind.
+pub fn write_file(
+    path: str,
+    move schema: Vec<parquet.SchemaElement>,
+    move options: parquet.WriteOptions,
+    body: |mut FileWriter| -> () fails E,
+) -> parquet.FileMetaData needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error, E } {
+    let w = FileWriter.create(path, move schema, move options)?
+    {
+        errdefer FileWriter.abort(move w)
+        body(mut w)?
+    }
+    FileWriter.finish(move w)?
+}
+
+/// Drop the unfinished file.
+pub fn FileWriter.abort(move w: FileWriter) needs { std.sys.Fs } {
+    let FileWriter { file, .. } = move w
+    std.sys.AtomicFile.abort(move file)
+}
+
+/// Write `_metadata` and `_common_metadata` files to a directory, for data files in it. Each entry pairs
+/// a path relative to the directory with that file's metadata.
+pub fn write_summary_files(dir: str, files: Vec<(str, parquet.FileMetaData)>) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let merged = parquet.merge_metadata(files)?
+    let flavor = std.path.host_flavor()
+    std.sys.Fs.write_atomic(std.path.join_in(flavor, dir, "_metadata"), merged.to_file()?)?
+    std.sys.Fs.write_atomic(std.path.join_in(flavor, dir, "_common_metadata"), merged.without_row_groups().to_file()?)?
+}

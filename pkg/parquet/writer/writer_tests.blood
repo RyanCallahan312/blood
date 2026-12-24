@@ -147,6 +147,34 @@ test "output taken early joins up into the same file" {
     assert joined == expected
 }
 
+test "page indexes describe every page" {
+    let options = WriteOptions { max_page_rows: 100 }
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Optional, .Int32)], move options)?
+    let c = Column { values: Values.new(.Int32, 0), max_def: 1, num_rows: 250 }
+    for i in 0..250u64 {
+        let present: bool = i < 100 || i >= 200
+        c.def_levels.push(if present { 1 } else { 0 })
+        if present { c.values.i32s.push(i.to_i32() * 10) }
+    }
+    w.write_row_group([move c])?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let chunk = meta.row_groups[0].columns[0]
+    let at: u64 = (chunk.column_index_offset ?? 0).to_u64()
+    let ix = ColumnIndex.parse(file[at..at + (chunk.column_index_length ?? 0).to_u64()])?
+    assert ix.null_pages == [false, true, false]
+    assert ix.null_counts == [0, 100, 0]
+    assert ix.boundary_order == .Ascending
+    assert ix.min_values[2] == [0xd0u8, 7, 0, 0]
+    let from: u64 = (chunk.offset_index_offset ?? 0).to_u64()
+    let pages = OffsetIndex.parse(file[from..from + (chunk.offset_index_length ?? 0).to_u64()])?
+    assert [p.first_row_index for p in pages.page_locations] == [0, 100, 200]
+    // Each location points at a page header.
+    for p in pages.page_locations {
+        assert parse_page_header(file, p.offset.to_u64())?.0.page_type == .DataPage
+    }
+}
+
 test "columns that contradict the schema are refused" {
     let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Optional, .Int32)], WriteOptions {})?
     let values = Values.new(.Int32, 0)

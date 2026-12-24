@@ -19,7 +19,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
 - `parquet` (early): reads Apache Parquet files
-- `pdf`: reads, splits and merges PDFs, and extracts raw text
+- `pdf`: reads, splits and merges PDFs, extracts raw text, and writes deterministic paginated text PDFs
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
 - `semver` (early): semantic versions and version requirements
 - `toml`: parses, edits and formats TOML, keeping comments

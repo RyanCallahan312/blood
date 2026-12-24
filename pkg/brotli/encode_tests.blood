@@ -1,0 +1,75 @@
+/// Round trips through this package's own decoder. The encoder's output was also read by the reference
+/// decoder when it was written.
+namespace brotli
+
+priv fn check(raw: [u8]) -> u64 fails { Error } {
+    let packed = compress(raw)
+    let back = decompress(packed, raw.len())?
+    assert std.bytes.eq(back, raw)
+    packed.len()
+}
+
+/// Pseudo-random bytes that take `range` different values.
+priv fn noise(n: u64, range: u64, from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed: u64 = from * 2 + 0x9e3779b97f4a7c15
+    for _ in 0..n {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        out.push_byte(((seed >> 20) % range).to_u8())
+    }
+    out
+}
+
+test "compress round-trips every small size" {
+    assert check([])? == 1
+    for n in 1..400u64 {
+        let _ = check(noise(n, 256, n))?
+        let _ = check(noise(n, 1 + n % 5, n))?
+        let zeros: Vec<u8> = Vec.filled(n, 0)
+        let _ = check(zeros)?
+    }
+}
+
+test "compress round-trips skewed alphabets that need limited code lengths" {
+    let skewed: Vec<u8> = []
+    let run: u64 = 1
+    for symbol in 0..26u64 {
+        for k in 0..run { skewed.push_byte((symbol * 7 + (k & 1) * 128).to_u8()) }
+        run = std.num.min(run * 2, 40000)
+    }
+    let _ = check(skewed)?
+    let counts: Vec<u32> = []
+    let a: u32 = 1
+    let b: u32 = 1
+    for _ in 0..30u64 {
+        counts.push(a)
+        let c: u32 = a + b
+        a = b
+        b = c
+    }
+    for limit in [5u64, 15] {
+        let space: u64 = 0
+        for l in code_lengths(counts, limit) {
+            assert l > 0 && l.to_u64() <= limit
+            space += 1u64 << (limit - l.to_u64())
+        }
+        assert space == 1u64 << limit
+    }
+}
+
+test "compress shrinks text and stores noise across meta-blocks" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..30000u64 { text.push_str("row ${i} has the value ${i * i % 1013}; ") }
+    assert check(text)? * 5 < text.len()
+    let raw = noise(700000, 256, 5)
+    assert check(raw)? < raw.len() + 32
+    // Noise, then a repeat of it from an earlier meta-block.
+    let twice: Vec<u8> = []
+    twice.push_bytes(raw)
+    twice.push_bytes(raw)
+    assert check(twice)? < raw.len() + 2000
+    let long: Vec<u8> = Vec.filled(3000000, 65)
+    assert check(long)? < 400
+}

@@ -1,0 +1,439 @@
+/// Brotli encoder: hash-chain matching and one set of prefix codes for each meta-block. It uses no
+/// context modelling, block switches or static dictionary.
+namespace brotli
+
+/// Input bytes in one meta-block. Each gets prefix codes fitted to it.
+priv const META_BLOCK: u64 = 262144
+/// Largest distance in a 4 MiB window.
+priv const MAX_BACK: u64 = 4194288
+priv const HASH_SLOTS: u64 = 65536
+/// Earlier positions tried for each match.
+priv const CHAIN_DEPTH: u64 = 16
+
+/// First length and extra bits of each insert length code.
+priv const INSERT_CODES: [(u32, u8); 24] = [
+    (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 1), (8, 1), (10, 2), (14, 2), (18, 3), (26, 3),
+    (34, 4), (50, 4), (66, 5), (98, 5), (130, 6), (194, 7), (322, 8), (578, 9), (1090, 10), (2114, 12), (6210, 14), (22594, 24),
+]
+/// First length and extra bits of each copy length code.
+priv const COPY_CODES: [(u32, u8); 24] = [
+    (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (9, 0), (10, 1), (12, 1), (14, 2), (18, 2),
+    (22, 3), (30, 3), (38, 4), (54, 4), (70, 5), (102, 5), (134, 6), (198, 7), (326, 8), (582, 9), (1094, 10), (2118, 24),
+]
+
+/// Literals followed by a copy.
+@derive(Copy)
+priv struct Command {
+    priv insert: u32,
+    /// 0 when the meta-block ends after the literals.
+    priv copy: u32,
+    priv symbol: u16,
+    /// Distance symbol, or 255 when the command implies the last distance.
+    priv dist_symbol: u8,
+    priv dist_bits: u8,
+    priv dist_extra: u32,
+}
+
+/// Tables for one call to `compress_into`.
+priv struct CompressScratch {
+    /// Position plus one of the last place each hash was seen.
+    priv head: Vec<u32>,
+    /// The place before it, for each position.
+    priv previous: Vec<u32>,
+    priv commands: Vec<Command>,
+}
+
+@derive(Copy)
+priv struct BitOut {
+    priv word: u64 = 0,
+    priv used: u64 = 0,
+}
+
+/// Append the low `n` bits of `value`, at most 32, least significant first.
+@inline
+@overflow(wrap)
+priv fn put(mut b: BitOut, value: u64, n: u64, mut out: Vec<u8>) {
+    b.word |= value << b.used
+    b.used += n
+    while b.used >= 8 {
+        out.push_byte(b.word.to_u8())
+        b.word >>= 8
+        b.used -= 8
+    }
+}
+
+priv fn pad_to_byte(mut b: BitOut, mut out: Vec<u8>) {
+    if b.used > 0 { put(mut b, 0, 8 - b.used, mut out) }
+}
+
+/// Prefix code: the length and bit-reversed code of each symbol.
+priv struct PrefixCode {
+    priv lengths: Vec<u8>,
+    priv codes: Vec<u16>,
+}
+
+/// Code lengths of at most `limit` for symbols with these counts.
+priv fn code_lengths(counts: Vec<u32>, limit: u64) -> Vec<u8> {
+    let lengths: Vec<u8> = Vec.filled(counts.len(), 0)
+    let used: Vec<u64> = []
+    for i in 0..counts.len() {
+        if counts[i] > 0 { used.push(i) }
+    }
+    if used.len() < 2 {
+        for i in used { lengths[i] = 1 }
+        return lengths
+    }
+    // Raising small counts flattens the tree until it fits.
+    let floor: u64 = 1
+    loop {
+        let keys: Vec<u64> = [(std.num.max(counts[i].to_u64(), floor) << 16) | i for i in used]
+        keys.sort_u64()
+        let n: u64 = keys.len()
+        let weight: Vec<u64> = [k >> 16 for k in keys]
+        let parent: Vec<u64> = Vec.filled(n * 2, 0)
+        // Leaves and inner nodes each come in rising weight, so merging takes two cursors.
+        let leaf: u64 = 0
+        let inner: u64 = n
+        for node in n..n * 2 - 1 {
+            let sum: u64 = 0
+            for _ in 0..2u64 {
+                let take_leaf: bool = leaf < n && (inner >= node || weight[leaf] <= weight[inner])
+                let k: u64 = if take_leaf { leaf } else { inner }
+                if take_leaf { leaf += 1 } else { inner += 1 }
+                sum += weight[k]
+                parent[k] = node
+            }
+            weight.push(sum)
+        }
+        let depth: Vec<u64> = Vec.filled(n * 2 - 1, 0)
+        let deepest: u64 = 0
+        for back in 1..n * 2 - 1 {
+            let k: u64 = n * 2 - 2 - back
+            depth[k] = depth[parent[k]] + 1
+            if depth[k] > deepest { deepest = depth[k] }
+        }
+        if deepest <= limit {
+            for k in 0..n { lengths[keys[k] & 0xffff] = depth[k].to_u8() }
+            return lengths
+        }
+        floor *= 2
+    }
+}
+
+/// Assign canonical codes.
+@overflow(wrap)
+priv fn assign_codes(move lengths: Vec<u8>) -> PrefixCode {
+    let next: [u64; 17] = [0; 17]
+    let count: [u64; 17] = [0; 17]
+    for l in lengths { count[l.to_u64()] += 1 }
+    count[0] = 0
+    let code: u64 = 0
+    for l in 1..=15u64 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+    }
+    let codes: Vec<u16> = Vec.filled(lengths.len(), 0)
+    for i in 0..lengths.len() {
+        let l: u64 = lengths[i].to_u64()
+        if l == 0 { continue }
+        let left: u64 = next[l]
+        next[l] += 1
+        let reversed: u64 = 0
+        for _ in 0..l {
+            reversed = (reversed << 1) | (left & 1)
+            left >>= 1
+        }
+        codes[i] = reversed.to_u16()
+    }
+    PrefixCode { lengths: move lengths, codes: move codes }
+}
+
+@inline
+priv fn put_symbol(mut b: BitOut, c: PrefixCode, symbol: u64, mut out: Vec<u8>) {
+    put(mut b, c.codes[symbol].to_u64(), c.lengths[symbol].to_u64(), mut out)
+}
+
+/// Order in which a complex prefix code stores the lengths of its own code.
+priv const LENGTH_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+/// Bits and size of the fixed code for those lengths.
+priv const LENGTH_CODES: [(u8, u8); 6] = [(0, 2), (7, 4), (3, 3), (2, 2), (1, 2), (15, 4)]
+
+/// Append run symbols of 16 or 17 for `n` repeats, most significant first.
+priv fn push_repeats(symbol: u8, bits: u64, n: u64, mut symbols: Vec<(u8, u8)>) {
+    let digits: Vec<u8> = []
+    let left: u64 = n - 3
+    loop {
+        digits.push((left & ((1u64 << bits) - 1)).to_u8())
+        left >>= bits
+        if left == 0 { break }
+        left -= 1
+    }
+    for k in 0..digits.len() { symbols.push((symbol, digits[digits.len() - 1 - k])) }
+}
+
+/// Build a code for these counts, write its description and return it. A code with one symbol takes no
+/// bits to use.
+@overflow(wrap)
+priv fn write_code(counts: Vec<u32>, mut b: BitOut, mut out: Vec<u8>) -> PrefixCode {
+    let lengths = code_lengths(counts, 15)
+    let used: Vec<u64> = []
+    for i in 0..lengths.len() {
+        if lengths[i] > 0 { used.push(i) }
+    }
+    if used.len() < 2 {
+        // Simple code: one symbol, or symbol 0 when none is used.
+        let symbol: u64 = if used.is_empty() { 0 } else { used[0] }
+        put(mut b, 1, 2, mut out)
+        put(mut b, 0, 2, mut out)
+        put(mut b, symbol, 64 - (lengths.len() - 1).leading_zeros(), mut out)
+        lengths[symbol] = 0
+        return assign_codes(move lengths)
+    }
+    let last: u64 = used[used.len() - 1]
+    let symbols: Vec<(u8, u8)> = []
+    let at: u64 = 0
+    while at <= last {
+        let l: u8 = lengths[at]
+        let run: u64 = 1
+        while at + run <= last && lengths[at + run] == l { run += 1 }
+        at += run
+        if l == 0 {
+            if run >= 3 { push_repeats(17, 3, run, mut symbols) } else { for _ in 0..run { symbols.push((0, 0)) } }
+            continue
+        }
+        symbols.push((l, 0))
+        if run >= 4 { push_repeats(16, 2, run - 1, mut symbols) } else { for _ in 1..run { symbols.push((l, 0)) } }
+    }
+    let length_counts: Vec<u32> = Vec.filled(18, 0)
+    for s in symbols { length_counts[s.0.to_u64()] += 1 }
+    let length_code = assign_codes(code_lengths(length_counts, 5))
+    let distinct: u64 = 0
+    let stop: u64 = 0
+    for k in 0..18u64 {
+        if length_code.lengths[LENGTH_ORDER[k].to_u64()] > 0 {
+            distinct += 1
+            stop = k + 1
+        }
+    }
+    // With one symbol the lengths never use up the code space, so all 18 are read.
+    if distinct == 1 { stop = 18 }
+    put(mut b, 0, 2, mut out)
+    for k in 0..stop {
+        let (bits, size) = LENGTH_CODES[length_code.lengths[LENGTH_ORDER[k].to_u64()].to_u64()]
+        put(mut b, bits.to_u64(), size.to_u64(), mut out)
+    }
+    for s in symbols {
+        if distinct > 1 { put_symbol(mut b, length_code, s.0.to_u64(), mut out) }
+        if s.0 == 16 { put(mut b, s.1.to_u64(), 2, mut out) }
+        if s.0 == 17 { put(mut b, s.1.to_u64(), 3, mut out) }
+    }
+    assign_codes(move lengths)
+}
+
+priv fn length_code(table: [(u32, u8); 24], n: u64) -> u64 {
+    let k: u64 = 23
+    while table[k].0.to_u64() > n { k -= 1 }
+    k
+}
+
+/// Combine length codes into one of the 704 command symbols that name a distance.
+priv fn command_symbol(insert_code: u64, copy_code: u64) -> u64 {
+    let cell: u64 = match (insert_code >> 3, copy_code >> 3) {
+        (0, 0) => 2,
+        (0, 1) => 3,
+        (0, _) => 6,
+        (1, 0) => 4,
+        (1, 1) => 5,
+        (1, _) => 8,
+        (_, 0) => 7,
+        (_, 1) => 9,
+        _ => 10,
+    }
+    (cell << 6) | ((insert_code & 7) << 3) | (copy_code & 7)
+}
+
+@overflow(wrap)
+priv fn make_command(insert: u64, copy: u64, distance: u64, last_distance: u64) -> Command {
+    let insert_code: u64 = length_code(INSERT_CODES, insert)
+    let copy_code: u64 = if copy == 0 { 0 } else { length_code(COPY_CODES, copy) }
+    let c = Command {
+        insert: insert.to_u32(), copy: copy.to_u32(), symbol: command_symbol(insert_code, copy_code).to_u16(),
+        dist_symbol: 255, dist_bits: 0, dist_extra: 0,
+    }
+    if copy == 0 { return c }
+    if distance == last_distance {
+        if insert_code < 8 && copy_code < 16 {
+            c.symbol = (((copy_code >> 3) << 6) | (insert_code << 3) | (copy_code & 7)).to_u16()
+        } else {
+            c.dist_symbol = 0
+        }
+        return c
+    }
+    let d: u64 = distance + 3
+    let bits: u64 = 62 - d.leading_zeros()
+    let half: u64 = (d >> bits) & 1
+    c.dist_symbol = (16 + 2 * (bits - 1) + half).to_u8()
+    c.dist_bits = bits.to_u8()
+    c.dist_extra = (d - ((2 + half) << bits)).to_u32()
+    c
+}
+
+@inline
+@overflow(wrap)
+priv fn match_hash(word: u32) -> u64 {
+    ((word * 2654435761) >> 16).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn match_length(src: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while b + n + 8 <= end {
+        let x: u64 = std.bytes.load_u64_le(src, a + n) ^ std.bytes.load_u64_le(src, b + n)
+        if x != 0 { return n + x.trailing_zeros() / 8 }
+        n += 8
+    }
+    while b + n < end && src[a + n] == src[b + n] { n += 1 }
+    n
+}
+
+/// Split `from..end` into commands, returning the last distance for the next meta-block.
+@overflow(wrap)
+priv fn find_commands(src: [u8], from: u64, end: u64, last_in: u64, mut s: CompressScratch) -> u64 {
+    s.commands.clear()
+    let last_distance: u64 = last_in
+    let literal_from: u64 = from
+    let ip: u64 = from
+    while ip + 4 <= end {
+        let best: u64 = 0
+        let best_distance: u64 = 0
+        if last_distance <= ip {
+            let n: u64 = match_length(src, ip - last_distance, ip, end)
+            if n >= 3 {
+                best = n
+                best_distance = last_distance
+            }
+        }
+        let word: u32 = std.bytes.load_u32_le(src, ip)
+        let slot: u64 = match_hash(word)
+        let seen: u64 = s.head[slot].to_u64()
+        let tries: u64 = CHAIN_DEPTH
+        while seen > 0 && tries > 0 && ip + 1 - seen <= MAX_BACK {
+            let n: u64 = match_length(src, seen - 1, ip, end)
+            // A new distance costs bits, so it has to buy more than one byte.
+            if n >= 4 && n > best + (if best_distance == last_distance { 1u64 } else { 0u64 }) {
+                best = n
+                best_distance = ip + 1 - seen
+            }
+            seen = s.previous[seen - 1].to_u64()
+            tries -= 1
+        }
+        s.previous[ip] = s.head[slot]
+        s.head[slot] = (ip + 1).to_u32()
+        if best == 0 {
+            ip += 1 + ((ip - literal_from) >> 8)
+            continue
+        }
+        s.commands.push(make_command(ip - literal_from, best, best_distance, last_distance))
+        last_distance = best_distance
+        let stop: u64 = ip + best
+        ip += 1
+        while ip < stop {
+            if ip + 4 <= end {
+                let inside: u64 = match_hash(std.bytes.load_u32_le(src, ip))
+                s.previous[ip] = s.head[inside]
+                s.head[inside] = (ip + 1).to_u32()
+            }
+            ip += if best > 64 { 7 } else { 1 }
+        }
+        ip = stop
+        literal_from = ip
+    }
+    if literal_from < end { s.commands.push(make_command(end - literal_from, 0, 0, 0)) }
+    last_distance
+}
+
+/// Write a meta-block header up to and including its length. It's never the last one.
+priv fn write_length(n: u64, mut b: BitOut, mut out: Vec<u8>) {
+    put(mut b, 0, 1, mut out)
+    let nibbles: u64 = if n <= 65536 { 4 } else if n <= 1048576 { 5 } else { 6 }
+    put(mut b, nibbles - 4, 2, mut out)
+    put(mut b, n - 1, nibbles * 4, mut out)
+}
+
+priv fn write_meta_block(src: [u8], from: u64, end: u64, commands: Vec<Command>, mut b: BitOut, mut out: Vec<u8>) {
+    let literals: Vec<u32> = Vec.filled(256, 0)
+    let symbols: Vec<u32> = Vec.filled(704, 0)
+    let distances: Vec<u32> = Vec.filled(64, 0)
+    let at: u64 = from
+    for c in commands {
+        for k in at..at + c.insert.to_u64() { literals[src[k].to_u64()] += 1 }
+        at += (c.insert + c.copy).to_u64()
+        symbols[c.symbol.to_u64()] += 1
+        if c.dist_symbol != 255 { distances[c.dist_symbol.to_u64()] += 1 }
+    }
+    write_length(end - from, mut b, mut out)
+    // Not uncompressed, one block type of each kind, no postfix or direct distances, and one tree each.
+    put(mut b, 0, 1 + 3 + 2 + 4 + 2 + 2, mut out)
+    let literal_code = write_code(literals, mut b, mut out)
+    let symbol_code = write_code(symbols, mut b, mut out)
+    let distance_code = write_code(distances, mut b, mut out)
+    at = from
+    for c in commands {
+        put_symbol(mut b, symbol_code, c.symbol.to_u64(), mut out)
+        let (insert_base, insert_bits) = INSERT_CODES[length_code(INSERT_CODES, c.insert.to_u64())]
+        put(mut b, (c.insert - insert_base).to_u64(), insert_bits.to_u64(), mut out)
+        if c.copy > 0 {
+            let (copy_base, copy_bits) = COPY_CODES[length_code(COPY_CODES, c.copy.to_u64())]
+            put(mut b, (c.copy - copy_base).to_u64(), copy_bits.to_u64(), mut out)
+        }
+        for k in at..at + c.insert.to_u64() { put_symbol(mut b, literal_code, src[k].to_u64(), mut out) }
+        at += (c.insert + c.copy).to_u64()
+        if c.dist_symbol != 255 {
+            put_symbol(mut b, distance_code, c.dist_symbol.to_u64(), mut out)
+            put(mut b, c.dist_extra.to_u64(), c.dist_bits.to_u64(), mut out)
+        }
+    }
+}
+
+/// Compress into a Brotli stream with a 4 MiB window.
+pub fn compress(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = compress_into(src, mut out)
+    out
+}
+
+/// Compress onto the end of `out`, returning the bytes added. `src` has to be shorter than 4 GiB.
+pub fn compress_into(src: [u8], mut out: Vec<u8>) -> u64 {
+    let base: u64 = out.len()
+    let scratch = CompressScratch { head: Vec.filled(HASH_SLOTS, 0), previous: Vec.filled(src.len(), 0), commands: [] }
+    let b = BitOut {}
+    // Window size 22.
+    put(mut b, 11, 4, mut out)
+    // The format starts with 4 as the last distance.
+    let last_distance: u64 = 4
+    let at: u64 = 0
+    while at < src.len() {
+        let end: u64 = std.num.min(at + META_BLOCK, src.len())
+        let next_distance: u64 = find_commands(src, at, end, last_distance, mut scratch)
+        let start: u64 = out.len()
+        let saved = b
+        write_meta_block(src, at, end, scratch.commands, mut b, mut out)
+        if out.len() - start > end - at + 8 {
+            // Store what doesn't compress. Stored data leaves the last distance alone.
+            out.truncate(start)
+            b = saved
+            write_length(end - at, mut b, mut out)
+            put(mut b, 1, 1, mut out)
+            pad_to_byte(mut b, mut out)
+            out.push_bytes(src[at..end])
+        } else {
+            last_distance = next_distance
+        }
+        at = end
+    }
+    // An empty last meta-block.
+    put(mut b, 3, 2, mut out)
+    pad_to_byte(mut b, mut out)
+    out.len() - base
+}

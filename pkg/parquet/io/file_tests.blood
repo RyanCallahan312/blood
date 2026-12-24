@@ -103,3 +103,24 @@ test "external paths can't leave their directory" {
     }
     parquet.check_relative_path("a/b..c/d.parquet")?
 }
+
+test "encrypted files open with their keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-encrypted")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path: str = "${temp.path()}/a.parquet"
+        let key = parquet.Key.new(std.bytes.of_str("0123456789012345"))?
+        let options = parquet.WriteOptions { encryption: .Some(parquet.EncryptionOptions { seed: parquet.Key.new(b"0123456789abcdef0123456789abcdef")?, footer_key: key.clone() }) }
+        let _ = write_file(path, schema(), move options) { mut w => w.write_row_group(rows(0, 10))? }?
+        let refused: bool = try {
+            let r = FileReader.open(path, parquet.ReadOptions {})?
+            FileReader.close(move r)
+            false
+        } catch { parquet.Error.MissingKey(_) => true, _ => ? }
+        assert refused
+        let r = FileReader.open_encrypted(path, parquet.DecryptionKeys { footer: .Some(move key) }, parquet.ReadOptions {})?
+        defer FileReader.close(move r)
+        assert r.read_column(0, 0, .None)?.values.i64s == rows(0, 10)[0].values.i64s
+        assert r.read_table(0, [], .None)?.num_rows == 10
+    }
+}

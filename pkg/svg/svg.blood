@@ -706,7 +706,67 @@ priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport, mut entity_b
     g
 }
 
-priv fn parse_grad_stop(data: [u8], attrs: [XmlAttr], mut styles: Vec<XmlAttr>) -> GradStop {
+/// Parses a `color` value, treating `inherit` and `currentColor` as `parent`.
+priv fn parse_color_or_inherit(data: [u8], val: Span, parent: Rgba8) -> Option<Rgba8> {
+    let v = trim_span(data, val)
+    if v.is_empty() { return .None }
+    if span_eq_ascii_lower(data, v, "inherit") || span_eq_ascii_lower(data, v, "currentcolor") {
+        return .Some(parent)
+    }
+    parse_color(data, v)
+}
+
+/// Computes an element's inherited `color` from its `color` attribute and inline `style`.
+priv fn resolve_elem_color(
+    data: [u8], attrs: [XmlAttr], parent: Rgba8,
+    mut styles: Vec<XmlAttr>, mut entity_buf: std.bytes.Bytes,
+) -> Rgba8 {
+    let cur = parent
+    let style_span = span_empty()
+    let has_style = false
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "color") {
+            if parse_color_or_inherit(data, a.val, parent) is .Some(c) { cur = c }
+        } else if span_eq(data, k, "style") {
+            style_span = a.val
+            has_style = true
+        }
+    }
+    let needle: [u8] = "color"
+    let has_color = has_style &&
+        std.bytes.find(data, style_span.start, style_span.end, needle) < style_span.end
+    if has_color {
+        parse_style_into(data, style_span, mut styles)
+        for d in styles {
+            if span_eq(data, d.name, "color") {
+                let parsed = if strip_css_comments_into(data, d.val, mut entity_buf) {
+                    let bv = entity_buf.view_of()
+                    parse_color_or_inherit(bv, Span { start: 0, end: bv.len() }, parent)
+                } else {
+                    parse_color_or_inherit(data, d.val, parent)
+                }
+                if parsed is .Some(c) { cur = c }
+            }
+        }
+    }
+    cur
+}
+
+/// Parses a `stop-color` value, resolving `currentColor` to `current_color`.
+priv fn parse_stop_color_val(data: [u8], val: Span, current_color: Rgba8) -> Option<Rgba8> {
+    let v = trim_span(data, val)
+    if v.is_empty() { return .None }
+    if span_eq_ascii_lower(data, v, "currentcolor") { return .Some(current_color) }
+    if span_eq_ascii_lower(data, v, "inherit") { return .Some(rgba_black()) }
+    parse_color(data, v)
+}
+
+/// Parses one `<stop>` element, resolving `stop-color="currentColor"` against `current_color`.
+priv fn parse_grad_stop(
+    data: [u8], attrs: [XmlAttr], current_color: Rgba8,
+    mut styles: Vec<XmlAttr>, mut entity_buf: std.bytes.Bytes,
+) -> GradStop {
     let off = 0.0
     let col = rgba_black()
     let op = 1.0
@@ -722,7 +782,7 @@ priv fn parse_grad_stop(data: [u8], attrs: [XmlAttr], mut styles: Vec<XmlAttr>) 
                 off = clamp_f64(v, 0.0, 1.0)
             }
         } else if span_eq(data, k, "stop-color") {
-            if parse_color(data, a.val) is .Some(c) { col = c }
+            if parse_stop_color_val(data, a.val, current_color) is .Some(c) { col = c }
         } else if span_eq(data, k, "stop-opacity") {
             op = clamp_f64(parse_f64_span(data, a.val, op), 0.0, 1.0)
         } else if span_eq(data, k, "style") {
@@ -734,9 +794,27 @@ priv fn parse_grad_stop(data: [u8], attrs: [XmlAttr], mut styles: Vec<XmlAttr>) 
         parse_style_into(data, style_span, mut styles)
         for d in styles {
             if span_eq(data, d.name, "stop-color") {
-                if parse_color(data, d.val) is .Some(c) { col = c }
+                let parsed = if strip_css_comments_into(data, d.val, mut entity_buf) {
+                    let bv = entity_buf.view_of()
+                    parse_stop_color_val(bv, Span { start: 0, end: bv.len() }, current_color)
+                } else {
+                    parse_stop_color_val(data, d.val, current_color)
+                }
+                if parsed is .Some(c) { col = c }
             } else if span_eq(data, d.name, "stop-opacity") {
-                op = clamp_f64(parse_f64_span(data, d.val, op), 0.0, 1.0)
+                if strip_css_comments_into(data, d.val, mut entity_buf) {
+                    let bv = entity_buf.view_of()
+                    let tv = trim_span(bv, Span { start: 0, end: bv.len() })
+                    if span_eq_ascii_lower(bv, tv, "inherit") {
+                        op = 1.0
+                    } else {
+                        op = clamp_f64(parse_f64_span(bv, tv, op), 0.0, 1.0)
+                    }
+                } else if span_eq_ascii_lower(data, trim_span(data, d.val), "inherit") {
+                    op = 1.0
+                } else {
+                    op = clamp_f64(parse_f64_span(data, d.val, op), 0.0, 1.0)
+                }
             }
         }
     }
@@ -746,6 +824,8 @@ priv fn parse_grad_stop(data: [u8], attrs: [XmlAttr], mut styles: Vec<XmlAttr>) 
 priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport, mut ctx: Context) {
     ctx.gradients.clear()
     ctx.ids.clear()
+    let track_color = has_ascii_needle(data, "Gradient")
+    let color_stack: Vec<Rgba8> = [rgba_black()]
     let active_grad: Option<u64> = .None
     let depth: u64 = 0
     let grad_depth: u64 = 0
@@ -755,6 +835,14 @@ priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr]
             .Open { name, self_close, attr_start, attr_len: attr_count } => {
                 let attrs = event_attrs[attr_start..attr_start + attr_count]
                 let ln = local_name(data, name)
+                let parent_col = color_stack[color_stack.len() - 1]
+                let elem_col = if track_color {
+                    resolve_elem_color(
+                        data, attrs, parent_col, mut ctx.styles, mut ctx.entity_buf,
+                    )
+                } else {
+                    parent_col
+                }
                 if find_attr(data, attrs, "id") is .Some(id) {
                     if !id.is_empty() {
                         ctx.ids.push(IdEntry { id, start: idx })
@@ -769,7 +857,9 @@ priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr]
                     }
                 } else if span_eq(data, ln, "stop") {
                     if active_grad is .Some(gi) {
-                        let st = parse_grad_stop(data, attrs, mut ctx.styles)
+                        let st = parse_grad_stop(
+                            data, attrs, elem_col, mut ctx.styles, mut ctx.entity_buf,
+                        )
                         let sn = ctx.gradients[gi].stops.len()
                         if sn > 0 && st.offset < ctx.gradients[gi].stops[sn - 1].offset {
                             st.offset = ctx.gradients[gi].stops[sn - 1].offset
@@ -777,11 +867,19 @@ priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr]
                         ctx.gradients[gi].stops.push(st)
                     }
                 }
-                if !self_close { depth += 1 }
+                if !self_close {
+                    depth += 1
+                    if track_color { color_stack.push(elem_col) }
+                }
             }
-            .Close { name: _ } => {
-                if depth > 0 { depth -= 1 }
-                if (active_grad is .Some(_)) && depth == grad_depth {
+            .Close => {
+                if depth > 0 {
+                    depth -= 1
+                    if track_color && color_stack.len() > 1 {
+                        color_stack.truncate(color_stack.len() - 1)
+                    }
+                }
+                if (active_grad is .Some) && depth == grad_depth {
                     active_grad = .None
                 }
             }

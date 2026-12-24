@@ -429,64 +429,171 @@ priv fn is_display_visible(data: [u8], v: Span) -> bool {
     }
 }
 
-priv fn apply_prop(data: [u8], key: Span, val: Span, ref_w: f64, ref_h: f64, mut st: RenderState) {
-    let v = trim_span(data, val)
-    if v.is_empty() || span_eq_ascii_lower(data, v, "inherit") { return }
+/// Applies a parsed presentation property where `key` indexes `key_data` and `val` indexes `vdata`.
+priv fn apply_prop_kv(
+    key_data: [u8], key: Span, vdata: [u8], val: Span,
+    ref_w: f64, ref_h: f64, mut st: RenderState,
+) {
+    let v = trim_span(vdata, val)
+    if v.is_empty() || span_eq_ascii_lower(vdata, v, "inherit") { return }
     match key.end - key.start {
-        4u64 => if span_eq(data, key, "fill") {
-            if parse_paint(data, v) is .Some(p) { st.fill = p }
+        4 => if span_eq(key_data, key, "fill") {
+            if parse_paint(vdata, v) is .Some(p) { st.fill = p }
         },
-        5u64 => if span_eq(data, key, "color") {
-            if parse_color(data, v) is .Some(c) { st.color = c }
+        5 => if span_eq(key_data, key, "color") {
+            if parse_color(vdata, v) is .Some(c) { st.color = c }
         },
-        6u64 => if span_eq(data, key, "stroke") {
-            if parse_paint(data, v) is .Some(p) { st.stroke = p }
+        6 => if span_eq(key_data, key, "stroke") {
+            if parse_paint(vdata, v) is .Some(p) { st.stroke = p }
         },
-        7u64 => if span_eq(data, key, "opacity") {
-            st.group_opacity = clamp_f64(parse_f64_span(data, v, st.group_opacity), 0.0, 1.0)
-        } else if span_eq(data, key, "display") {
-            if span_eq_ascii_lower(data, v, "none") {
+        7 => if span_eq(key_data, key, "opacity") {
+            st.group_opacity = clamp_f64(parse_f64_span(vdata, v, st.group_opacity), 0.0, 1.0)
+        } else if span_eq(key_data, key, "display") {
+            if span_eq_ascii_lower(vdata, v, "none") {
                 st.display_none = true
-            } else if is_display_visible(data, v) {
+            } else if is_display_visible(vdata, v) {
                 st.display_none = false
             }
         },
-        9u64 => if span_eq(data, key, "fill-rule") {
-            if span_eq_ascii_lower(data, v, "evenodd") { st.fill_rule = .EvenOdd }
-            else if span_eq_ascii_lower(data, v, "nonzero") { st.fill_rule = .NonZero }
+        9 => if span_eq(key_data, key, "fill-rule") {
+            if span_eq_ascii_lower(vdata, v, "evenodd") { st.fill_rule = .EvenOdd }
+            else if span_eq_ascii_lower(vdata, v, "nonzero") { st.fill_rule = .NonZero }
         },
-        10u64 => if span_eq(data, key, "visibility") {
-            if span_eq_ascii_lower(data, v, "hidden") || span_eq_ascii_lower(data, v, "collapse") {
+        10 => if span_eq(key_data, key, "visibility") {
+            let hide = span_eq_ascii_lower(vdata, v, "hidden") ||
+                span_eq_ascii_lower(vdata, v, "collapse")
+            if hide {
                 st.visible = false
-            } else if span_eq_ascii_lower(data, v, "visible") {
+            } else if span_eq_ascii_lower(vdata, v, "visible") {
                 st.visible = true
             }
         },
-        12u64 => if span_eq(data, key, "fill-opacity") {
-            st.fill_opacity = clamp_f64(parse_f64_span(data, v, st.fill_opacity), 0.0, 1.0)
-        } else if span_eq(data, key, "stroke-width") {
-            let diag = if data[v.end - 1] == '%' { safe_diag(ref_w, ref_h) } else { 0.0 }
-            let w = parse_length(data, v, diag, st.stroke_width)
+        12 => if span_eq(key_data, key, "fill-opacity") {
+            st.fill_opacity = clamp_f64(parse_f64_span(vdata, v, st.fill_opacity), 0.0, 1.0)
+        } else if span_eq(key_data, key, "stroke-width") {
+            let diag = if vdata[v.end - 1] == '%' { safe_diag(ref_w, ref_h) } else { 0.0 }
+            let w = parse_length(vdata, v, diag, st.stroke_width)
             if w >= 0.0 { st.stroke_width = w }
         },
-        14u64 => if span_eq(data, key, "stroke-opacity") {
-            st.stroke_opacity = clamp_f64(parse_f64_span(data, v, st.stroke_opacity), 0.0, 1.0)
-        } else if span_eq(data, key, "stroke-linecap") {
-            if span_eq_ascii_lower(data, v, "round") { st.stroke_cap = .Round }
-            else if span_eq_ascii_lower(data, v, "square") { st.stroke_cap = .Square }
-            else if span_eq_ascii_lower(data, v, "butt") { st.stroke_cap = .Butt }
+        14 => if span_eq(key_data, key, "stroke-opacity") {
+            st.stroke_opacity = clamp_f64(parse_f64_span(vdata, v, st.stroke_opacity), 0.0, 1.0)
+        } else if span_eq(key_data, key, "stroke-linecap") {
+            if span_eq_ascii_lower(vdata, v, "round") { st.stroke_cap = .Round }
+            else if span_eq_ascii_lower(vdata, v, "square") { st.stroke_cap = .Square }
+            else if span_eq_ascii_lower(vdata, v, "butt") { st.stroke_cap = .Butt }
         },
-        15u64 => if span_eq(data, key, "stroke-linejoin") {
-            if span_eq_ascii_lower(data, v, "round") { st.stroke_join = .Round }
-            else if span_eq_ascii_lower(data, v, "bevel") { st.stroke_join = .Bevel }
-            else if span_eq_ascii_lower(data, v, "miter") { st.stroke_join = .Miter }
+        15 => if span_eq(key_data, key, "stroke-linejoin") {
+            if span_eq_ascii_lower(vdata, v, "round") { st.stroke_join = .Round }
+            else if span_eq_ascii_lower(vdata, v, "bevel") { st.stroke_join = .Bevel }
+            else if span_eq_ascii_lower(vdata, v, "miter") { st.stroke_join = .Miter }
         },
-        17u64 => if span_eq(data, key, "stroke-miterlimit") {
-            let m = parse_f64_span(data, v, st.stroke_miter)
+        17 => if span_eq(key_data, key, "stroke-miterlimit") {
+            let m = parse_f64_span(vdata, v, st.stroke_miter)
             if m >= 1.0 { st.stroke_miter = m }
         },
         _ => (),
     }
+}
+
+/// Applies a presentation property whose name and value both slice `data`.
+priv fn apply_prop(data: [u8], key: Span, val: Span, ref_w: f64, ref_h: f64, mut st: RenderState) {
+    apply_prop_kv(data, key, data, val, ref_w, ref_h, mut st)
+}
+
+/// Restores a single property on `st` to the element's inherited `base` value for `inherit`.
+priv fn restore_inherited_prop(data: [u8], key: Span, base: RenderState, mut st: RenderState) {
+    match key.end - key.start {
+        4 => if span_eq(data, key, "fill") { st.fill = base.fill },
+        5 => if span_eq(data, key, "color") { st.color = base.color },
+        6 => if span_eq(data, key, "stroke") { st.stroke = base.stroke },
+        7 => if span_eq(data, key, "opacity") {
+            st.group_opacity = base.group_opacity
+        } else if span_eq(data, key, "display") {
+            st.display_none = base.display_none
+        },
+        9 => if span_eq(data, key, "fill-rule") { st.fill_rule = base.fill_rule },
+        10 => if span_eq(data, key, "visibility") { st.visible = base.visible },
+        12 => if span_eq(data, key, "fill-opacity") {
+            st.fill_opacity = base.fill_opacity
+        } else if span_eq(data, key, "stroke-width") {
+            st.stroke_width = base.stroke_width
+        },
+        14 => if span_eq(data, key, "stroke-opacity") {
+            st.stroke_opacity = base.stroke_opacity
+        } else if span_eq(data, key, "stroke-linecap") {
+            st.stroke_cap = base.stroke_cap
+        },
+        15 => if span_eq(data, key, "stroke-linejoin") { st.stroke_join = base.stroke_join },
+        17 => if span_eq(data, key, "stroke-miterlimit") { st.stroke_miter = base.stroke_miter },
+        _ => (),
+    }
+}
+
+/// Resolves a `url(#id)` fragment span directly inside `data[raw]` so it never aliases `buf`.
+priv fn resolve_commented_url_span(data: [u8], raw: Span, buf: [u8], sid: Span) -> Option<Span> {
+    if !span_starts_with_lower(data, raw, "url(") { return .None }
+    let i = skip_css_ws_comments(data, raw.start + 4, raw.end)
+    if i >= raw.end { return .None }
+    let quoted = data[i] == '"' || data[i] == CSS_SQUOTE
+    let quote: u8 = if quoted { data[i] } else { 0 }
+    if quoted { i += 1 }
+    if i >= raw.end || data[i] != '#' { return .None }
+    i += 1
+    let id_len = sid.len()
+    if raw.end - i < id_len { return .None }
+    if !std.bytes.eq(data[i..i + id_len], buf[sid.start..sid.end]) { return .None }
+    let after = i + id_len
+    if quoted {
+        if after >= raw.end || data[after] != quote { return .None }
+        after += 1
+    }
+    let close = skip_css_ws_comments(data, after, raw.end)
+    if close >= raw.end || data[close] != ')' { return .None }
+    .Some(Span { start: i, end: i + id_len })
+}
+
+/// Parses a commented paint value using `entity_buf`, mapping `url(#id)` spans back into `data`.
+priv fn parse_commented_paint(
+    data: [u8], raw: Span, buf: [u8], stripped: Span,
+) -> Option<PaintRef> {
+    match parse_paint(buf, stripped) {
+        .Some(.Url(sid)) => match resolve_commented_url_span(data, raw, buf, sid) {
+            .Some(orig) => .Some(.Url(orig))
+            .None => .None
+        }
+        other => other
+    }
+}
+
+/// Applies one inline CSS declaration, stripping internal comments via `entity_buf` when needed.
+priv fn apply_style_prop(
+    data: [u8], key: Span, val: Span, ref_w: f64, ref_h: f64,
+    base: RenderState, mut st: RenderState, mut entity_buf: std.bytes.Bytes,
+) {
+    if strip_css_comments_into(data, val, mut entity_buf) {
+        let bv = entity_buf.view_of()
+        let bs = Span { start: 0, end: bv.len() }
+        let tv = trim_span(bv, bs)
+        if span_eq_ascii_lower(bv, tv, "inherit") {
+            restore_inherited_prop(data, key, base, mut st)
+            return
+        }
+        if span_eq(data, key, "fill") {
+            if parse_commented_paint(data, val, bv, tv) is .Some(p) { st.fill = p }
+            return
+        }
+        if span_eq(data, key, "stroke") {
+            if parse_commented_paint(data, val, bv, tv) is .Some(p) { st.stroke = p }
+            return
+        }
+        apply_prop_kv(data, key, bv, tv, ref_w, ref_h, mut st)
+        return
+    }
+    if span_eq_ascii_lower(data, trim_span(data, val), "inherit") {
+        restore_inherited_prop(data, key, base, mut st)
+        return
+    }
+    apply_prop(data, key, val, ref_w, ref_h, mut st)
 }
 
 priv fn apply_element_attrs(
@@ -499,10 +606,11 @@ priv fn apply_element_attrs(
     mut entity_buf: std.bytes.Bytes,
     mut path_commands: u64,
 ) {
+    let inherited = st.clone()
     let inherited_none = st.display_none
     let style_span = span_empty()
     let has_style = false
-    if attrs.len() > 0u64 && !charge_path_commands(mut path_commands, attrs.len()) {
+    if attrs.len() > 0 && !charge_path_commands(mut path_commands, attrs.len()) {
         return
     }
     let attr_bytes: u64 = 0
@@ -510,13 +618,14 @@ priv fn apply_element_attrs(
         attr_bytes = attr_bytes.saturating_add(a.name.len()).saturating_add(a.val.len())
     }
     let attr_cost = attr_bytes_cost(attr_bytes)
-    if attr_cost > 0u64 && !charge_path_commands(mut path_commands, attr_cost) {
+    if attr_cost > 0 && !charge_path_commands(mut path_commands, attr_cost) {
         return
     }
     for a in attrs {
         let k = local_name(data, a.name)
         if span_eq(data, k, "transform") {
-            let composed = tf_mul(st.transform, parse_transform_attr_into(data, a.val, mut entity_buf))
+            let tf = parse_transform_attr_into(data, a.val, mut entity_buf)
+            let composed = tf_mul(st.transform, tf)
             if composed.is_finite() { st.transform = composed }
         } else if span_eq(data, k, "style") {
             style_span = a.val
@@ -528,7 +637,9 @@ priv fn apply_element_attrs(
     if has_style {
         parse_style_into(data, style_span, mut styles)
         for decl in styles {
-            apply_prop(data, decl.name, decl.val, ref_w, ref_h, mut st)
+            apply_style_prop(
+                data, decl.name, decl.val, ref_w, ref_h, inherited, mut st, mut entity_buf,
+            )
         }
     }
     if inherited_none { st.display_none = true }

@@ -1,0 +1,37 @@
+namespace parquet
+
+test "page headers list every page with its statistics" {
+    let c = Column { values: sample_values(.Int32, 0, 250), num_rows: 250 }
+    let entry = KeyValue { key: "origin", value: .Some("sensor") }
+    for sealed in [false, true] {
+        let options = WriteOptions {
+            max_page_rows: 100, page_statistics: true, column: ColumnOptions { dictionary: false },
+            column_metadata: [("c", [entry.clone()])],
+        }
+        if sealed {
+            options.encryption = .Some(EncryptionOptions { seed: Key.new(b"0123456789abcdef0123456789abcdef")?, footer_key: Key.new(b"0123456789abcdef")? })
+        }
+        let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int32)], move options)?
+        w.write_row_group([c.clone()])?
+        let (file, _) = FileWriter.finish(move w)?
+        let meta = read_encrypted_metadata(file, DecryptionKeys { footer: .Some(Key.new(b"0123456789abcdef")?) }, Limits.default())?
+        let .Some(m) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidPage }
+        assert m.key_value_metadata == [entry.clone()]
+        let pages = read_page_headers(file, meta, 0, 0, Limits.default())?
+        assert pages.len() == 3
+        let .Some(st) = pages[0].statistics else { fail Error.InvalidPage }
+        assert st.null_count == .Some(0) && std.bytes.load_i32_le(st.min_value, 0) == std.i32.MIN
+    }
+}
+
+test "official pages carry legacy statistics" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("pkg/parquet/testdata/datapage_v2.snappy.parquet")?
+        let meta = read_metadata(file, Limits.default())?
+        let found: u64 = 0
+        for i in 0..meta.leaves.len() {
+            for p in read_page_headers(file, meta, 0, i, Limits.default())? { if p.statistics.is_some() { found += 1 } }
+        }
+        assert found == meta.leaves.len()
+    }
+}

@@ -49,6 +49,9 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
             fail .InvalidArgument { msg: "${leaf.dotted_path()} can't use the encoding ${e}" }
         }
     }
+    for entry in options.column_metadata {
+        if leaves.find_index({ l => l.dotted_path() == entry.0 }) is .None { fail .ColumnNotFound { name: entry.0.clone() } }
+    }
     for s in options.sorting_columns {
         if s.column_index < 0 || s.column_index.to_u64() >= leaves.len() {
             fail .InvalidArgument { msg: "a sorting column is outside the schema" }
@@ -210,6 +213,9 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         m.data_page_offset += base
         if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
         for loc in mut chunk.offset_index.page_locations { loc.offset += base }
+        for entry in w.options.column_metadata {
+            if entry.0 == leaf.dotted_path() { m.key_value_metadata = entry.1.clone() }
+        }
         total_bytes += m.total_uncompressed_size
         total_packed += m.total_compressed_size
         w.out.push_bytes(chunk.bytes)

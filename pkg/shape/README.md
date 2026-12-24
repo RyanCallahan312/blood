@@ -66,26 +66,37 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 - **Scripts and direction:** left-to-right `Latin` (`Latn`), `Common` (`Zyyy`), and `Inherited`
   (`Zinh`). `Script.Tag` spellings of those three ISO 15924 tags are normalized automatically;
   `Zzzz` and all other tags (including lowercase `latn`) fail closed.
-- **OpenType layout selection:** `GSUB` and `GPOS` versions 1.0 and 1.1, `ScriptList` lookup
-  (`latn`, `DFLT`, `dflt` for `Latin`; `DFLT`, `dflt` for `Common` and `Inherited`), `LangSys`
-  selection with `defaultLangSys` fallback, `requiredFeatureIndex` (cannot be disabled), default-on
-  horizontal LTR features, `Extension` unwrapping (`GSUB` type 7, `GPOS` type 9), and ascending
-  deduplicated `LookupList` execution.
+- **OpenType layout selection:** `GSUB` and `GPOS` versions 1.0 and 1.1 (non-zero
+  `featureVariationsOffset` fails closed with `UnsupportedVariation`), `ScriptList` lookup (`latn`,
+  `DFLT`, `dflt` for `Latin`; `DFLT`, `dflt`, `latn` for `Common` and `Inherited`), `LangSys`
+  selection with `defaultLangSys` fallback, `requiredFeatureIndex` (separate and cannot be
+  disabled), first-record-wins deduplication per tag in `LangSys.featureIndices`, one shared set of
+  18 default-on horizontal LTR features across both `GSUB` and `GPOS`, `Extension` unwrapping
+  (`GSUB` type 7, `GPOS` type 9), and ascending deduplicated `LookupList` execution.
 - **Positioning:** `GPOS` `PairPos` formats 1 and 2 (`Coverage` and `ClassDef` formats 1 and 2,
-  all four signed `ValueRecord` placement/advance fields, zero Device offsets, `valueFormat2 != 0`
-  second-glyph skip, first-subtable-wins, and `Glyph.Flag.UnsafeToBreak` on the second glyph for
-  any non-zero adjustment). Legacy `kern` runs via `font.Face.kern_advance` when `kern` is enabled
-  and the selected `GPOS` `LangSys` has no `kern` feature.
+  with contiguous format-2 `startCoverageIndex`, matching `pairSetCount`, and strictly ascending
+  `PairSet` `secondGlyph` validation; signed `xPlacement`, `yPlacement`, and `xAdvance`
+  `ValueRecord` fields, while `yAdvance` is consumed for stride and ignored in horizontal layout;
+  zero Device offsets; and first-subtable-wins). `Glyph.Flag.UnsafeToBreak` is set on the second
+  glyph for any non-zero horizontal adjustment; when `valueFormat2 != 0` skips the second glyph, it
+  is always set on the second glyph and (if present) the following third glyph, even when both
+  `ValueRecord`s are all zeros. Legacy `kern` runs via `font.Face.kern_advance` when `kern` is
+  enabled and the selected `GPOS` `LangSys` has no `kern` feature; if `GDEF` provides a
+  `GlyphClassDef`, any class-3 mark glyph in the run fails closed with `UnsupportedFeature(kern)`,
+  while without `GDEF` legacy `kern` does not synthesize Unicode mark classes (consistent with
+  precomposed-only input).
 - **Fail-closed gating:** active `GSUB` lookups and non-`PairPos` `GPOS` lookups check each
   subtable's required primary `Coverage` against the run's glyphs, so unrelated runs (such as plain
   Latin under `mark`/`mkmk`) still succeed. `PairPos` `lookupFlag` ignore and mark-filtering bits
   consult `GDEF` `GlyphClassDef` (failing closed when `GDEF` lacks one or when any glyph in the run
   has an ignored class). `U+2044` fails closed when `frac`, `numr`, or `dnom` is present in
-  `LangSys` and not disabled. AAT `morx`/`mort` (without `GSUB`), `kerx` (when `kern` is enabled
-  without `GPOS` `kern`), and `trak` (when `size_points > 0` and not disabled) fail closed.
+  `LangSys` and not disabled. On non-empty runs, AAT `morx` and `mort` (regardless of `GSUB`
+  presence), `kerx` (when `kern` is enabled unless both `GSUB` has at least one lookup and the
+  selected `GPOS` `LangSys` has a `kern` feature), and `trak` (when `size_points > 0` and not
+  disabled) fail closed.
 - **Printable-ASCII fast path:** eligible cached plans lazily build a flat table for `0x20..=0x7E`
-  with exact parity against the general path, allocating the `95 x 95` `i16` kern matrix only when
-  at least one ASCII pair is non-zero.
+  that produces identical glyph output and flags to the general path when both paths succeed,
+  allocating the `95 x 95` `i16` kern matrix only when at least one ASCII pair is non-zero.
 
 ## Non-goals
 
@@ -95,7 +106,8 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 - No `GSUB` substitution execution, `GPOS` mark/cursive/contextual positioning, or non-zero Device
   table adjustments.
 - No variable-font instancing (non-empty `coordinates` fail closed via
-  `font.Face.with_coordinates`).
+  `font.Face.with_coordinates`, and non-zero v1.1 `featureVariationsOffset` fails closed with
+  `font.Error.Kind.UnsupportedVariation`).
 
 ## Errors and limits
 
@@ -109,7 +121,7 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 | `UnsupportedDirection(Direction)` | Direction is `RightToLeft` or `TopToBottom` |
 | `UnsupportedFeature(Tag)` | Active unsupported `GSUB`/`GPOS` lookup, flag, Device, or AAT table |
 | `LimitExceeded` | Any cap below, `text.len() > u32.MAX`, work budget, or `i32` overflow |
-| `Font(font.Error)` | Malformed layout table (`at` is table-relative) or non-empty `coordinates` |
+| `Font(font.Error)` | Malformed layout table (`at` is table-relative) or unsupported variation |
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -120,5 +132,7 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 
 Internal traversal caps also bound `ScriptList` (`1_024`), `LangSys` (`4_096`), `FeatureList`
 (`4_096`), `LangSys` feature indices (`4_096`), raw feature-to-lookup references (`16_384`), and
-per-plan/per-run work (`16_777_216` steps). Each `Engine` also retains up to 64 LRU-cached plans,
-evicting the least recently used entry instead of returning `LimitExceeded`.
+per-plan/per-run work (`16_777_216` steps). Because `MAX_SHAPE_WORK` counts actual general-path
+probes, a huge printable-ASCII run with many disjoint non-ASCII guards can succeed on the flat
+`AsciiTable` path while hitting `LimitExceeded` on the general path. Each `Engine` also retains up
+to 64 LRU-cached plans, evicting the least recently used entry instead of returning `LimitExceeded`.

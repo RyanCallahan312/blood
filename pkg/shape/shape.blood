@@ -27,8 +27,6 @@ priv const FRACTION_SLASH: u32 = 0x2044
 priv const UTF8_CONTINUATION_MASK: u8 = 0xC0
 priv const UTF8_CONTINUATION_PREFIX: u8 = 0x80
 priv const HEAD_SIGNATURE_BYTES: u64 = 54
-priv const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325
-priv const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
 
 priv const TAG_HEAD: u32 = 0x6865_6164
 priv const TAG_GSUB: u32 = 0x4753_5542
@@ -109,6 +107,8 @@ pub struct Glyph {
 }
 
 /// Per-glyph shaping flags (`UnsafeToBreak` is bit 0, `UnsafeToConcat` bit 1, `Color` bit 2).
+///
+/// `UnsafeToConcat` and `Color` are reserved and not yet produced by `pkg/shape`.
 @derive(Copy, Eq, Hash, Show, std.BitFlags)
 pub enum Glyph.Flag {
     UnsafeToBreak,
@@ -183,16 +183,18 @@ pub fn Error.message(error: Error) -> str {
 /// Reusable output buffer holding shaped glyphs and the face's `units_per_em`.
 pub struct Buffer {
     pub glyphs: Vec<Glyph>,
-    pub units_per_em: u16,
+    /// Face design units per em; `.None` until a run is shaped (and after `Buffer.clear`), and
+    /// `.Some(16..=16_384)` after every successful `shape_into`.
+    pub units_per_em: Option<u16> = .None,
 }
 
 /// Creates an empty `Buffer` without allocating on the heap.
-pub fn Buffer.new() -> Buffer { Buffer { glyphs: Vec.new(), units_per_em: 0 } }
+pub fn Buffer.new() -> Buffer { Buffer { glyphs: Vec.new() } }
 
-/// Removes all glyphs while retaining allocated capacity, and resets `units_per_em` to `0`.
+/// Removes all glyphs while retaining allocated capacity, and resets `units_per_em` to `.None`.
 pub fn Buffer.clear(mut buffer: Buffer) {
     buffer.glyphs.clear()
-    buffer.units_per_em = 0
+    buffer.units_per_em = .None
 }
 
 /// Returns the number of shaped glyphs in `buffer`.
@@ -209,7 +211,7 @@ pub service Shaper {
 
 /// Pure-Blood `Shaper` layer owning a `font.Store` and a cached `Engine` behind a mutex.
 pub layer Shaper.Pure(move store: font.Store): Shaper {
-    let state: std.sync.Shared<std.sync.Mutex<PureState>> = pure_state_new(move store)
+    let state: std.sync.Shared<std.sync.Mutex<PureState>> = PureState.new(move store)
 
     fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { Error } {
         pure_metrics(state, face, coordinates)?
@@ -240,8 +242,9 @@ pub layer Shaper.Fixed(advance: i32, units_per_em: u16): Shaper {
 /// Stateful shaping engine caching up to 64 OpenType plans and lazy ASCII tables.
 ///
 /// `Request.face` must identify one immutable `font.Face` (as `font.Store` guarantees). Call
-/// `Engine.clear` when switching `font.Store` instances; an `O(1)` face signature is also part of
-/// the cache key as defense in depth.
+/// `Engine.clear` when switching `font.Store` instances; a bounded face signature over
+/// table-directory metadata (up to 256 entries) and up to the first 54 bytes of `head` is also part
+/// of the cache key as defense in depth.
 pub struct Engine {
     priv plans: Vec<CachedPlan>,
     priv scratch_features: Vec<Feature>,
@@ -444,43 +447,65 @@ priv fn canonicalize_features_into(features: [Feature], mut out: Vec<Feature>) {
 }
 
 @inline
-priv fn fnv_mix_byte(hash: u64, byte: u8) -> u64 {
-    (hash ^ byte.to_u64()).wrapping_mul(FNV_PRIME)
+priv fn hash_u64_le(mut hasher: std.hash.Fnv64, value: u64) {
+    let encoded: [u8; 8] = [0; 8]
+    std.bytes.store_u64_le_slice(mut encoded, 0, value)
+    hasher.update(encoded[0..8])
 }
 
-@inline
-priv fn fnv_mix_u64(hash: u64, value: u64) -> u64 {
-    let current = hash
-    let shift: u64 = 0
-    while shift < 64 {
-        current = fnv_mix_byte(current, ((value >> shift) & 0xFF).to_u8())
-        shift += 8
+priv fn hash_table_signature(
+    mut hasher: std.hash.Fnv64,
+    table: Option<[u8]>,
+    prefix_limit: u64,
+) {
+    let .Some(bytes) = table else {
+        let absent: [u8; 1] = [0]
+        hasher.update(absent[0..1])
+        return
     }
-    current
-}
-
-priv fn fnv_mix_table(hash: u64, table: Option<[u8]>, prefix_limit: u64) -> u64 {
-    let .Some(bytes) = table else { return fnv_mix_byte(hash, 0) }
-    let current = fnv_mix_u64(fnv_mix_byte(hash, 1), bytes.len())
+    let present: [u8; 1] = [1]
+    hasher.update(present[0..1])
+    hash_u64_le(mut hasher, bytes.len())
     let limit = if bytes.len() < prefix_limit { bytes.len() } else { prefix_limit }
-    for index in 0..limit { current = fnv_mix_byte(current, bytes[index]) }
-    current
+    if limit > 0 { hasher.update(bytes[0..limit]) }
 }
 
+/// Computes a bounded face signature over table-directory metadata (up to 256 entries) and up to
+/// the first 54 bytes of `head`.
 priv fn compute_face_signature(face: font.Face) -> u64 {
-    let hash = fnv_mix_u64(FNV_OFFSET_BASIS, face.glyph_count().to_u64())
-    hash = fnv_mix_u64(hash, face.metrics().units_per_em.to_u64())
-    hash = fnv_mix_table(hash, face.table_bytes(font.Tag.from_u32(TAG_HEAD)), HEAD_SIGNATURE_BYTES)
+    let hasher = std.hash.Fnv64.new()
+    let header_bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u16_le_slice(mut header_bytes, 0, face.glyph_count())
+    std.bytes.store_u16_le_slice(mut header_bytes, 2, face.metrics().units_per_em)
+    hasher.update(header_bytes[0..4])
+    hash_table_signature(
+        mut hasher, face.table_bytes(font.Tag.from_u32(TAG_HEAD)), HEAD_SIGNATURE_BYTES,
+    )
     for tag in SIGNATURE_TABLE_TAGS {
-        hash = fnv_mix_table(hash, face.table_bytes(font.Tag.from_u32(tag)), 0)
+        hash_table_signature(mut hasher, face.table_bytes(font.Tag.from_u32(tag)), 0)
     }
-    hash
+    hasher.finish()
 }
 
 priv fn next_cache_tick(mut engine: Engine) -> u64 {
     if engine.clock == std.u64.MAX {
-        for entry in mut engine.plans { entry.last_used = 0 }
-        engine.clock = 0
+        let count = engine.plans.len()
+        let ranks: [u64; 64] = [0; 64]
+        for index in 0..count {
+            let current = engine.plans[index].last_used
+            let rank: u64 = 0
+            for other in 0..count {
+                let candidate = engine.plans[other].last_used
+                if candidate < current || (candidate == current && other < index) {
+                    rank += 1
+                }
+            }
+            ranks[index] = rank
+        }
+        for index in 0..count {
+            engine.plans[index].last_used = ranks[index]
+        }
+        engine.clock = count
     }
     engine.clock += 1
     engine.clock
@@ -564,7 +589,7 @@ priv fn engine_shape_into(
     let units_per_em = face.metrics().units_per_em
     let .Some(non_empty) = run.kind else {
         out.glyphs.clear()
-        out.units_per_em = units_per_em
+        out.units_per_em = .Some(units_per_em)
         return
     }
     canonicalize_features_into(request.features, mut engine.scratch_features)
@@ -598,7 +623,7 @@ priv fn engine_shape_into(
         .Ok => {
             out.glyphs.clear()
             out.glyphs.append_copy(scratch)
-            out.units_per_em = units_per_em
+            out.units_per_em = .Some(units_per_em)
             engine.scratch_glyphs = move scratch
         }
         .Err(error) => {
@@ -608,16 +633,16 @@ priv fn engine_shape_into(
     }
 }
 
-priv fn pure_state_new(move store: font.Store) -> std.sync.Shared<std.sync.Mutex<PureState>> {
+priv fn PureState.new(move store: font.Store) -> std.sync.Shared<std.sync.Mutex<PureState>> {
     std.sync.Shared.new_mutex<PureState>(PureState { store: move store, engine: Engine.new() })
 }
 
-priv fn pure_metrics_locked(
-    store: font.Store,
+priv fn PureState.metrics(
+    state: PureState,
     face_id: font.FaceId,
     coordinates: [i16],
 ) -> Result<font.Face.Metrics, Error> {
-    let .Some(face) = store.face(face_id) else { return .Err(.UnknownFace(face_id)) }
+    let .Some(face) = state.store.face(face_id) else { return .Err(.UnknownFace(face_id)) }
     if (try validate_coordinates(face, coordinates)) is .Err(error) { return .Err(error) }
     .Ok(face.metrics())
 }
@@ -632,7 +657,7 @@ priv fn shape_from_store(
     try engine_shape_into(mut engine, face, request, mut out)
 }
 
-priv fn pure_shape_locked(
+priv fn PureState.shape_into(
     mut state: PureState,
     request: Request,
     mut out: Buffer,
@@ -651,7 +676,7 @@ priv fn pure_metrics(
     let result = std.sync.Shared.with_mutex<PureState, Result<font.Face.Metrics, Error>>(
         shared,
         { (mut state: PureState) -> Result<font.Face.Metrics, Error> =>
-            pure_metrics_locked(state.store, face_id, coordinates)
+            state.metrics(face_id, coordinates)
         },
     )
     match result {
@@ -668,7 +693,7 @@ priv fn pure_shape_into(
     let result = std.sync.Shared.with_mutex<PureState, Result<(), Error>>(
         shared,
         { (mut state: PureState) -> Result<(), Error> =>
-            pure_shape_locked(mut state, request, mut out)
+            state.shape_into(request, mut out)
         },
     )
     if result is .Err(error) { fail error }
@@ -723,5 +748,5 @@ priv fn fixed_shape_into(
         out.glyphs.push(plain_glyph(id, (start + position).to_u32(), advance, empty_flags))
         position += decoded.width
     }
-    out.units_per_em = units_per_em
+    out.units_per_em = .Some(units_per_em)
 }

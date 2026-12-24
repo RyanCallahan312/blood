@@ -1,10 +1,13 @@
-/// Fail-closed, exact-parity printable-ASCII (`0x20..=0x7E`) shaping table.
+/// Fail-closed printable-ASCII (`0x20..=0x7E`) shaping table.
 ///
-/// Built lazily per cached `Plan` when a printable-ASCII run arrives. Any condition that could
-/// diverge from `shape_general_into` (covered unsupported lookup, ignored `GDEF` glyph class,
-/// `value_format_2 != 0`, non-`X_ADVANCE` or Device fields, canceling non-zero adjustments that
-/// still require `UnsafeToBreak`, `i16` overflow, or malformed `PairSet` data) marks the plan
-/// `Ineligible` so the general path runs unchanged.
+/// Built lazily per cached `Plan` when a printable-ASCII run arrives, producing identical glyph
+/// output and flags to `shape_general_into` whenever both paths succeed. Any condition that could
+/// diverge in output (covered unsupported lookup, ignored `GDEF` glyph class including class-3
+/// marks under legacy `kern`, `value_format_2 != 0`, non-`X_ADVANCE` or Device fields, canceling
+/// non-zero adjustments that still require `UnsafeToBreak`, `i16` overflow, or malformed `PairSet`
+/// data) marks the plan `Ineligible` so the general path runs unchanged. Because `MAX_SHAPE_WORK`
+/// counts actual general-path probes, a huge printable-ASCII run with many disjoint non-ASCII
+/// guards can succeed on this flat table while hitting `LimitExceeded` on the general path.
 namespace shape
 
 priv const ASCII_FIRST: u8 = 0x20
@@ -46,6 +49,7 @@ priv fn ascii_glyphs_clear_guards(face: font.Face, plan: Plan, glyphs: [AsciiGly
             }
         }
     }
+    // Includes GDEF class-3 marks when legacy `kern` is active with a GDEF GlyphClassDef.
     let mask = plan.ignored_class_mask
     if mask != 0 {
         let .Some(class_def) = plan.gdef_class_def else { return false }
@@ -162,7 +166,7 @@ priv fn shape_ascii_into(
     out.glyphs.clear()
     out.glyphs.reserve(count)
     let empty_flags = std.Flags8.empty<Glyph.Flag>()
-    let unsafe_flags = std.Flags8.of<Glyph.Flag>(Glyph.Flag.UnsafeToBreak)
+    let unsafe_flags = std.Flags8.of<Glyph.Flag>(.UnsafeToBreak)
     let has_kern = !table.kern.is_empty()
     let previous_slot: u64 = 0
     for offset in 0..count {
@@ -181,7 +185,7 @@ priv fn shape_ascii_into(
         out.glyphs.push(plain_glyph(entry.id, cluster, entry.advance.to_i32(), flags))
         previous_slot = slot
     }
-    out.units_per_em = units_per_em
+    out.units_per_em = .Some(units_per_em)
 }
 
 priv fn emit_ascii_if_ready(

@@ -35,14 +35,13 @@ priv const TAG_DIST: u32 = 0x6469_7374
 priv const TAG_MARK: u32 = 0x6D61_726B
 priv const TAG_MKMK: u32 = 0x6D6B_6D6B
 
-priv const DEFAULT_SCRIPT_TAGS: [u32; 2] = [TAG_OT_DFLT, TAG_OT_DFLT_LOWER]
+priv const LATIN_SCRIPT_TAGS: [u32; 3] = [TAG_OT_LATN, TAG_OT_DFLT, TAG_OT_DFLT_LOWER]
+priv const DEFAULT_SCRIPT_TAGS: [u32; 3] = [TAG_OT_DFLT, TAG_OT_DFLT_LOWER, TAG_OT_LATN]
 priv const FRACTION_FEATURES: [u32; 3] = [TAG_FRAC, TAG_NUMR, TAG_DNOM]
-priv const DEFAULT_GSUB_FEATURES: [u32; 11] = [
-    TAG_RVRN, TAG_LTRA, TAG_LTRM, TAG_RAND, TAG_CCMP, TAG_LOCL,
-    TAG_RLIG, TAG_RCLT, TAG_CALT, TAG_CLIG, TAG_LIGA,
-]
-priv const DEFAULT_GPOS_FEATURES: [u32; 8] = [
-    TAG_ABVM, TAG_BLWM, TAG_CURS, TAG_DIST, TAG_KERN, TAG_MARK, TAG_MKMK, TAG_RCLT,
+priv const DEFAULT_FEATURES: [u32; 18] = [
+    TAG_RVRN, TAG_LTRA, TAG_LTRM, TAG_RAND, TAG_ABVM, TAG_BLWM,
+    TAG_CCMP, TAG_LOCL, TAG_MARK, TAG_MKMK, TAG_RLIG, TAG_CALT,
+    TAG_CLIG, TAG_CURS, TAG_DIST, TAG_KERN, TAG_LIGA, TAG_RCLT,
 ]
 
 priv const GSUB_LOOKUP_SINGLE: u16 = 1
@@ -104,17 +103,20 @@ priv const PAIR_POS_FORMAT2_HEADER_LEN: u64 = 16
 @derive(Copy, Eq)
 priv enum LayoutTable { Gsub, Gpos }
 
-@derive(Copy, Eq)
-priv enum RangeCheck { BoundsOnly, CoverageIndex }
-
 @derive(Copy)
 priv struct LayoutHeader { priv script_list: u32, priv feature_list: u32, priv lookup_list: u32 }
+
+@derive(Copy)
+priv struct LayoutSummary { priv has_kern_feature: bool, priv has_lookups: bool }
 
 @derive(Copy)
 priv enum CoverageRef {
     Format1 { offset: u32, count: u16 },
     Format2 { offset: u32, count: u16 },
 }
+
+@derive(Copy)
+priv struct ParsedCoverage { priv coverage: CoverageRef, priv glyph_count: u32 }
 
 @derive(Copy)
 priv enum ClassDefRef {
@@ -166,11 +168,14 @@ priv struct ValueRecord {
     priv x_placement: i16,
     priv y_placement: i16,
     priv x_advance: i16,
-    priv y_advance: i16,
 }
 
 @derive(Copy)
 priv struct PairMatch { priv first: ValueRecord, priv second: ValueRecord, priv step: u64 }
+
+/// Ordered by `(tag, slot, offset)` so sorting picks the first `LangSys` record per feature tag.
+@derive(Copy, Eq, Ord)
+priv struct FeatureSlot { priv tag: u32, priv slot: u16, priv offset: u32 }
 
 /// Ordered by `(index, order, feature_tag)` so sorting keeps the first triggering feature.
 @derive(Copy, Eq, Ord)
@@ -235,11 +240,8 @@ priv fn is_fraction_feature(wanted: u32) -> bool {
 }
 
 @inline
-priv fn is_default_feature(kind: LayoutTable, wanted: u32) -> bool {
-    match kind {
-        .Gsub => { for tag in DEFAULT_GSUB_FEATURES { if tag == wanted { return true } } }
-        .Gpos => { for tag in DEFAULT_GPOS_FEATURES { if tag == wanted { return true } } }
-    }
+priv fn is_default_feature(tag_raw: u32) -> bool {
+    for tag in DEFAULT_FEATURES { if tag == tag_raw { return true } }
     false
 }
 
@@ -268,12 +270,11 @@ priv fn value_record_size(format: u16) -> u64 {
 
 @inline
 priv fn value_record_nonzero(record: ValueRecord) -> bool {
-    record.x_placement != 0 || record.y_placement != 0
-        || record.x_advance != 0 || record.y_advance != 0
+    record.x_placement != 0 || record.y_placement != 0 || record.x_advance != 0
 }
 
 @inline
-priv fn gdef_class_bit(class_value: u16) -> u8 { 1u8 << class_value.to_u8() }
+priv fn gdef_class_bit(class_value: u16) -> u8 { 1 << class_value.to_u8() }
 
 @inline
 priv fn is_known_lookup_type(kind: LayoutTable, lookup_type: u16) -> bool {
@@ -313,6 +314,7 @@ priv fn parse_layout_header(table: [u8]) -> LayoutHeader fails { Error } {
         let variations = std.bytes.load_u32_be(table, 10).to_u64()
         if variations != 0 {
             require_offset_span(total, variations, FEATURE_VARIATIONS_HEADER_LEN, 10)?
+            fail font_error(.UnsupportedVariation, 10)
         }
     }
     let script_list = std.bytes.load_u16_be(table, 4).to_u32()
@@ -349,15 +351,12 @@ priv fn select_script_offset(
     if count > MAX_SCRIPTS { fail .LimitExceeded }
     let records = list_offset + 2
     require_span(table.len(), records, count * TAG_RECORD_LEN)?
-    match script {
-        .Latin => {
-            let latin = find_tag_record_offset(table, list_offset, records, count, TAG_OT_LATN)?
-            if latin is .Some(offset) { return .Some(offset) }
-        }
-        .Common | .Inherited => {}
+    let candidates: [u32; 3] = match script {
+        .Latin => LATIN_SCRIPT_TAGS,
+        .Common | .Inherited => DEFAULT_SCRIPT_TAGS,
         .Tag => fail .UnsupportedScript(script),
     }
-    for candidate in DEFAULT_SCRIPT_TAGS {
+    for candidate in candidates {
         let found = find_tag_record_offset(table, list_offset, records, count, candidate)?
         if found is .Some(offset) { return .Some(offset) }
     }
@@ -436,9 +435,23 @@ priv fn sort_and_dedup_lookups_in_place(mut lookups: Vec<LookupRef>) {
     lookups.truncate(write)
 }
 
+priv fn first_feature_mask(records: Vec<FeatureSlot>) -> Vec<bool> {
+    let count = records.len()
+    let ordered: Vec<FeatureSlot> = Vec.with_capacity(count)
+    ordered.append_copy(records)
+    if count >= 2 { ordered.sort_unstable() }
+    let is_first = Vec.filled<bool>(count, false)
+    for index in 0..count {
+        if index == 0 || ordered[index].tag != ordered[index - 1].tag {
+            let first_slot = ordered[index].slot.to_u64()
+            is_first[first_slot] = true
+        }
+    }
+    is_first
+}
+
 priv fn select_features(
     table: [u8],
-    kind: LayoutTable,
     header: LayoutHeader,
     lang_sys_offset: u64,
     features: [Feature],
@@ -468,55 +481,97 @@ priv fn select_features(
         let (tag, offset) = read_feature_record(
             table, list_offset, feature_count, required, lang_sys_offset + 2,
         )?
-        if kind is .Gpos && tag == TAG_KERN { has_kern = true }
+        if tag == TAG_KERN { has_kern = true }
         if is_fraction_feature(tag) { record_fraction_tag(mut fraction_feature, tag) }
         push_feature_lookups(mut lookups, table, offset, tag, mut work_left)?
     }
-    for slot in 0..index_count {
-        let entry_at = indices_offset + slot * 2
-        let feature_index = std.bytes.load_u16_be(table, entry_at)
-        let (tag, offset) = read_feature_record(
-            table, list_offset, feature_count, feature_index, entry_at,
-        )?
-        if kind is .Gpos && tag == TAG_KERN { has_kern = true }
-        let override_value = feature_override(features, tag)
-        if is_fraction_feature(tag) && override_value != .Some(0) {
-            record_fraction_tag(mut fraction_feature, tag)
+    if index_count > 0 {
+        charge_work(mut work_left, index_count)?
+        let records: Vec<FeatureSlot> = Vec.with_capacity(index_count)
+        for slot in 0..index_count {
+            let entry_at = indices_offset + slot * 2
+            let feature_index = std.bytes.load_u16_be(table, entry_at)
+            let (tag, offset) = read_feature_record(
+                table, list_offset, feature_count, feature_index, entry_at,
+            )?
+            records.push(FeatureSlot { tag, slot: slot.to_u16(), offset: offset.to_u32() })
         }
-        let enabled = match override_value {
-            .Some(value) => value > 0,
-            .None => is_default_feature(kind, tag),
+        let is_first = first_feature_mask(records)
+        for slot in 0..index_count {
+            if !is_first[slot] { continue }
+            let record = records[slot]
+            if record.tag == TAG_KERN { has_kern = true }
+            let override_value = feature_override(features, record.tag)
+            if is_fraction_feature(record.tag) && override_value != .Some(0) {
+                record_fraction_tag(mut fraction_feature, record.tag)
+            }
+            let enabled = match override_value {
+                .Some(value) => value > 0,
+                .None => is_default_feature(record.tag),
+            }
+            if enabled {
+                push_feature_lookups(
+                    mut lookups, table, record.offset.to_u64(), record.tag, mut work_left,
+                )?
+            }
         }
-        if enabled { push_feature_lookups(mut lookups, table, offset, tag, mut work_left)? }
     }
     sort_and_dedup_lookups_in_place(mut lookups)
     FeatureSelection { lookups: move lookups, has_kern, fraction_feature }
 }
 
-priv fn validate_range_records(
+@inline
+priv fn read_sorted_range(
+    table: [u8],
+    record_at: u64,
+    index: u64,
+    previous_end: u16,
+) -> (u16, u16) fails { Error } {
+    let start_glyph = std.bytes.load_u16_be(table, record_at)
+    let end_glyph = std.bytes.load_u16_be(table, record_at + 2)
+    if start_glyph > end_glyph || (index > 0 && start_glyph <= previous_end) {
+        fail font_error(.InvalidTable, record_at)
+    }
+    (start_glyph, end_glyph)
+}
+
+priv fn validate_coverage_ranges(
     table: [u8],
     data_offset: u64,
     count: u64,
-    check: RangeCheck,
+    mut work_left: u64,
+) -> u32 fails { Error } {
+    require_span(table.len(), data_offset, count * RANGE_RECORD_LEN)?
+    charge_work(mut work_left, count)?
+    let previous_end: u16 = 0
+    let expected_index: u32 = 0
+    let max_covered = std.u16.MAX.to_u32() + 1
+    for index in 0..count {
+        let record_at = data_offset + index * RANGE_RECORD_LEN
+        let (start_glyph, end_glyph) = read_sorted_range(table, record_at, index, previous_end)?
+        let start_index = std.bytes.load_u16_be(table, record_at + 4).to_u32()
+        let span = (end_glyph - start_glyph).to_u32() + 1
+        if start_index != expected_index || span > max_covered - expected_index {
+            fail font_error(.InvalidTable, record_at + 4)
+        }
+        expected_index += span
+        previous_end = end_glyph
+    }
+    expected_index
+}
+
+priv fn validate_class_ranges(
+    table: [u8],
+    data_offset: u64,
+    count: u64,
     mut work_left: u64,
 ) fails { Error } {
     require_span(table.len(), data_offset, count * RANGE_RECORD_LEN)?
     charge_work(mut work_left, count)?
     let previous_end: u16 = 0
-    let max_u16 = std.u16.MAX.to_u32()
     for index in 0..count {
         let record_at = data_offset + index * RANGE_RECORD_LEN
-        let start_glyph = std.bytes.load_u16_be(table, record_at)
-        let end_glyph = std.bytes.load_u16_be(table, record_at + 2)
-        if start_glyph > end_glyph || (index > 0 && start_glyph <= previous_end) {
-            fail font_error(.InvalidTable, record_at)
-        }
-        if check is .CoverageIndex {
-            let start_index = std.bytes.load_u16_be(table, record_at + 4).to_u32()
-            if start_index + (end_glyph - start_glyph).to_u32() > max_u16 {
-                fail font_error(.InvalidTable, record_at + 4)
-            }
-        }
+        let (_, end_glyph) = read_sorted_range(table, record_at, index, previous_end)?
         previous_end = end_glyph
     }
 }
@@ -540,7 +595,7 @@ priv fn parse_coverage(
     offset: u64,
     pointer_at: u64,
     mut work_left: u64,
-) -> CoverageRef fails { Error } {
+) -> ParsedCoverage fails { Error } {
     require_offset_span(table.len(), offset, 4, pointer_at)?
     let count_u16 = std.bytes.load_u16_be(table, offset + 2)
     let count = count_u16.to_u64()
@@ -556,11 +611,17 @@ priv fn parse_coverage(
                 if index > 0 && glyph <= previous { fail font_error(.InvalidTable, entry_at) }
                 previous = glyph
             }
-            .Format1 { offset: data_offset.to_u32(), count: count_u16 }
+            ParsedCoverage {
+                coverage: .Format1 { offset: data_offset.to_u32(), count: count_u16 },
+                glyph_count: count_u16.to_u32(),
+            }
         }
         2 => {
-            validate_range_records(table, data_offset, count, .CoverageIndex, mut work_left)?
-            .Format2 { offset: data_offset.to_u32(), count: count_u16 }
+            let glyph_count = validate_coverage_ranges(table, data_offset, count, mut work_left)?
+            ParsedCoverage {
+                coverage: .Format2 { offset: data_offset.to_u32(), count: count_u16 },
+                glyph_count,
+            }
         }
         _ => fail font_error(.InvalidTable, offset),
     }
@@ -577,6 +638,7 @@ priv fn parse_class_def(
     match std.bytes.load_u16_be(table, offset) {
         1 => {
             require_span(total, offset, 6)?
+            charge_work(mut work_left, 1)?
             let start_glyph = std.bytes.load_u16_be(table, offset + 2)
             let count_u16 = std.bytes.load_u16_be(table, offset + 4)
             if count_u16 > 0
@@ -591,9 +653,7 @@ priv fn parse_class_def(
         2 => {
             let count_u16 = std.bytes.load_u16_be(table, offset + 2)
             let data_offset = offset + 4
-            validate_range_records(
-                table, data_offset, count_u16.to_u64(), .BoundsOnly, mut work_left,
-            )?
+            validate_class_ranges(table, data_offset, count_u16.to_u64(), mut work_left)?
             .Format2 { offset: data_offset.to_u32(), count: count_u16 }
         }
         _ => fail font_error(.InvalidTable, offset),
@@ -772,7 +832,8 @@ priv fn parse_guard_target(
     let .Some(field_at) = primary_coverage_field(table, kind, lookup_type, offset, format)?
         else { return .Unconditional }
     let coverage_offset = read_required_offset16(table, offset, field_at)?
-    .Coverage(parse_coverage(table, coverage_offset, field_at, mut work_left)?)
+    let parsed = parse_coverage(table, coverage_offset, field_at, mut work_left)?
+    .Coverage(parsed.coverage)
 }
 
 priv fn ignored_classes_for_flag(lookup_flag: u16) -> u8 {
@@ -785,6 +846,37 @@ priv fn ignored_classes_for_flag(lookup_flag: u16) -> u8 {
     }
     if (lookup_flag & LOOKUP_FLAG_ANY_MARK) != 0 { mask = mask | gdef_class_bit(GDEF_CLASS_MARK) }
     mask
+}
+
+priv fn validate_pair_sets(
+    table: [u8],
+    subtable_offset: u64,
+    pair_set_count: u16,
+    value_format_1: u16,
+    value_format_2: u16,
+    mut work_left: u64,
+) fails { Error } {
+    let total = table.len()
+    let set_count = pair_set_count.to_u64()
+    charge_work(mut work_left, set_count)?
+    let stride = 2 + value_record_size(value_format_1) + value_record_size(value_format_2)
+    let offsets_at = subtable_offset + PAIR_POS_FORMAT1_HEADER_LEN
+    for slot in 0..set_count {
+        let pointer_at = offsets_at + slot * 2
+        let set_offset = read_required_offset16(table, subtable_offset, pointer_at)?
+        require_offset_span(total, set_offset, 2, pointer_at)?
+        let pair_count = std.bytes.load_u16_be(table, set_offset).to_u64()
+        let records = set_offset + 2
+        require_span(total, records, pair_count * stride)?
+        charge_work(mut work_left, pair_count)?
+        let previous: u16 = 0
+        for index in 0..pair_count {
+            let record_at = records + index * stride
+            let second = std.bytes.load_u16_be(table, record_at)
+            if index > 0 && second <= previous { fail font_error(.InvalidTable, record_at) }
+            previous = second
+        }
+    }
 }
 
 priv fn parse_pair_subtable(
@@ -801,14 +893,21 @@ priv fn parse_pair_subtable(
     }
     require_span(total, offset, header_len)?
     let coverage_offset = read_required_offset16(table, offset, offset + 2)?
-    let coverage = parse_coverage(table, coverage_offset, offset + 2, mut work_left)?
+    let parsed_coverage = parse_coverage(table, coverage_offset, offset + 2, mut work_left)?
+    let coverage = parsed_coverage.coverage
     let value_format_1 = std.bytes.load_u16_be(table, offset + 4)
     let value_format_2 = std.bytes.load_u16_be(table, offset + 6)
     let has_reserved = ((value_format_1 | value_format_2) & VALUE_RESERVED_MASK) != 0
     if format == 1 {
         let pair_set_count = std.bytes.load_u16_be(table, offset + 8)
+        if pair_set_count.to_u32() != parsed_coverage.glyph_count {
+            fail font_error(.InvalidTable, offset + 8)
+        }
         require_span(total, offset + PAIR_POS_FORMAT1_HEADER_LEN, pair_set_count.to_u64() * 2)?
         if has_reserved { return .None }
+        validate_pair_sets(
+            table, offset, pair_set_count, value_format_1, value_format_2, mut work_left,
+        )?
         return .Some(.Format1 {
             subtable_offset: offset.to_u32(),
             coverage, value_format_1, value_format_2, pair_set_count,
@@ -923,23 +1022,28 @@ priv fn plan_layout_table(
     script: Script,
     language: Option<font.Tag>,
     features: [Feature],
-) -> bool fails { Error } {
+) -> LayoutSummary fails { Error } {
     let header = parse_layout_header(table)?
-    if header.script_list == 0 { return false }
+    let lookup_count: u64 = if header.lookup_list != 0 {
+        std.bytes.load_u16_be(table, header.lookup_list.to_u64()).to_u64()
+    } else {
+        0
+    }
+    let has_lookups = lookup_count > 0
+    let empty_summary = LayoutSummary { has_kern_feature: false, has_lookups }
+    if header.script_list == 0 { return empty_summary }
     let .Some(script_offset) = select_script_offset(table, header.script_list.to_u64(), script)?
-        else { return false }
+        else { return empty_summary }
     let .Some(lang_sys_offset) = select_lang_sys_offset(table, script_offset, language)?
-        else { return false }
-    let selection = select_features(
-        table, kind, header, lang_sys_offset, features, mut budget.work_left,
-    )?
+        else { return empty_summary }
+    let selection = select_features(table, header, lang_sys_offset, features, mut budget.work_left)?
     if selection.fraction_feature is .Some(tag) {
         record_fraction_tag(mut plan.fraction_feature, tag)
     }
-    if selection.lookups.is_empty() { return selection.has_kern }
+    let summary = LayoutSummary { has_kern_feature: selection.has_kern, has_lookups }
+    if selection.lookups.is_empty() { return summary }
     if header.lookup_list == 0 { fail font_error(.InvalidTable, 8) }
     let list_offset = header.lookup_list.to_u64()
-    let lookup_count = std.bytes.load_u16_be(table, list_offset).to_u64()
     require_span(table.len(), list_offset + 2, lookup_count * 2)?
     let subtable_offsets: Vec<u32> = Vec.new()
     for entry in selection.lookups {
@@ -948,7 +1052,7 @@ priv fn plan_layout_table(
             list_offset, lookup_count, entry,
         )?
     }
-    selection.has_kern
+    summary
 }
 
 priv fn build_plan(
@@ -957,14 +1061,11 @@ priv fn build_plan(
     language: Option<font.Tag>,
     features: [Feature],
 ) -> Plan fails { Error } {
-    let gsub_table = face.table_bytes(font.Tag.from_u32(TAG_GSUB))
-    if gsub_table is .None {
-        if face.table_bytes(font.Tag.from_u32(TAG_MORX)) is .Some {
-            fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORX))
-        }
-        if face.table_bytes(font.Tag.from_u32(TAG_MORT)) is .Some {
-            fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORT))
-        }
+    if face.table_bytes(font.Tag.from_u32(TAG_MORX)) is .Some {
+        fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORX))
+    }
+    if face.table_bytes(font.Tag.from_u32(TAG_MORT)) is .Some {
+        fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORT))
     }
     let budget = PlanBudget {
         lookups_left: MAX_LOOKUPS.to_u64(),
@@ -987,20 +1088,32 @@ priv fn build_plan(
         use_legacy_kern: false,
         trak_active: has_trak && !is_feature_disabled(features, TAG_TRAK),
     }
-    if gsub_table is .Some(gsub) {
-        let _ = plan_layout_table(mut plan, mut budget, gsub, .Gsub, script, language, features)?
+    let absent_summary = LayoutSummary { has_kern_feature: false, has_lookups: false }
+    let gsub_summary = match face.table_bytes(font.Tag.from_u32(TAG_GSUB)) {
+        .Some(gsub) => {
+            plan_layout_table(mut plan, mut budget, gsub, .Gsub, script, language, features)?
+        }
+        .None => absent_summary,
     }
-    let has_gpos_kern = match face.table_bytes(font.Tag.from_u32(TAG_GPOS)) {
+    let gpos_summary = match face.table_bytes(font.Tag.from_u32(TAG_GPOS)) {
         .Some(gpos) => {
             plan_layout_table(mut plan, mut budget, gpos, .Gpos, script, language, features)?
         }
-        .None => false,
+        .None => absent_summary,
     }
-    if !is_feature_disabled(features, TAG_KERN) && !has_gpos_kern {
-        if face.table_bytes(font.Tag.from_u32(TAG_KERX)) is .Some {
+    if !is_feature_disabled(features, TAG_KERN) {
+        let has_gpos_kern = gpos_summary.has_kern_feature
+        let has_kerx = face.table_bytes(font.Tag.from_u32(TAG_KERX)) is .Some
+        if has_kerx && !(gsub_summary.has_lookups && has_gpos_kern) {
             fail .UnsupportedFeature(font.Tag.from_u32(TAG_KERX))
         }
-        plan.use_legacy_kern = face.table_bytes(font.Tag.from_u32(TAG_KERN)) is .Some
+        if !has_gpos_kern {
+            plan.use_legacy_kern = face.table_bytes(font.Tag.from_u32(TAG_KERN)) is .Some
+            if plan.use_legacy_kern && plan.gdef_class_def is .Some {
+                let mark_bit = gdef_class_bit(GDEF_CLASS_MARK)
+                plan.ignored_class_mask = plan.ignored_class_mask | mark_bit
+            }
+        }
     }
     plan
 }
@@ -1015,7 +1128,6 @@ priv fn read_value_record(
     let x_placement: i16 = 0
     let y_placement: i16 = 0
     let x_advance: i16 = 0
-    let y_advance: i16 = 0
     if (format & VALUE_X_PLACEMENT) != 0 {
         x_placement = std.bytes.load_i16_be(table, cursor)
         cursor += 2
@@ -1029,7 +1141,7 @@ priv fn read_value_record(
         cursor += 2
     }
     if (format & VALUE_Y_ADVANCE) != 0 {
-        y_advance = std.bytes.load_i16_be(table, cursor)
+        // OpenType restricts yAdvance to vertical layout; skip the word for Device offsets.
         cursor += 2
     }
     let device_count = (format & VALUE_DEVICE_MASK).popcount().to_u64()
@@ -1039,7 +1151,7 @@ priv fn read_value_record(
         }
         cursor += 2
     }
-    ValueRecord { x_placement, y_placement, x_advance, y_advance }
+    ValueRecord { x_placement, y_placement, x_advance }
 }
 
 @inline
@@ -1173,7 +1285,7 @@ priv fn offset_glyph(glyph: Glyph, record: ValueRecord) -> Glyph fails { Error }
         id: glyph.id,
         cluster: glyph.cluster,
         x_advance: add_i32_checked(glyph.x_advance, record.x_advance)?,
-        y_advance: add_i32_checked(glyph.y_advance, record.y_advance)?,
+        y_advance: glyph.y_advance,
         x_offset: add_i32_checked(glyph.x_offset, record.x_placement)?,
         y_offset: add_i32_checked(glyph.y_offset, record.y_placement)?,
         flags: glyph.flags,
@@ -1210,6 +1322,7 @@ priv fn check_ignored_classes(
     let .Some(class_def) = plan.gdef_class_def else { fail font_error(.MissingTable, 0) }
     let .Some(gdef) = face.table_bytes(font.Tag.from_u32(TAG_GDEF))
         else { fail font_error(.MissingTable, 0) }
+    let mark_bit = gdef_class_bit(GDEF_CLASS_MARK)
     for glyph in glyphs {
         charge_work(mut work_left, 1)?
         let hit_bit = ignored_class_bit_for_glyph(gdef, class_def, glyph.id, mask)
@@ -1218,6 +1331,9 @@ priv fn check_ignored_classes(
                 if (lookup.ignored_class_mask & hit_bit) != 0 {
                     fail .UnsupportedFeature(font.Tag.from_u32(lookup.feature_tag))
                 }
+            }
+            if plan.use_legacy_kern && (hit_bit & mark_bit) != 0 {
+                fail .UnsupportedFeature(font.Tag.from_u32(TAG_KERN))
             }
         }
     }
@@ -1239,11 +1355,18 @@ priv fn apply_pair_lookup_in_place(
         if found is .Some(matched) {
             let first_glyph = offset_glyph(glyphs[index], matched.first)?
             let second_glyph = offset_glyph(glyphs[index + 1], matched.second)?
-            if value_record_nonzero(matched.first) || value_record_nonzero(matched.second) {
-                second_glyph.flags = second_glyph.flags.with(Glyph.Flag.UnsafeToBreak)
+            let skips_second = matched.step == 2
+            let adjusted = value_record_nonzero(matched.first)
+                || value_record_nonzero(matched.second)
+            if skips_second || adjusted {
+                second_glyph.flags = second_glyph.flags.with(.UnsafeToBreak)
             }
             glyphs[index] = first_glyph
             glyphs[index + 1] = second_glyph
+            if skips_second && index + 2 < count {
+                let third_flags = glyphs[index + 2].flags.with(.UnsafeToBreak)
+                glyphs[index + 2].flags = third_flags
+            }
             index += matched.step
         } else {
             index += 1
@@ -1258,7 +1381,7 @@ priv fn apply_legacy_kern_in_place(mut glyphs: Vec<Glyph>, face: font.Face) fail
         let delta = face.kern_advance(glyphs[index].id, glyphs[index + 1].id)
         if delta != 0 {
             let updated_advance = add_i32_checked(glyphs[index].x_advance, delta)?
-            let updated_flags = glyphs[index + 1].flags.with(Glyph.Flag.UnsafeToBreak)
+            let updated_flags = glyphs[index + 1].flags.with(.UnsafeToBreak)
             glyphs[index].x_advance = updated_advance
             glyphs[index + 1].flags = updated_flags
         }

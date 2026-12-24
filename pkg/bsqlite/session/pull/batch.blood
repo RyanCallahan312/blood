@@ -720,8 +720,7 @@ priv fn resume_index_scan_leaf(mut db: Database, plan: SelectPlan, top: u64, h: 
 priv fn resume_index_fetch_int2(mut p: Pager, root: u32, gen: u64, limit: u64, u: u64, root_slot: u32, root_inc: Epoch, root_sl: SeekLayout, key: i64, s0: u8, s1: u8, need: u64, mut lm: IndexLeafCache, mut branch: SeekBranchHint, mut hit: SeekLeafHit, mut hc: Int2HdrCache, mut v0: i64, mut v1: i64) -> bool {
     let mark = seek_mark(p)
     if lm.has_last && key >= lm.lo && key <= lm.hi {
-        if p.requests != std.u64.MAX {
-            p.requests += 1
+        if try_count_requests(mut p, 1) {
             let tpage = p.pool.slabs[lm.slot.to_u64()].view_range(0, u)
             let span = leaf_local_span(tpage, lm.sl, key)
             if span != 0 && decode_local_int2(tpage, u, span >> 32, span & 0xffff_ffff, key, s0, s1, need, mut hc, mut v0, mut v1) {
@@ -973,8 +972,7 @@ priv fn drain_index_batch(mut db: Database, mut st: Statement, plan: SelectPlan,
         let rc = DRAIN_ROW_BAIL
         let mark = seek_mark(db.session.pager)
         if lm.has_last && key >= lm.lo && key <= lm.hi {
-            if db.session.pager.requests != std.u64.MAX {
-                db.session.pager.requests += 1
+            if try_count_requests(mut db.session.pager, 1) {
                 used_cache = true
                 let tpage = db.session.pager.pool.slabs[lm.slot.to_u64()].view_range(0, u)
                 let span = leaf_local_span(tpage, lm.sl, key)

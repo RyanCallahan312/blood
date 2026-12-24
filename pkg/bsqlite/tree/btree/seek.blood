@@ -279,10 +279,16 @@ priv fn seek_frame(mut p: Pager, pgno: u32, limit: u64) -> (Ticket, bool) needs 
     (fill_resolved(mut p, tag, .Current, .Seek)?, false)
 }
 
+@inline(always) @overflow(wrap)
+priv fn try_count_requests(mut p: Pager, count: u64) -> bool {
+    if p.requests > std.u64.MAX - count { return false }
+    p.requests += count
+    true
+}
+
 @inline
 priv fn count_request(mut p: Pager) fails { Error } {
-    if p.requests == std.u64.MAX { fail Error.ResourceLimit }
-    p.requests += 1
+    if !try_count_requests(mut p, 1) { fail .ResourceLimit }
 }
 
 /// A resident main-file page inside the plain snapshot's limit, without a read.
@@ -768,15 +774,13 @@ priv fn seek_resident_rowid_from_root(mut p: Pager, root: u32, gen: u64, limit: 
     let bounds = RowRange {}
     let (pgno, start_depth) = if branch.depth != 0 && target >= branch.lo && target <= branch.hi {
         let charge = branch.depth.to_u64() + 1
-        if p.requests > std.u64.MAX - charge { return 0 }
-        p.requests += charge
+        if !try_count_requests(mut p, charge) { return 0 }
         bounds = RowRange { lo: branch.lo, hi: branch.hi }
         let bh = branch.sl.header
         let .Ok(first_pg) = (try step_child_fast(p, branch.slot, u, bh.first, bh.count, bh.content, branch.sl.low, branch.sl.high, target, mut bounds)) else { return 0 }
         (first_pg, charge)
     } else {
-        if p.requests == std.u64.MAX { return 0 }
-        p.requests += 1
+        if !try_count_requests(mut p, 1) { return 0 }
         let rh = root_sl.header
         if rh.kind == PAGE_LEAF_TABLE {
             if rh.count == 0 || target < root_sl.low || target > root_sl.high { return 0 }
@@ -797,8 +801,7 @@ priv fn seek_resident_rowid_from_root(mut p: Pager, root: u32, gen: u64, limit: 
         if n != 0 && memo_table_probe(p, pgno, gen, mask) is .Some(mh) {
             let (mslot, minc, heat, lsl) = (mh.slot, mh.incarnation, mh.heat, mh.layout)
             let h = lsl.header
-            if p.requests == std.u64.MAX { return 0 }
-            p.requests += 1
+            if !try_count_requests(mut p, 1) { return 0 }
             if h.count == 0 { return 0 }
             if h.kind == PAGE_LEAF_TABLE {
                 if frame_needs_touch(heat, .Seek) { touch_frame_slow(mut p.pool, FrameId { raw: mslot }, .Seek) }

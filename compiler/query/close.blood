@@ -3522,7 +3522,7 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
         if !(roots is .Tests) { fail blood_core.ReadFault.Inconsistent }
         close_append_prop_runtime(mut target, ready.prop_runtime.view_of())?
     }
-    if !close_request_matches_target_exports(ready.request, target) {
+    if !close_request_matches_state_and_exports(ready.request, target) {
         fail blood_core.ReadFault.Inconsistent
     }
     let names: RowNames = if library { .Header } else if roots is .Tests { .Dispatch } else { .None }

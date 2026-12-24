@@ -1525,9 +1525,9 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
             let short_exports = LinkRequest {
                 exports: [as_lineage(main_id)], ..link.request.clone()
             }
-            assert close_request_matches_target_exports(same_order, ordered_target)
-            assert !close_request_matches_target_exports(swapped_order, ordered_target)
-            assert !close_request_matches_target_exports(short_exports, ordered_target)
+            assert close_request_matches_state_and_exports(same_order, ordered_target)
+            assert !close_request_matches_state_and_exports(swapped_order, ordered_target)
+            assert !close_request_matches_state_and_exports(short_exports, ordered_target)
 
             let empty_units = LinkInputs { units: [], ..link.clone() }
             assert (try cs.closed_with_link(root, empty_units)) is .Err(.Invalid)

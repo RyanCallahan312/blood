@@ -4197,6 +4197,92 @@ int main(void) {
     }
 }
 
+test "opening a Linux window with no Vulkan adapter returns NULL before creating a surface" {
+    if std.os.target_os() != 0 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <stdint.h>
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
+
+static int created, released, enumerated, surface_calls;
+static size_t fake_adapter_count;
+
+static WGPUInstance count_create(const WGPUInstanceDescriptor *desc) {
+    created++;
+    return wgpuCreateInstance(desc);
+}
+static void count_release(WGPUInstance instance) {
+    released++;
+    wgpuInstanceRelease(instance);
+}
+static size_t fake_enumerate_adapters(
+    WGPUInstance instance,
+    const WGPUInstanceEnumerateAdapterOptions *options,
+    WGPUAdapter *adapters
+) {
+    assert(instance != NULL);
+    assert(options != NULL);
+    assert(options->nextInChain == NULL);
+    assert(options->backends == WGPUInstanceBackend_Vulkan);
+    assert(adapters == NULL);
+    enumerated++;
+    return fake_adapter_count;
+}
+static WGPUSurface fake_create_surface(WGPUInstance instance, const WGPUSurfaceDescriptor *desc) {
+    (void)instance;
+    (void)desc;
+    surface_calls++;
+    return NULL;
+}
+
+#define wgpuCreateInstance count_create
+#define wgpuInstanceRelease count_release
+#define wgpuInstanceEnumerateAdapters fake_enumerate_adapters
+#define wgpuInstanceCreateSurface fake_create_surface
+#include "pkg/ui/linux/wgpu_linux.c"
+
+int main(void) {
+    UiSurface xcb = {
+        .kind = UI_SURFACE_XCB,
+        .display = (void *)(uintptr_t)1u,
+        .xcb_window = 1u,
+    };
+    UiSurface wl = {
+        .kind = UI_SURFACE_WAYLAND,
+        .display = (void *)(uintptr_t)1u,
+        .wl_surface = (void *)(uintptr_t)1u,
+    };
+
+    fake_adapter_count = 0u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 1);
+    assert(surface_calls == 0);
+    assert(created == 1);
+    assert(released == 1);
+
+    assert(ui_gpu_create(&wl, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 2);
+    assert(surface_calls == 0);
+    assert(created == 2);
+    assert(released == 2);
+
+    // When a Vulkan adapter exists, surface creation still runs and NULL still releases cleanly.
+    fake_adapter_count = 1u;
+    assert(ui_gpu_create(&xcb, 32, 16, 1.0f) == NULL);
+    assert(enumerated == 3);
+    assert(surface_calls == 1);
+    assert(created == 3);
+    assert(released == 3);
+    return 0;
+}
+"##
+        let .Some(ran) = run_gpu_probe(probe)? else { return }
+        assert ran.status is .Code(0)
+        assert ran.stderr.contains("no Vulkan graphics adapter")
+    }
+}
 test "a Linux frame leaves out only the instances it cannot upload, and says so once" {
     if std.os.target_os() != 0 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {

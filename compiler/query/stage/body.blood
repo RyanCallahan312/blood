@@ -146,9 +146,11 @@ priv fn body_input<R: blood_core.Reads>(mut ctx: R, id: blood_core.DefId) -> (Fr
     (move core.types, core.bounds.len() != 0)
 }
 
-/// The task-join oracle recognizes standard bindings as well as the original
-/// store's built-in lineages. K2 assigns fresh ids. Only a called definition of the root-vouched
-/// `PackageTrust.Std` `std` package can supply a trusted name, and the binding is a recorded read.
+/// Stamps trusted names for called `.Fn` definitions of the root-vouched `PackageTrust.Std` `std`
+/// package (for the task-join and `fiber_spawn` crossing checks). When a body calls vouched
+/// `std.tasks.fiber_spawn` and `self_row` is an unnamed `.Fn` row, also reads `self_row`'s binding
+/// and stamps `"std.tasks.det_fork_id"` if it is vouched `std` `det_fork_id`. Every binding lookup
+/// is a recorded read.
 priv fn body_call_names<R: blood_core.Reads + FrontReads>(mut ctx: R, mut env: blood.Sigs, called: [bool], self_row: Option<u32>) fails { blood_core.ReadFault } {
     let waiting: Option<blood_core.ReadFault> = .None
     let std_trusted: Option<bool> = .None

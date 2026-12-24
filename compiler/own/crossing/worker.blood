@@ -311,18 +311,13 @@ priv fn fn_row_named(env: blood.Sigs, row: u32, want: str) -> bool {
 
 /// Whether `callee` is a direct slot call to vouched `std.tasks.fiber_spawn`.
 priv fn callee_is_fiber_spawn(env: blood.Sigs, callee: blood.Callee) -> bool {
-    match callee {
-        .Slot { slot } => match blood.row_at(env, blood.SlotPath { slots: [slot] }) {
-            .Some(row) => fn_row_named(env, row, "std.tasks.fiber_spawn")
-            .None => false
-        }
-        _ => false
-    }
+    let .Slot { slot } = callee else { return false }
+    let s = slot.to_u64()
+    s < env.slot.len() && fn_row_named(env, env.slot[s], "std.tasks.fiber_spawn")
 }
 
-/// Whether the enclosing body's own `self_row` is vouched `std.tasks.det_fork_id`.
-/// Checks `self_row` directly without scanning `env.defs`, so `.None` fails closed.
-priv fn self_is_det_fork_id(self_row: Option<u32>, env: blood.Sigs) -> bool {
+/// Whether the enclosing body's own `self_row` is vouched `std.tasks.det_fork_id`; `.None` fails closed.
+priv fn self_is_det_fork_id(env: blood.Sigs, self_row: Option<u32>) -> bool {
     match self_row {
         .Some(row) => fn_row_named(env, row, "std.tasks.det_fork_id")
         .None => false
@@ -384,7 +379,7 @@ priv fn cx_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, se
     let n = blood.Ordinal.index(op).to_u32()
     let (min_args, job_idx) = match kind { .Fork => (2u64, 1u64), .Fiber => (1u64, 0u64) }
     if args.len() < min_args { fail sg_malformed(n) }
-    if kind is .Fiber && at_root && !g.header.lifted && self_is_det_fork_id(self_row, env)
+    if kind is .Fiber && at_root && !g.header.lifted && self_is_det_fork_id(env, self_row)
         && cx_arg_local(g, defs, args[0]) is .Some(local)
         && blood.Ordinal.index(local) < g.header.param_count.to_u64()
         && cx_callable(g, g.local_of(local).ty) {
@@ -407,12 +402,12 @@ priv fn cx_spawn(g: blood.cfg.Cfg, root: blood.cfg.Cfg, owner: blood.cfg.Cfg, se
         let ty = g.local_of(cap).ty
         let how = if k < cl.capture_modes.len() { cl.capture_modes[k] } else { blood.Binder.View }
         let ok = match how {
-            blood.Binder.View => if kind is .Fork && at_root && blood.Ordinal.index(cap) < g.header.param_count.to_u64() && cx_callable(g, ty) {
+            .View => if kind is .Fork && at_root && blood.Ordinal.index(cap) < g.header.param_count.to_u64() && cx_callable(g, ty) {
                 note_slot_bound(mut bounds, blood.SlotBound { slot: blood.Ordinal.index(cap).to_u32(), kind: blood.SlotBoundKind.CallbackShareable })
                 true
             } else { cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Shareable, mut bounds)? }
             blood.Binder.Move => cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Portable, mut bounds)?
-            blood.Binder.Mut => kind is .Fork && cx_multi_arm_slot(g, env, op, ci, cap) && cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Portable, mut bounds)?
+            .Mut => kind is .Fork && cx_multi_arm_slot(g, env, op, ci, cap) && cx_meets(g, env, mut m, ty, blood.SlotBoundKind.Portable, mut bounds)?
         }
         if !ok {
             if how is .View && declared_linear_capture(g, env, ty) {

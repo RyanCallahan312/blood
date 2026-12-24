@@ -628,12 +628,86 @@ test "drive render: alias, type-argument, service and failure diagnostics name t
 }
 
 test "drive render: slot_key packs only the multi-hop paths it can name" {
-    assert blood.drive_core.slot_key(blood.SlotPath { slots: [] }) is Option.None
-    assert blood.drive_core.slot_key(blood.SlotPath { slots: [1u16] }) is Option.None
-    assert blood.drive_core.slot_key(blood.SlotPath { slots: [2u16, 1u16] }).eq(Option<u64>.Some { value: (2u64 << 56u64) | 258u64 })
-    assert !blood.drive_core.slot_key(blood.SlotPath { slots: [2u16, 1u16] }).eq(blood.drive_core.slot_key(blood.SlotPath { slots: [2u16, 1u16, 0u16] }))
-    assert blood.drive_core.slot_key(blood.SlotPath { slots: [0u16, 0u16, 0u16, 0u16, 0u16] }) is Option.None
-    assert blood.drive_core.slot_key(blood.SlotPath { slots: [256u16, 0u16] }) is Option.None
+    assert blood.drive_core.slot_key(blood.SlotPath { slots: [] }) is .None
+    assert blood.drive_core.slot_key(blood.SlotPath { slots: [1] }) is .None
+    assert blood.drive_core.slot_key(blood.SlotPath { slots: [0, 0, 0, 0, 0] }) is .None
+    assert blood.drive_core.slot_key(blood.SlotPath { slots: [65535, 0, 0, 0] }) is .None
+    let .Some(k2) = blood.drive_core.slot_key(blood.SlotPath { slots: [2, 1] }) else {
+        assert false
+        return
+    }
+    let .Some(k2w) = blood.drive_core.slot_key(blood.SlotPath { slots: [2, 257] }) else {
+        assert false
+        return
+    }
+    let .Some(k2hi) = blood.drive_core.slot_key(blood.SlotPath { slots: [256, 65535] }) else {
+        assert false
+        return
+    }
+    let .Some(k3) = blood.drive_core.slot_key(blood.SlotPath { slots: [2, 1, 0] }) else {
+        assert false
+        return
+    }
+    let .Some(k3hi) = blood.drive_core.slot_key(blood.SlotPath { slots: [65535, 256, 0] }) else {
+        assert false
+        return
+    }
+    let .Some(k4) = blood.drive_core.slot_key(blood.SlotPath { slots: [0, 256, 300, 65534] }) else {
+        assert false
+        return
+    }
+    let seen = Set.new<u64>()
+    for k in [k2, k2w, k2hi, k3, k3hi, k4] { assert seen.insert(k) }
+}
+
+test "drive render: type_mismatch names wide 2- and 4-hop slot types in human and JSON" {
+    let pres = blood.Presentation {
+        name: "demo.bad",
+        docs: "",
+        locals: [],
+        slots: ["demo.Wide"],
+        type_params: [],
+    }
+    let deep = Map.new<u64, str>()
+    let p_want = blood.SlotPath { slots: [0, 256, 300, 65534] }
+    let p_got = blood.SlotPath { slots: [0, 299] }
+    let p_alias = blood.SlotPath { slots: [0, 43] }
+    let .Some(k_want) = blood.drive_core.slot_key(p_want) else {
+        assert false
+        return
+    }
+    let .Some(k_got) = blood.drive_core.slot_key(p_got) else {
+        assert false
+        return
+    }
+    let .Some(k_alias) = blood.drive_core.slot_key(p_alias) else {
+        assert false
+        return
+    }
+    deep.insert(k_want, "demo.WantWide")
+    deep.insert(k_got, "demo.T299")
+    deep.insert(k_alias, "demo.T43")
+    let names = blood.drive_core.SlotNames { pres: .Some(pres), deep }
+    let want_ty = blood.TyTree {
+        types: blood.Types { nodes: [blood.TyNode.Named { slot: p_want, args: [] }] },
+        root: blood.Ordinal.of(0),
+    }
+    let got_ty = blood.TyTree {
+        types: blood.Types { nodes: [blood.TyNode.Named { slot: p_got, args: [] }] },
+        root: blood.Ordinal.of(0),
+    }
+    let d = blood.Diag {
+        code: .TypeMismatch,
+        site: .Text { lo: 4, hi: 8 },
+        args: [.Ty { ty: want_ty }, .Ty { ty: got_ty }],
+    }
+    let h = render_diag_human_names(d, names)
+    assert h.contains("expected `demo.WantWide`, found `demo.T299`")
+    let j = render_diag_json_inner(d, names, .None)
+    assert rt_valid_json(j)
+    assert j.contains("\"ty\":\"demo.WantWide\"")
+    assert j.contains("\"ty\":\"demo.T299\"")
+    assert !j.contains("\"kind\":\"ty\"}")
 }
 
 test "drive render: type_mismatch spells a named type two hops below the faulting definition" {

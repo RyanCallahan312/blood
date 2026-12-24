@@ -155,6 +155,15 @@ priv fn pkg_checkout_spec(d: blood.drive_core.LockedDep) -> (str, bool) fails { 
 
 priv const PKG_OFFICIAL_OVERRIDE_LABEL: str = "configured official repository override"
 
+/// Redacted replacement message when resolving or checking a ref against an official override.
+priv fn pkg_override_resolve_why(offline: bool, ref_name: str) -> str {
+    if offline {
+        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    } else {
+        "failed to resolve '$ref_name' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+    }
+}
+
 /// Whether `fetch_url` redirects the canonical official repository `canonical_url` to a
 /// different endpoint (via `BLOOD_PKG_OFFICIAL_REPO` or `BLOOD_TOOLCHAIN_REPO`).
 priv fn pkg_is_official_override(canonical_url: str, fetch_url: str) -> bool {
@@ -274,11 +283,7 @@ priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offlin
     if pkg_official_tag_receipt_matches(cache, d) { return }
     let fetch_url = pkg_fetch_url(d.url)
     let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
-    let override_why = if offline {
-        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-    } else {
-        "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-    }
+    let override_why = pkg_override_resolve_why(offline, d.ref)
     let mirror_hit: PkgGitMirrorLookup = if !offline && cache != "" {
         pkg_git_redacted(d.url, fetch_url, override_why, try {
             pkg_git_lookup_mirror_shared(cache, fetch_url, .Ref(d.ref.clone()))?
@@ -311,11 +316,7 @@ priv fn pkg_official_tag_check(cache: str, d: blood.drive_core.LockedDep, offlin
 priv fn pkg_fork_commit_check(cache: str, d: blood.drive_core.LockedDep, offline: bool, local: PkgGitLocal) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     if d.ref == "" || !blood.drive_core.pkg_commit_sha_ok(d.rev) || pkg_official_tag_needs_check(d) { return }
     let fetch_url = pkg_fetch_url(d.url)
-    let override_why = if offline {
-        "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-    } else {
-        "failed to resolve '${d.ref}' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
-    }
+    let override_why = pkg_override_resolve_why(offline, d.ref)
     let on_ref = pkg_git_redacted(d.url, fetch_url, override_why, try pkg_git_commit_on_a_ref(cache, fetch_url, d.rev, offline, local))?
     if !on_ref {
         fail PkgFault { why: "package.lock pins '${d.name}' to commit ${d.rev[0..12]}, which is not on any branch or tag of its repository; it may come from somebody's fork" }

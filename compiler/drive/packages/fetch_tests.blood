@@ -4620,9 +4620,10 @@ priv fn pf_count_log_word(path: str, word: str) -> u64 needs { std.os.Libc } fai
     }
 }
 
-priv fn pf_install_logging_git(root: str, log_path: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+/// Installs a POSIX `BLOOD_GIT` wrapper that extracts the first Git subcommand into `sub`, runs
+/// the caller-supplied shell `action`, and then execs the real Git binary.
+priv fn install_git_subcommand_wrapper(wrapper: str, action: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
     let real_git = pkg_git_exe()?
-    let wrapper = "$root/log-git"
     let script = "#!/bin/sh\n"
     script.push(r#"skip=0
 sub=""
@@ -4635,14 +4636,19 @@ for arg in "$@"; do
   esac
 done
 "#)
-    script.push(r#"printf '%s\n' "$sub" >> "#)
-    script.push("\"$log_path\"\n")
+    script.push(action)
     script.push("exec \"$real_git\" ")
     script.push(r#""$@"
 "#)
     std.sys.Fs.write(wrapper, std.bytes.of_str(script))?
     let _ = pkg_process("/bin/chmod", ["--", "0755", wrapper.clone()])?
     blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+}
+
+priv fn pf_install_logging_git(root: str, log_path: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
+    let action = r#"printf '%s\n' "$sub" >> "#
+    action.push("\"$log_path\"\n")
+    install_git_subcommand_wrapper("$root/log-git", action)?
 }
 
 test "persistent bare Git mirror under cache/git is reused across separate fetches and survives tree eviction" {
@@ -6339,7 +6345,7 @@ test "third-party tag locks reach repository refs without official tag receipts 
         //     decoy receipt for another commit present.
         let app_manifest = blood.drive_core.PackageManifest {
             name: "app",
-            deps: [blood.drive_core.DepSpec { name: "third", source: blood.drive_core.DepSource.Git { url: upstream_url.clone(), tag: "v1.0.0" } }],
+            deps: [blood.drive_core.DepSpec { name: "third", source: .Git { url: upstream_url.clone(), tag: "v1.0.0" } }],
         }
         let _ = pkg_verify_receipt(cache, app_manifest, got_light)?
         pkg_official_tag_receipt_write(cache, upstream_url, "refs/tags/v1.0.0", c2)?
@@ -6727,9 +6733,8 @@ test "exact namespace-root refs do not satisfy branch or tag reachability" {
         let h1 = pf_git(["-C", repo_heads.clone(), "rev-parse", "HEAD"])?.trim()
         let _ = pf_git(["-C", repo_heads.clone(), "tag", "v1.0.0"])?
         let _ = pf_git(["-C", repo_heads.clone(), "checkout", "--detach"])?
-        pf_write("$repo_heads/heads.blood", "namespace lib\npub fn v() -> u64 { 2 }\n")
-        let _ = pf_git(["-C", repo_heads.clone(), "add", "--", "."])?
-        let _ = pf_git(["-C", repo_heads.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "c2"])?
+        pf_write("$repo_heads/main.blood", "namespace lib\npub fn v() -> u64 { 2 }\n")
+        let _ = pf_git(["-C", repo_heads.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit", "-am", "c2"])?
         let h2 = pf_git(["-C", repo_heads.clone(), "rev-parse", "HEAD"])?.trim()
         assert h1 != h2
         let _ = pf_git(["-C", repo_heads.clone(), "update-ref", "-d", "refs/heads/main"])?
@@ -6846,7 +6851,17 @@ test "offline full-ref lookup ignores doubled-prefix refs and peels annotated ta
         assert doubled is .Some
         if doubled is .Some(sha) { assert sha == c2 }
         assert pkg_git_local_exact_ref(off_mirror, "refs/tags/v0.0.2") is .None
-        let official_pinned = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v0.0.2", rev: c2.clone(), commit: c2.clone(), hash: "" }
+        let official_pinned = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v0.0.2", rev: c2.clone(), commit: c2.clone(), hash: got_official_raw.hash.clone() }
+        assert pkg_fetch_url(PKG_OFFICIAL_REPO_URL) == official_url
+        let (official_tag_receipt_path, _) = pkg_official_tag_receipt(cache_off, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.2", c2)
+        let (official_ref_receipt_path, _) = pkg_fetch_git_receipt(cache_off, official_pinned)
+        let legacy_parts: Vec<str> = [official_url.clone(), "refs/tags/v0.0.2", c2.clone()]
+        let legacy_raw = blood.codec.pack(legacy_parts)
+        let legacy_id = blood.digest("blood.pkg.tag.v1", legacy_raw.view_of()).hex()
+        let legacy_tag_path = "$cache_off/.tag-$legacy_id"
+        assert legacy_tag_path != official_tag_receipt_path
+        std.sys.Fs.write_atomic(legacy_tag_path, std.bytes.of_str(legacy_id))?
+        assert !pkg_official_tag_receipt_matches(cache_off, official_pinned)
         let pass_official_off = PkgCheckouts { offline: true }
         defer pkg_checkouts_drop(pass_official_off)
         let official_off_why = try {
@@ -6863,8 +6878,15 @@ test "offline full-ref lookup ignores doubled-prefix refs and peels annotated ta
         assert official_on_why == "failed to resolve 'refs/tags/v0.0.2' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
         assert !official_on_why.contains(official)
         assert !official_on_why.contains(official_url)
-        let (official_tag_receipt_path, _) = pkg_official_tag_receipt(cache_off, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.2", c2)
         assert !std.sys.Fs.exists(official_tag_receipt_path)?
+        assert !std.sys.Fs.exists(official_ref_receipt_path)?
+
+        let _ = pf_git(["--git-dir", official.clone(), "update-ref", "refs/tags/v0.0.2", c2.clone()])?
+        let got_official_exact = pkg_fetch_one(cache_off, official_pinned, true)?
+        assert got_official_exact.commit == c2
+        assert std.sys.Fs.exists(official_tag_receipt_path)?
+        assert std.sys.Fs.exists(official_ref_receipt_path)?
+        assert pkg_official_tag_receipt_matches(cache_off, official_pinned)
     }
 }
 
@@ -6900,41 +6922,21 @@ test "reachability probe failure propagates instead of reporting a fork commit" 
         assert got_official_warm.commit == c1
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "")
 
-        let real_git = pkg_git_exe()?
-        let wrapper = "$root/fail-git"
-        let script = "#!/bin/sh\n"
-        script.push(r#"skip=0
-sub=""
-for arg in "$@"; do
-  if [ "$skip" = "1" ]; then skip=0; continue; fi
-  case "$arg" in
-    -c|-C|--git-dir|--work-tree) skip=1 ;;
-    --git-dir=*|--work-tree=*|--*|-*) ;;
-    *) sub="$arg"; break ;;
-  esac
-done
-"#)
-        script.push(r#"if [ "$sub" = "for-each-ref" ]; then
+        install_git_subcommand_wrapper("$root/fail-git", r#"if [ "$sub" = "for-each-ref" ]; then
   echo "simulated for-each-ref failure" >&2
   exit 1
 fi
-"#)
-        script.push("exec \"$real_git\" ")
-        script.push(r#""$@"
-"#)
-        std.sys.Fs.write(wrapper, std.bytes.of_str(script))?
-        let _ = pkg_process("/bin/chmod", ["--", "0755", wrapper.clone()])?
-        blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
+"#)?
 
         let third_party_lock = blood.drive_core.LockedDep { name: "lib", url: repo_url.clone(), ref: "refs/heads/main", rev: c1.clone(), commit: c1.clone(), hash: got_warm.hash.clone() }
-        let tp_why = try {
+        let third_party_why = try {
             let _ = pkg_fetch_one(cache, third_party_lock, true)?
             ""
         } catch { PkgFault { why } => why }
-        assert tp_why.contains("simulated for-each-ref failure")
-        assert !tp_why.contains("not on any branch or tag")
-        let (tp_receipt, _) = pkg_fetch_git_receipt(cache, third_party_lock)
-        assert !std.sys.Fs.exists(tp_receipt)?
+        assert third_party_why.contains("simulated for-each-ref failure")
+        assert !third_party_why.contains("not on any branch or tag")
+        let (third_party_receipt, _) = pkg_fetch_git_receipt(cache, third_party_lock)
+        assert !std.sys.Fs.exists(third_party_receipt)?
 
         let official_lock = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/heads/main", rev: c1.clone(), commit: c1.clone(), hash: got_official_warm.hash.clone() }
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", official_url)

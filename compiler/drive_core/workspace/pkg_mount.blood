@@ -1245,7 +1245,8 @@ pub fn pkg_official_tag_needs_check(d: blood.drive_core.LockedDep) -> bool {
 pub fn pkg_official_tag_receipt(cache: str, url: str, tag_ref: str, commit: str) -> (str, str) needs { std.os.Libc } {
     let parts: Vec<str> = [pkg_fetch_url(url), tag_ref.clone(), commit.clone()]
     let raw = blood.codec.pack(parts)
-    let id = blood.digest("blood.pkg.tag.v1", raw.view_of()).hex()
+    // v2 rejects receipts written before literal show-ref tag resolution.
+    let id = blood.digest("blood.pkg.tag.v2", raw.view_of()).hex()
     ("$cache/.tag-$id", id)
 }
 

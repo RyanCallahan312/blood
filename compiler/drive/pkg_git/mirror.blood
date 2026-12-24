@@ -419,8 +419,9 @@ priv fn pkg_git_check_no_redirect_override(mirror: str, url: str) needs { std.os
 
 /// Whether `sha` is reachable from a branch or tag of `url`. Checks the existing bare mirror
 /// under its shared lock first; when online and the commit is not on a branch or tag, clones or
-/// refreshes and prunes deleted branches and tags under the exclusive mirror lock so upstream
-/// directory/file ref renames do not wedge the mirror, then re-checks before returning.
+/// refreshes and prunes deleted refs within `refs/heads/*` and `refs/tags/*` under the exclusive
+/// mirror lock so directory/file renames inside those namespaces do not wedge the mirror, then
+/// re-checks before returning.
 priv fn pkg_git_commit_on_a_ref(
     cache: str,
     url: str,

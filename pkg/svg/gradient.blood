@@ -230,11 +230,21 @@ priv fn prepare_grad_geom(grad: LinearGradient, ctm: Transform, bbox: BBox, last
             }
             let bw = bbox.max_x - bbox.min_x
             let bh = bbox.max_y - bbox.min_y
-            if !bbox.min_x.is_finite() || !bbox.min_y.is_finite() || !bw.is_finite() || !bh.is_finite() ||
-               bw <= 1e-12 || bh <= 1e-12 {
+            let finite = bbox.min_x.is_finite() && bbox.min_y.is_finite() &&
+                bw.is_finite() && bh.is_finite()
+            if !finite {
                 shader.valid = false
-                shader.degenerate_color = last_col
-                return true
+                shader.degenerate_color = 0
+                return false
+            }
+            if bw <= 1e-12 || bh <= 1e-12 {
+                shader.valid = false
+                if grad.stops.len() == 1 {
+                    shader.degenerate_color = last_col
+                    return true
+                }
+                shader.degenerate_color = 0
+                return false
             }
             let obb = Transform { a: bw, b: 0.0, c: 0.0, d: bh, e: bbox.min_x, f: bbox.min_y }
             tf_mul(tf_mul(ctm, obb), grad.transform)

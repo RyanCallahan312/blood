@@ -560,6 +560,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                             fail Error.Unsupported
                         }
                         if child.min_non_trig_depth < q.min_non_trig_depth { q.min_non_trig_depth = child.min_non_trig_depth }
+                        q.subqueries[i].scope_ref = .Outer
                     }
                     q.uses_outer = true
                     if child.min_outer_depth < q.min_outer_depth { q.min_outer_depth = child.min_outer_depth }

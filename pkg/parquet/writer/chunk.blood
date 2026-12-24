@@ -343,7 +343,7 @@ priv fn write_chunk(
             compressed_page_size: page_size_i32(packed.len())?,
             crc: if options.page_crc { .Some(std.hash.crc32(packed).to_i32()) } else { .None },
             data_v1: .None, data_v2: .None,
-            dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: .Plain, is_sorted: false }),
+            dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: .Plain, is_sorted: is_sorted_dictionary(dictionary, order) }),
         }
         let plain: Vec<u8> = []
         write_page_header(mut plain, hdr, .None)

@@ -1,0 +1,85 @@
+namespace parquet
+
+priv fn copy_table(meta: FileMetaData, t: Table, columns: Vec<Array>) -> Vec<u8> fails { Error } {
+    let w = FileWriter.new(meta.schema.clone(), WriteOptions {})?
+    w.write_table(columns, t.num_rows)?
+    let (file, _) = FileWriter.finish(move w)?
+    file
+}
+
+test "file references resolve and check as documented" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("pkg/parquet/testdata/file_reference.parquet")?
+        let meta = read_metadata(file, Limits.default())?
+        let t = read_table(file, meta, 0, [], ReadOptions {})?
+        let rows = read_files(t.tree, t.columns[1])?
+        assert rows.len() == 15 && rows[13] is .None
+        let hello = std.bytes.of_str("hello")
+        let refs: Vec<FileReference> = [r.clone() ?? FileReference {} for r in rows]
+        assert refs[1].source() == .Some(.Inline { bytes: [] })
+        assert refs[2].source() == .Some(.External { uri: "s3://bucket/images/cat.jpg", offset: 0, length: .None })
+        assert refs[3].source() == .Some(.External { uri: "https://example.com/archive.tar", offset: 0, length: .Some(1024) })
+        assert refs[4].source() == .Some(.External { uri: "s3://bucket/archive.tar", offset: 4096, length: .Some(51200) })
+        for i in 8..12u64 {
+            assert refs[i].source() == .Some(.Inline { bytes: hello.clone() })
+            assert refs[i].verify(hello) == .Match && refs[i].verify([]) == .Mismatch
+        }
+        assert refs[12].verify(hello) == .Unchecked && refs[14].verify(hello) == .Unchecked && refs[0].verify(hello) == .Unchecked
+        let again = copy_table(meta, t, [t.columns[0].clone(), write_files(t.tree, t.columns[1].node, rows)?])?
+        let u = read_table(again, read_metadata(again, Limits.default())?, 0, [], ReadOptions {})?
+        assert read_files(u.tree, u.columns[1])? == rows
+    }
+}
+
+test "invalid file references are refused" {
+    let bad: Vec<FileReference> = [
+        FileReference {}, FileReference { uri: .Some("a"), offset: .Some(1) }, FileReference { size: .Some(1) },
+        FileReference { offset: .Some(1), size: .Some(1) }, FileReference { uri: .Some("a"), offset: .Some(-1), size: .Some(1) },
+        FileReference { inline: .Some([]), offset: .Some(0) },
+    ]
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+    schema.append_move(schema_file("f", true))
+    let w = FileWriter.new(schema.clone(), WriteOptions {})?
+    let tree = w.tree()?
+    for f in bad {
+        assert f.source() is .None
+        assert (try write_files(tree, tree.roots[0], [.Some(f.clone())])) is .Err(.InvalidArgument(_))
+    }
+    schema[1].num_children = .Some(7)
+    schema.push(SchemaElement.column("mtime", .Optional, .Int64))
+    assert (try FileWriter.new(move schema, WriteOptions {})) is .Err(.InvalidSchema(_))
+}
+
+/// Whether vectors of two floats can be written and come back the same.
+priv fn stores(offsets: Vec<u64>, valid: Vec<bool>, xs: Vec<f32>) -> bool {
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+    schema.append_move(schema_vector("v", true, SchemaElement.column("", .Required, .Float), 2))
+    try {
+        let w = FileWriter.new(move schema, WriteOptions {})?
+        let tree = w.tree()?
+        let v = Values.new(.Float, 0)
+        v.f32s = xs.clone()
+        let list = Array { node: tree.roots[0], len: valid.len(), validity: valid.clone(), offsets: offsets.clone() }
+        list.children.push(Array { node: 0, len: xs.len(), values: .Some(move v) })
+        w.write_table([move list], valid.len())?
+        let (file, _) = FileWriter.finish(move w)?
+        read_table(file, read_metadata(file, Limits.default())?, 0, [], ReadOptions {})?.columns[0].offsets == offsets
+    } catch {
+        _ => false
+    }
+}
+
+test "finite vectors have to be whole and finite" {
+    assert stores([0, 2, 2, 4], [true, false, true], [1.0, 2.0, 3.0, 4.0])
+    assert !stores([0, 1], [true], [1.0])
+    assert !stores([0, 0], [true], [])
+    assert !stores([0, 3], [true], [1.0, 2.0, 3.0])
+    assert !stores([0, 1, 4], [true, true], [1.0, 2.0, 3.0, 4.0])
+    assert !stores([0, 2], [true], [1.0, std.f32.INFINITY])
+    assert !stores([0, 2], [true], [std.f32.NAN, 1.0])
+    for (element, length) in [(SchemaElement.column("", .Required, .ByteArray), 2i32), (SchemaElement.column("", .Required, .Float), 0)] {
+        let bad: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+        bad.append_move(schema_vector("v", true, element.clone(), length))
+        assert (try FileWriter.new(move bad, WriteOptions {})) is .Err(.InvalidSchema(_))
+    }
+}

@@ -1,0 +1,250 @@
+/// Groups whose annotation restricts their fields: `FILE` references and `FINITE_VECTOR` lists.
+namespace parquet
+
+/// A reference to bytes stored inline or in another file.
+@derive(Eq, Show)
+pub struct FileReference {
+    pub uri: Option<str> = .None,
+    pub offset: Option<i64> = .None,
+    pub size: Option<i64> = .None,
+    pub content_type: Option<str> = .None,
+    pub checksum: Option<str> = .None,
+    pub inline: Option<Vec<u8>> = .None,
+}
+
+/// Where a reference's bytes are.
+@derive(Eq, Show)
+pub enum FileSource {
+    Inline { bytes: Vec<u8> },
+    /// `length` is `.None` for everything up to the end of the file.
+    External { uri: str, offset: u64, length: Option<u64> },
+}
+
+/// Outcome of comparing bytes with a reference's checksum.
+@derive(Copy, Eq, Show)
+pub enum ChecksumResult {
+    Match,
+    Mismatch,
+    /// There is no checksum, or it's of a kind that can't be computed here.
+    Unchecked,
+}
+
+/// Where to read the bytes, or `.None` for a reference that the format calls invalid. Inline bytes win
+/// over a location.
+pub fn FileReference.source(f: FileReference) -> Option<FileSource> {
+    let uri: str = f.uri.clone() ?? ""
+    let has_range: bool = f.offset.is_some() || f.size.is_some()
+    if (f.offset ?? 0) < 0 || (f.size ?? 0) < 0 { return .None }
+    if (has_range && uri == "") || (f.offset.is_some() && f.size is .None) { return .None }
+    if f.inline is .Some(bytes) { return .Some(.Inline { bytes: bytes.clone() }) }
+    if uri == "" { return .None }
+    let length: Option<u64> = if f.size is .Some(n) { .Some(n.to_u64()) } else { .None }
+    .Some(.External { uri: move uri, offset: (f.offset ?? 0).to_u64(), length })
+}
+
+/// Compare the bytes a reference led to with its checksum.
+pub fn FileReference.verify(f: FileReference, bytes: [u8]) -> ChecksumResult {
+    let .Some(text) = f.checksum else { return .Unchecked }
+    let parts = text.split(":")
+    if parts.len() != 2 { return .Unchecked }
+    let digest: str = match parts[0] {
+        "MD5" => std.text.to_hex(owned_bytes(std.crypto.md5(bytes))),
+        "SHA-256" => std.text.to_hex(owned_bytes(std.crypto.sha256(bytes))),
+        "CRC32" => crc_hex(std.hash.crc32(bytes)),
+        "CRC32C" => crc_hex(std.hash.crc32c(bytes)),
+        _ => return .Unchecked,
+    }
+    if digest == parts[1] { .Match } else { .Mismatch }
+}
+
+priv fn crc_hex(x: u32) -> str {
+    let b: Vec<u8> = [(x >> 24 & 255).to_u8(), (x >> 16 & 255).to_u8(), (x >> 8 & 255).to_u8(), (x & 255).to_u8()]
+    std.text.to_hex(b)
+}
+
+/// A `FILE` field with all six members.
+pub fn schema_file(name: str, nullable: bool) -> Vec<SchemaElement> {
+    let out = schema_struct(name, nullable, [
+        [SchemaElement.column("uri", .Optional, .ByteArray).with_logical(.String)],
+        [SchemaElement.column("offset", .Optional, .Int64)],
+        [SchemaElement.column("size", .Optional, .Int64)],
+        [SchemaElement.column("content_type", .Optional, .ByteArray).with_logical(.String)],
+        [SchemaElement.column("checksum", .Optional, .ByteArray).with_logical(.String)],
+        [SchemaElement.column("inline", .Optional, .ByteArray)],
+    ])
+    out[0].logical_type = .Some(.File)
+    out
+}
+
+/// A `FINITE_VECTOR` field: lists of exactly `length` numbers or booleans, none of them null, NaN or
+/// infinite. `element` is a column that gives the type.
+pub fn schema_vector(name: str, nullable: bool, move element: SchemaElement, length: i32) -> Vec<SchemaElement> {
+    element.repetition = .Some(.Required)
+    let out = schema_list(name, nullable, [move element])
+    out[0].logical_type = .Some(.FiniteVector { num_elements: length })
+    out
+}
+
+/// Rows of a `FILE` field, as `read_table` returns it. A null row gives `.None`.
+pub fn read_files(tree: SchemaTree, a: Array) -> Vec<Option<FileReference>> fails { Error } {
+    if tree.nodes[a.node].logical_type != .Some(.File) { fail .InvalidArgument { msg: "${tree.nodes[a.node].name} isn't a FILE field" } }
+    let found: Vec<FileReference> = [FileReference {} for _ in 0..a.len]
+    for child in a.children {
+        let .Some(v) = child.values else { fail .InvalidSchema { msg: "a FILE group holds only columns" } }
+        let name = tree.nodes[child.node].name
+        if !file_member_fits(name, v.phys_type) { fail .InvalidSchema { msg: "a FILE group can't hold ${name}" } }
+        let at: u64 = 0
+        for i in 0..a.len {
+            if !child.is_valid(i) { continue }
+            let x = at
+            at += 1
+            match name {
+                "offset" => found[i].offset = .Some(v.i64s[x]),
+                "size" => found[i].size = .Some(v.i64s[x]),
+                "uri" => found[i].uri = .Some(member_text(v.bytes_at(x))?),
+                "content_type" => found[i].content_type = .Some(member_text(v.bytes_at(x))?),
+                "checksum" => found[i].checksum = .Some(member_text(v.bytes_at(x))?),
+                _ => found[i].inline = .Some(owned_bytes(v.bytes_at(x))),
+            }
+        }
+    }
+    let out: Vec<Option<FileReference>> = []
+    for f in move found {
+        let present: bool = a.is_valid(out.len())
+        out.push(if present { .Some(move f) } else { .None })
+    }
+    out
+}
+
+priv fn member_text(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { _ => fail .InvalidPage }
+}
+
+priv fn file_member_fits(name: str, pt: PhysicalType) -> bool {
+    match name {
+        "offset" | "size" => pt == .Int64,
+        "uri" | "content_type" | "checksum" | "inline" => pt == .ByteArray,
+        _ => false,
+    }
+}
+
+/// Array of a `FILE` field for `FileWriter.write_table`. `node` is the field's node in `tree`. A reference
+/// that the format calls invalid, or one that needs a member the schema leaves out, is refused.
+pub fn write_files(tree: SchemaTree, node: u64, rows: Vec<Option<FileReference>>) -> Array fails { Error } {
+    let n = tree.nodes[node]
+    if n.logical_type != .Some(.File) { fail .InvalidArgument { msg: "${n.name} isn't a FILE field" } }
+    for row in rows {
+        let .Some(f) = row else { continue }
+        if f.source() is .None { fail .InvalidArgument { msg: "a file reference has neither bytes nor a complete location" } }
+        for (name, used) in [
+            ("uri", f.uri.is_some()), ("offset", f.offset.is_some()), ("size", f.size.is_some()),
+            ("content_type", f.content_type.is_some()), ("checksum", f.checksum.is_some()), ("inline", f.inline.is_some()),
+        ] {
+            if used && n.children.find_index({ k => tree.nodes[k].name == name }) is .None {
+                fail .InvalidArgument { msg: "${n.name} has no column for ${name}" }
+            }
+        }
+    }
+    let out = Array { node, len: rows.len(), validity: [r.is_some() for r in rows] }
+    for k in n.children {
+        let name = tree.nodes[k].name
+        let v = Values.new(if name == "offset" || name == "size" { .Int64 } else { .ByteArray }, 0)
+        let valid: Vec<bool> = []
+        for row in rows {
+            let f = row.clone() ?? FileReference {}
+            let number: Option<i64> = if name == "offset" { f.offset } else if name == "size" { f.size } else { .None }
+            let text: Option<str> = match name { "uri" => f.uri.clone(), "content_type" => f.content_type.clone(), "checksum" => f.checksum.clone(), _ => .None }
+            if number is .Some(x) { v.i64s.push(x) }
+            if text is .Some(s) { v.bytes.push_bytes(s) }
+            let stored: bool = name == "inline" && f.inline.is_some()
+            if name == "inline" && f.inline is .Some(b) { v.bytes.push_bytes(b) }
+            if text.is_some() || stored { v.offsets.push(v.bytes.len()) }
+            valid.push(number.is_some() || text.is_some() || stored)
+        }
+        out.children.push(Array { node: k, len: rows.len(), validity: move valid, values: .Some(move v) })
+    }
+    out
+}
+
+/// Fail when an annotated group doesn't have the fields its annotation asks for.
+priv fn check_special_groups(schema: Vec<SchemaElement>) fails { Error } {
+    for i in 0..schema.len() {
+        let name = schema[i].name
+        let kids: u64 = schema[i].num_children.unwrap_or(0).to_u64()
+        match schema[i].logical_type {
+            .Some(.File) => {
+                for k in i + 1..i + 1 + kids {
+                    // The members are columns, so they directly follow the group.
+                    let .Some(pt) = schema[k].phys_type else { fail .InvalidSchema { msg: "${name} is a FILE group with a nested group" } }
+                    if !file_member_fits(schema[k].name, pt) || schema[k].repetition != .Some(.Optional) {
+                        fail .InvalidSchema { msg: "${name} is a FILE group that can't hold ${schema[k].name} like this" }
+                    }
+                    for j in i + 1..k { if schema[j].name == schema[k].name { fail .InvalidSchema { msg: "${name} holds ${schema[k].name} twice" } } }
+                }
+            },
+            .Some(.FiniteVector { num_elements }) => {
+                let ok: bool = num_elements > 0 && kids == 1 && i + 2 < schema.len()
+                    && schema[i + 1].repetition == .Some(.Repeated) && schema[i + 1].num_children == .Some(1)
+                    && schema[i + 2].repetition == .Some(.Required) && is_vector_element(schema[i + 2])
+                if !ok { fail .InvalidSchema { msg: "${name} isn't a valid FINITE_VECTOR group" } }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn is_vector_element(e: SchemaElement) -> bool {
+    let lt = e.annotation()
+    match e.phys_type {
+        .Some(.Boolean | .Float | .Double) => lt is .None,
+        .Some(.Int32 | .Int64) => lt is .None | .Some(.Integer { .. }) | .Some(.Decimal { .. }),
+        .Some(.FixedLenByteArray) => lt is .Some(.Float16) | .Some(.Decimal { .. }),
+        _ => false,
+    }
+}
+
+/// Elements that every present list has to have, for each leaf that belongs to a `FINITE_VECTOR`.
+priv fn vector_lengths(schema: Vec<SchemaElement>, leaves: Vec<LeafColumn>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for leaf in leaves {
+        let length: u64 = 0
+        if leaf.schema_index >= 2 && schema[leaf.schema_index - 2].logical_type is .Some(.FiniteVector { num_elements }) {
+            length = num_elements.to_u64()
+        }
+        out.push(length)
+    }
+    out
+}
+
+/// Fail unless every present vector of a column has `length` finite elements.
+priv fn check_vectors(c: Column, leaf: LeafColumn, length: u64) fails { Error } {
+    let item: u64 = leaf.max_rep
+    let count: u64 = length
+    for i in 0..c.num_slots() {
+        // A repetition level below the vector's own starts another vector.
+        if c.rep_levels[i].to_u64() < item {
+            if count != length { fail wrong_vector(leaf, length) }
+            count = 0
+        }
+        if c.def_levels[i].to_u64() == leaf.max_def {
+            count += 1
+        } else {
+            // One level below the maximum is an empty vector, and anything lower is null or absent.
+            if c.def_levels[i].to_u64() + 1 == leaf.max_def { fail wrong_vector(leaf, length) }
+            count = length
+        }
+    }
+    if count != length { fail wrong_vector(leaf, length) }
+    let v = c.values
+    let finite: bool = true
+    for x in v.f32s { finite = finite && x.is_finite() }
+    for x in v.f64s { finite = finite && x.is_finite() }
+    if leaf.logical_type is .Some(.Float16) {
+        for i in 0..v.fixed_count { finite = finite && v.bytes[2 * i + 1] & 0x7c != 0x7c }
+    }
+    if !finite { fail .InvalidArgument { msg: "${leaf.dotted_path()} holds NaN or an infinity in a finite vector" } }
+}
+
+priv fn wrong_vector(leaf: LeafColumn, length: u64) -> Error {
+    .InvalidArgument { msg: "${leaf.dotted_path()} has a vector without exactly ${length} elements" }
+}

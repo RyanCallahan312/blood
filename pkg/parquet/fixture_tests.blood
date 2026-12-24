@@ -122,6 +122,55 @@ test "every parquet-testing file decodes to the recorded values" {
     }
 }
 
+/// Files with nested columns and the CRC-32 of their rows. PyArrow 27.0.0 gives the same rows, and
+/// DuckDB 2.0.1 does for `incorrect_map_schema`, `null_list`, `finite_vector` and
+/// `file_reference_shapes`, which PyArrow refuses.
+priv const ROW_DIGESTS: [(str, u32); 15] = [
+    ("old_list_structure", 1189345146),
+    ("repeated_no_annotation", 1065079981),
+    ("repeated_primitive_no_list", 1396473658),
+    ("incorrect_map_schema", 1168727819),
+    ("null_list", 1885917764),
+    ("finite_vector_v1", 1597225709),
+    ("finite_vector_v2", 1597225709),
+    ("map_no_value", 3188482789),
+    ("list_columns", 4251297532),
+    ("nested_lists.snappy", 453641485),
+    ("nested_maps.snappy", 1529942255),
+    ("nested_structs.rust", 1774320294),
+    ("nonnullable.impala", 825554504),
+    ("nullable.impala", 1838544948),
+    ("file_reference_shapes", 2518257974),
+]
+
+test "nested columns assemble into the recorded rows" {
+    provide { std.sys.SystemFs } {
+        let wrong: Vec<str> = []
+        for entry in ROW_DIGESTS {
+            let file = std.sys.Fs.read("${TESTDATA}${entry.0}.parquet")?
+            let meta = read_metadata(file, Limits.default())?
+            let out = std.bytes.Bytes.new()
+            for rg in 0..meta.row_groups.len() {
+                read_table(file, meta, rg, [], ReadOptions {})?.push_text(mut out)
+            }
+            if std.hash.crc32(out) != entry.1 { wrong.push(entry.0.clone()) }
+        }
+        assert wrong.is_empty()
+    }
+}
+
+test "projection reads only the named fields" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("${TESTDATA}nullable.impala.parquet")?
+        let meta = read_metadata(file, Limits.default())?
+        let t = read_table(file, meta, 0, ["int_map", "id"], ReadOptions {})?
+        assert t.columns.len() == 2
+        assert t.tree.nodes[t.tree.roots[0]].name == "id"
+        assert t.tree.nodes[t.tree.roots[1]].kind == .Map
+        assert (try read_table(file, meta, 0, ["nope"], ReadOptions {})) is .Err(.ColumnNotFound(_))
+    }
+}
+
 /// Whether reading fails for the footer or for any column.
 priv fn refuses(file: [u8]) -> bool {
     let .Ok(meta) = (try read_metadata(file, Limits.default())) else { return true }

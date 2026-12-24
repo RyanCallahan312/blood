@@ -191,7 +191,7 @@ priv fn plan_coalesce_slot_eligible(
         _ => return .None
     }
     plan_ensure_lin(m, memo, mut w)
-    if rti < w.lin.len() && w.lin[rti] != 0u8 { return .None }
+    if rti < w.lin.len() && w.lin[rti] != 0 { return .None }
     let .Some(n_top) = plan_counted_child_count(m, mut memo, mut w, root_ty, .Field(0)) else { return .None }
     if n_top == 0 { return .None }
     .Some(CoalesceRoot { ty: root_ty, n_fields, n_top })
@@ -206,6 +206,7 @@ priv fn plan_run_covers_slot(
     run_end: u32, root: CoalesceRoot, run_len: u64,
     mut memo: compiler.AbiMemo, mut w: PlanWalk,
 ) -> bool fails { blood.Unsupported } {
+    if run_len < 2 || run_len < root.n_top { return false }
     let all_flat = true
     let scan = head.to_u32()
     while scan != run_end && scan != std.u32.MAX {
@@ -215,7 +216,6 @@ priv fn plan_run_covers_slot(
         if !(c.steps.len() == 1 && c.steps[0] is .Field) { all_flat = false }
         scan = index.next[ci]
     }
-    if run_len < 2 || run_len < root.n_top { return false }
     if all_flat {
         let seen = Vec.filled(root.n_fields, false)
         let count: u64 = 0
@@ -309,26 +309,12 @@ priv fn plan_init_coalesce(
     }
 }
 
-priv fn plan_run_has_held(acts: PlanActs, index: PlanDropIndex, held: Vec<bool>, head: u64) -> bool {
-    if held.len() == 0 { return false }
-    let slot = acts.drops[head].slot
-    let cur = head.to_u32()
-    while cur != std.u32.MAX {
-        let ci = cur.to_u64()
-        if acts.drops[ci].slot != slot { break }
-        if ci < held.len() && held[ci] { return true }
-        cur = index.next[ci]
-    }
-    false
-}
-
 priv fn plan_decide_coalesce(ctx: PlanSlotCtx, di: u64, occ: PlanOcc, mut w: PlanWalk) -> bool {
     if di >= w.coalesce.len() || w.coalesce[di] is .Blocked { return false }
     let si = ctx.acts.drops[di].slot.to_u64()
     // `plan_drop_waits` needs `plan_mixed`, which `ready` rules out.
     let ready = si < occ.states.len() && occ.states[si] is .Init
         && plan_hole_id(occ, si) == 0 && !plan_mixed(occ, si)
-        && !plan_run_has_held(ctx.acts, ctx.index, w.held, di)
     match w.coalesce[di] {
         .Active => if ready { true } else { w.coalesce[di] = .Blocked; w.rewalk = true; false }
         .Untested => if ready { w.coalesce[di] = .Active; true } else { w.coalesce[di] = .Blocked; false }
@@ -641,7 +627,7 @@ priv fn plan_commit_slots(g: blood.cfg.Cfg, move acts: PlanActs, move out: PlanO
 /// fixed entry records every step's changes, each store's action and the slots to zero (`Maybe`
 /// block entries require `needs_zero` only when `owns_buf` holds, matching `verify_bir_own` and
 /// `llvm/home.blood`, plus any slot carrying an owning hole). Whole-slot coalescing turns a
-/// group of all-dying local struct/tuple leaf drops at one point into one whole-slot drop.
+/// group of all-dying owned struct/tuple leaf drops at one point into one whole-slot drop.
 priv fn plan_slots(g: blood.cfg.Cfg, mode: ModeResult, s2_marked: Vec<bool>, mut env: blood.cfg.WriteEnv, given: PlanActs, mut memo: compiler.AbiMemo, mut types: PlanTypeCache, mut p: blood.cfg.Plan) fails { blood.Unsupported } {
     plan_boundary_kinds(g, env, mode, s2_marked, mut p)?
     let acts = plan_whole_enum_drops(given, p.boundary.slot_own)

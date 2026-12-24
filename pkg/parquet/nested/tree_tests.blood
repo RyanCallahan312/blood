@@ -1,0 +1,61 @@
+namespace parquet
+
+priv fn group_of(name: str, repetition: RepetitionType, children: i32, logical: Option<LogicalType>) -> SchemaElement {
+    SchemaElement {
+        phys_type: .None, type_length: .None, repetition: .Some(repetition), name: name.clone(), num_children: .Some(children),
+        converted_type: .None, scale: .None, precision: .None, field_id: .None,
+        is_unsigned: false, is_non_lex_bytes: false, logical_type: logical.clone(),
+    }
+}
+
+priv fn column_of(name: str, repetition: RepetitionType) -> SchemaElement {
+    SchemaElement { phys_type: .Some(.Int32), num_children: .None, ..group_of(name, repetition, 0, .None) }
+}
+
+/// Text form of a one-field schema's tree, such as `list?(struct(leaf, leaf?))`.
+priv fn tree_text(move elements: Vec<SchemaElement>) -> str fails { Error } {
+    let schema: Vec<SchemaElement> = [group_of("root", .Required, 1, .None)]
+    schema.append_move(move elements)
+    let leaves = build_leaves(schema, [])?
+    let meta = FileMetaData {
+        version: 1, schema: move schema, leaves: move leaves, num_rows: 0, row_groups: [], key_value_metadata: [], created_by: .None,
+    }
+    let tree = SchemaTree.from_metadata(meta)?
+    node_text(tree, tree.roots[0])
+}
+
+priv fn node_text(t: SchemaTree, i: u64) -> str {
+    let n = t.nodes[i]
+    let mark: str = if n.nullable { "?" } else { "" }
+    let inner: str = std.text.join([node_text(t, c) for c in n.children], ", ")
+    match n.kind {
+        .Leaf(_) => "leaf${mark}",
+        .Struct => "struct${mark}(${inner})",
+        .List => "list${mark}(${inner})",
+        .Map => "map${mark}(${inner})",
+    }
+}
+
+test "standard lists and maps keep their nullability" {
+    assert tree_text([group_of("l", .Optional, 1, .Some(.List)), group_of("list", .Repeated, 1, .None), column_of("element", .Optional)])? == "list?(leaf?)"
+    assert tree_text([group_of("m", .Required, 1, .Some(.Map)), group_of("key_value", .Repeated, 2, .None), column_of("key", .Required), column_of("value", .Optional)])? == "map(leaf, leaf?)"
+}
+
+test "older list layouts follow the format's rules" {
+    // Rule 1: the repeated field is a column.
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), column_of("element", .Repeated)])? == "list?(leaf)"
+    // Rule 2: the repeated group has several fields.
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), group_of("element", .Repeated, 2, .None), column_of("a", .Required), column_of("b", .Required)])? == "list?(struct(leaf, leaf))"
+    // Rule 3: the repeated group's only field is repeated.
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), group_of("array", .Repeated, 1, .Some(.List)), column_of("array", .Repeated)])? == "list?(list(leaf))"
+    // Rule 4: the group's name marks it as the element.
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), group_of("array", .Repeated, 1, .None), column_of("str", .Required)])? == "list?(struct(leaf))"
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), group_of("my_list_tuple", .Repeated, 1, .None), column_of("str", .Required)])? == "list?(struct(leaf))"
+    // Rule 5: anything else wraps the element.
+    assert tree_text([group_of("my_list", .Optional, 1, .Some(.List)), group_of("element", .Repeated, 1, .None), column_of("str", .Optional)])? == "list?(leaf?)"
+}
+
+test "a repeated field without an annotation is a required list" {
+    assert tree_text([column_of("num", .Repeated)])? == "list(leaf)"
+    assert tree_text([group_of("my_list", .Repeated, 2, .None), column_of("num", .Required), column_of("str", .Optional)])? == "list(struct(leaf, leaf?))"
+}

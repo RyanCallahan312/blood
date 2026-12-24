@@ -478,8 +478,12 @@ priv fn compile_num_constraints_dfa(
     let total_dfa_opt: Option<ByteDfa> = .None;
 
     // 1. Non-negative part (`x >= 0`)
-    let hi_is_zero_excl: bool = has_hi && !inc_hi && hi_dec.int_val == 0u64 && hi_dec.frac.len() == 0u64;
-    if !has_hi || (!hi_dec.neg && !hi_is_zero_excl) {
+    let hi_is_zero_excl = has_hi && !inc_hi && hi_dec.int_val == 0 && hi_dec.frac.len() == 0
+    let lo_is_zero_inc = has_lo && inc_lo && lo_dec.int_val == 0 && lo_dec.frac.len() == 0
+    let zero_in_lo = !has_lo || lo_dec.neg || lo_is_zero_inc
+    let zero_in_hi = !has_hi || (!hi_dec.neg && !hi_is_zero_excl)
+    let allow_neg_zero = dialect != DIALECT_XGRAMMAR && zero_in_lo && zero_in_hi
+    if zero_in_hi {
         let nn_use_lo: bool = has_lo && !lo_dec.neg;
         let nn_ai: u64 = if nn_use_lo { lo_dec.int_val } else { 0u64 };
         let nn_af: [u8] = if nn_use_lo { lo_dec.frac.view_of() } else { b"" };
@@ -496,12 +500,12 @@ priv fn compile_num_constraints_dfa(
         total_dfa_opt = .Some(nn_dfa);
     };
 
-    // 2. Negative part (`x < 0` -> `'-'` + positive magnitude in `[mag_lo, mag_hi]`)
-    if !has_lo || lo_dec.neg {
-        let neg_has_min_mag: bool = has_hi && hi_dec.neg;
-        let min_mag_i: u64 = if neg_has_min_mag { hi_dec.int_val } else { 0u64 };
-        let min_mag_f: [u8] = if neg_has_min_mag { hi_dec.frac.view_of() } else { b"" };
-        let min_mag_inc: bool = if neg_has_min_mag { inc_hi } else { false }; // exclude `-0` unless allowed!
+    // 2. Negative part (`x < 0` -> `'-'` + magnitude; include `-0(.0+)?` when `allow_neg_zero`)
+    if !has_lo || lo_dec.neg || allow_neg_zero {
+        let neg_has_min_mag = has_hi && hi_dec.neg
+        let min_mag_i: u64 = if neg_has_min_mag { hi_dec.int_val } else { 0 }
+        let min_mag_f: [u8] = if neg_has_min_mag { hi_dec.frac.view_of() } else { b"" }
+        let min_mag_inc = if neg_has_min_mag { inc_hi } else { allow_neg_zero }
 
         let neg_res: DfaProduct = if has_lo {
             build_nonneg_dec_interval(dialect, true, min_mag_i, min_mag_f, min_mag_inc, true, lo_dec.int_val, lo_dec.frac.view_of(), inc_lo)

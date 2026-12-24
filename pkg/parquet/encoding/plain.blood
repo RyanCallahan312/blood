@@ -129,7 +129,7 @@ priv fn decode_levels_rle(
     mut scratch: Vec<u32>,
     mut out: Vec<u16>,
 ) -> u64 fails { Error } {
-    let _ = decode_rle_u32(src, level_bit_width(max_level), count, mut scratch)?
+    let _ = decode_rle_limited(src, level_bit_width(max_level), count, count, mut scratch)?
     push_levels(scratch, max_level, mut out)?
 }
 

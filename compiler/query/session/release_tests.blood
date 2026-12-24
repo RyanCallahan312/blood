@@ -1462,7 +1462,7 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
 
             let bad_entry = LinkInputs {
                 request: LinkRequest {
-                    roots: .Main { entry: as_lineage(other_id) }, ..link.request.clone()
+                    roots: .Main(as_lineage(other_id)), ..link.request.clone()
                 },
                 ..link.clone()
             }
@@ -1470,7 +1470,7 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
 
             let bad_tests = LinkInputs {
                 request: LinkRequest {
-                    roots: .Tests { tests: [as_lineage(main_id)] }, ..link.request.clone()
+                    roots: .Tests([as_lineage(main_id)]), ..link.request.clone()
                 },
                 ..link.clone()
             }

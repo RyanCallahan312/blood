@@ -782,8 +782,8 @@ priv fn verify_closed_link_inputs(
                 if as_id(inputs.request.exports[i]) != target.exports[i] { fail .Invalid }
             }
             match inputs.request.roots {
-                .Main { entry } => if as_id(entry) != id { fail .Invalid }
-                .Tests { tests } => {
+                .Main(entry) => if as_id(entry) != id { fail .Invalid }
+                .Tests(tests) => {
                     if target.library() || tests.len() != 1 || as_id(tests[0]) != id ||
                         inputs.cones.len() != 1 || inputs.cases.len() != 1 {
                         fail .Invalid
@@ -796,7 +796,7 @@ priv fn verify_closed_link_inputs(
                 fail .Invalid
             }
             if inputs.request.exports.len() != 0 || inputs.request.state is .Some { fail .Invalid }
-            let .Tests { tests } = inputs.request.roots else { fail .Invalid }
+            let .Tests(tests) = inputs.request.roots else { fail .Invalid }
             if tests.len() == 0 || inputs.cones.len() != tests.len() ||
                 inputs.cases.len() != tests.len() {
                 fail .Invalid

@@ -290,6 +290,98 @@ priv layer AllUnsafeShaper: shape.Shaper {
     }
 }
 
+/// Stateless shaper for `"ABCD"` that flags `'B'`, `'C'`, and `'D'` as `UnsafeToBreak` on slices
+/// starting at byte 0, flags only `'C'` on `"BCD"` (giving `'D'` advance `3`), and gives `'D'`
+/// advance `9` on any slice starting at byte 2 or later so an unnecessary `"CD"` reshape is caught.
+priv layer TailSpliceShaper: shape.Shaper {
+    fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { shape.Error } {
+        let _ = face
+        let _ = coordinates
+        synthetic_metrics()
+    }
+
+    fn shape_into(request: shape.Request, mut out: shape.Buffer) fails { shape.Error } {
+        out.glyphs.clear()
+        for offset in request.start..request.end {
+            let byte = request.text[offset.to_u64()]
+            let advance: i32 = if byte == 'A' || byte == 'B' {
+                4
+            } else if byte == 'C' {
+                2
+            } else if request.start == 1 {
+                3
+            } else if request.start >= 2 {
+                9
+            } else {
+                2
+            }
+            let is_unsafe = offset > request.start
+                && (request.start == 0 || (request.start == 1 && byte == 'C'))
+            let flags: std.Flags8<shape.Glyph.Flag> = if is_unsafe {
+                std.Flags8.of(shape.Glyph.Flag.UnsafeToBreak)
+            } else {
+                std.Flags8.empty()
+            }
+            out.glyphs.push(shape.Glyph {
+                id: font.GlyphId.from_u16(byte.to_u16()),
+                cluster: offset,
+                x_advance: advance,
+                y_advance: 0,
+                x_offset: 0,
+                y_offset: 0,
+                flags,
+            })
+        }
+        out.units_per_em = .Some(TEST_UNITS_PER_EM)
+    }
+}
+
+priv const HEAVY_TAIL_GLYPHS: u64 = 200
+
+/// Stateless shaper marking every interior byte `UnsafeToBreak` when a slice starts at byte 0,
+/// otherwise marking only `'V'` after `'A'`, and emitting `HEAVY_TAIL_GLYPHS` glyphs for `'Z'`.
+priv layer HeavyTailClusterShaper: shape.Shaper {
+    fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { shape.Error } {
+        let _ = face
+        let _ = coordinates
+        synthetic_metrics()
+    }
+
+    fn shape_into(request: shape.Request, mut out: shape.Buffer) fails { shape.Error } {
+        out.glyphs.clear()
+        for offset in request.start..request.end {
+            let byte = request.text[offset.to_u64()]
+            let is_unsafe = offset > request.start
+                && (request.start == 0
+                    || (byte == 'V' && request.text[(offset - 1).to_u64()] == 'A'))
+            let flags: std.Flags8<shape.Glyph.Flag> = if is_unsafe {
+                std.Flags8.of(shape.Glyph.Flag.UnsafeToBreak)
+            } else {
+                std.Flags8.empty()
+            }
+            let glyph_count: u64 = if byte == 'Z' { HEAVY_TAIL_GLYPHS } else { 1 }
+            for glyph_index in 0..glyph_count {
+                let advance: i32 = if glyph_index == 0 { 500 } else { 0 }
+                let glyph_flags: std.Flags8<shape.Glyph.Flag> = if glyph_index == 0 {
+                    flags
+                } else {
+                    std.Flags8.empty()
+                }
+                out.glyphs.push(shape.Glyph {
+                    id: font.GlyphId.from_u16(byte.to_u16()),
+                    cluster: offset,
+                    x_advance: advance,
+                    y_advance: 0,
+                    x_offset: 0,
+                    y_offset: 0,
+                    flags: glyph_flags,
+                })
+            }
+        }
+        out.units_per_em = .Some(TEST_UNITS_PER_EM)
+    }
+}
+
 /// Stateless shaper returning advances `4` for `'A'`/`'B'` and `-1` for `'C'`, marking `'B'`
 /// `UnsafeToBreak`, and failing on any slice starting at byte 1 or later.
 priv layer FailOnSuffixShaper: shape.Shaper {
@@ -3046,5 +3138,113 @@ test "Balanced preserves line count and zero overflow on non-monotone band inden
         assert line_width(layout, 0) == 7
         assert line_width(layout, 1) == 1
         assert line_width(layout, 2) == 1
+    }
+}
+
+test "layout_into splices a safe suffix inside an already-reshaped tail without reshaping it" {
+    let text: [u8] = "ABCD"
+    provide { TailSpliceShaper } {
+        let scratch = Scratch.new()
+        let shaped = ShapedParagraph.new()
+        let layout = Layout.new()
+        shape_plain(text, Unit.from_raw(1000), mut scratch, mut shaped)?
+        let counts = std.sync.Shared.new_mutex(ShapeByteCount {})
+        let outcome = provide { CountingShaper(counts) } {
+            try layout_into(
+                shaped, Layout.Options { max_width: Unit.from_raw(5) },
+                [], mut scratch, mut layout,
+            )
+        }
+        let shaped_bytes = read_shaped_bytes(counts)
+        std.sync.Shared.release_mutex(move counts)
+        assert outcome is .Ok
+        assert layout.status() is .Complete
+        assert !layout.is_truncated()
+        assert layout.line_count() == 3
+        assert line_bounds(layout, 0) == (0, 1)
+        assert line_bounds(layout, 1) == (1, 2)
+        assert line_bounds(layout, 2) == (2, 4)
+        assert line_width(layout, 0) == 4
+        assert line_width(layout, 1) == 4
+        assert line_width(layout, 2) == 5
+        let glyphs = layout.glyphs()
+        assert glyphs.len() == 4
+        assert glyphs[2].id == font.GlyphId.from_u16(text[2].to_u16())
+        assert glyphs[3].id == font.GlyphId.from_u16(text[3].to_u16())
+        assert glyphs[3].x_advance == Unit.from_raw(3)
+        // "AB" lookahead probe (2) + "A" (1) + "BCD" (3) + "B" (1) + "C" (1); "D" is retained.
+        assert shaped_bytes == 8
+    }
+}
+
+test "layout_into charges retained-tail glyph copies against the per-pass reshape work budget" {
+    let scratch = Scratch.new()
+    let sentinel = Layout.new()
+    provide { shape.Shaper.Fixed(500, 1000) } {
+        let base = ShapedParagraph.new()
+        let ok_text: [u8] = "keep"
+        shape_plain(ok_text, Unit.from_raw(1000), mut scratch, mut base)?
+        let _ = break_into(
+            base, Layout.Options { max_width: Unit.from_raw(5000) }, [], mut scratch, mut sentinel,
+        )
+    }
+    let pair_text: [u8] = "AV"
+    let text: Vec<u8> = Vec.new()
+    text.push('X')
+    for _ in 0..10 {
+        text.push_bytes(pair_text)
+    }
+    text.push('Z')
+    // 22 bytes give a 396-unit pass budget: shaped bytes plus retained atoms alone stay under 396,
+    // so only charging the 200-glyph 'Z' cluster stops repeated retained-tail copies on the 2nd AV.
+    provide { HeavyTailClusterShaper } {
+        let shaped = ShapedParagraph.new()
+        shape_plain(text.view_of(), Unit.from_raw(1000), mut scratch, mut shaped)?
+        let counts = std.sync.Shared.new_mutex(ShapeByteCount {})
+        let outcome = provide { CountingShaper(counts) } {
+            try layout_into(
+                shaped, Layout.Options { max_width: Unit.from_raw(500) },
+                [], mut scratch, mut sentinel,
+            )
+        }
+        let shaped_bytes = read_shaped_bytes(counts)
+        std.sync.Shared.release_mutex(move counts)
+        assert outcome is .Err(.LimitExceeded)
+        assert shaped_bytes == 30
+        assert sentinel.line_count() == 1
+        assert sentinel.width() == Unit.from_raw(2000)
+        assert sentinel.status() is .Complete
+    }
+}
+
+test "Balanced exits after one probe below max_width when the pure hint equals max_width" {
+    let bytes = build_kern_font(KernFontSpec {
+        advance_x: 500, advance_a: 500, advance_v: 500, kern_av: -80,
+    })
+    let store = font.Store.new()
+    let face = store.insert(move bytes)?
+    let text: [u8] = "XAV"
+    let options = Layout.Options { max_width: Unit.from_raw(920), policy: .Balanced }
+    provide { shape.Shaper.Pure(move store) } {
+        let scratch = Scratch.new()
+        let shaped = ShapedParagraph.new()
+        let layout = Layout.new()
+        shape_with_style(text, Style { face, size: Unit.from_raw(1000) }, mut scratch, mut shaped)?
+        let counts = std.sync.Shared.new_mutex(ShapeByteCount {})
+        let outcome = provide { CountingShaper(counts) } {
+            try layout_into(shaped, options, [], mut scratch, mut layout)
+        }
+        let shaped_bytes = read_shaped_bytes(counts)
+        std.sync.Shared.release_mutex(move counts)
+        assert outcome is .Ok
+        assert layout.status() is .Complete
+        assert !layout.is_truncated()
+        assert layout.line_count() == 2
+        assert line_bounds(layout, 0) == (0, 1)
+        assert line_bounds(layout, 1) == (1, 3)
+        assert line_width(layout, 0) == 500
+        assert line_width(layout, 1) == 920
+        // Baseline at 920 probes "XA" (2); single probe at 919 tries "XA" (2) and "A" (1).
+        assert shaped_bytes == 5
     }
 }

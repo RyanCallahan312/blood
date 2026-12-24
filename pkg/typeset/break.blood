@@ -1186,7 +1186,11 @@ priv fn update_split_suffix(
             shape_slice_into_buffer(
                 shaped, right_spec, mut budget, mut shape_buffer, mut trial_left,
             )?
-            charge_reshape_work(mut budget, tail_end - splice_index)?
+            let retained_atoms = tail_end - splice_index
+            let retained_glyphs = (
+                tail.atoms[tail_end - 1].glyph_end - tail.atoms[splice_index].glyph_start
+            ).to_u64()
+            charge_reshape_work(mut budget, retained_atoms.saturating_add(retained_glyphs))?
             copy_atoms_into(tail.glyphs, tail.atoms, splice_index, tail_end, mut trial_left)?
             std.mem.swap(mut tail, mut trial_left)
         }
@@ -1332,8 +1336,8 @@ priv fn commit_reshaped_line_into(
 }
 
 /// Breaks one non-empty hard-break segment greedily at `target_max_width` with exact edge
-/// reshaping, appending at most `max_segment_lines` lines to `out` and measuring overflow against
-/// `original_max_width` and `bands`.
+/// reshaping, appending at most `max_segment_lines` (`> 0`) lines to `out` and measuring overflow
+/// against `original_max_width` and `bands`.
 priv fn reshape_segment_greedy_into(
     shaped: ShapedParagraph,
     segment: HardSegment,
@@ -1361,10 +1365,7 @@ priv fn reshape_segment_greedy_into(
     let piece_cursor = segment.piece_start.to_u64()
     let piece_end = segment.piece_end.to_u64()
     let fit = SegmentFit { lines: 0, overflow_count: 0, max_overflow: 0 }
-    while tail.atoms.len() > cursor.tail_cursor || cursor.source_cursor < cursor.source_end {
-        if fit.lines >= max_segment_lines {
-            return SegmentOutcome { fit, dropped: true }
-        }
+    loop {
         while piece_cursor < piece_end
             && piece_atom_end(shaped.pieces[piece_cursor]) <= cursor.source_cursor
         {
@@ -1393,7 +1394,6 @@ priv fn reshape_segment_greedy_into(
             return SegmentOutcome { fit, dropped: true }
         }
     }
-    SegmentOutcome { fit, dropped: false }
 }
 
 priv fn append_segment_plan_into(
@@ -1467,10 +1467,10 @@ priv fn reshape_segment_balanced_into(
         clear_segment_plan(mut best)
         let low: i64 = 0
         let high = max_width
-        let probe_hint: ProbeHint = if pure.width >= low && pure.width < high {
+        let probe_hint: ProbeHint = if pure.width < high {
             .Hint(pure.width)
         } else {
-            .Bisect
+            .BelowHint
         }
         for _ in 0..MAX_RESHAPE_PASSES.to_u64() {
             if low >= high { break }
@@ -1648,24 +1648,28 @@ priv fn run_layout_loop(
 /// `UnsafeToBreak` nor `UnsafeToConcat` (or the end of the run).
 ///
 /// Safe-splice `shape.Shaper` contract: grapheme boundaries carrying neither `UnsafeToBreak` nor
-/// `UnsafeToConcat` are treated as independent splice points. `shape.Shaper.Pure` satisfies this
-/// via `PairPos` (including flagging the third glyph when `valueFormat2 != 0` skips the second) and
-/// legacy `kern`; custom contextual shapers must mark boundaries whose shaping can change after an
-/// earlier split with `UnsafeToBreak` or `UnsafeToConcat`.
+/// `UnsafeToConcat` are treated as independent splice points for glyph selection, positioning, and
+/// break correctness. `shape.Shaper.Pure` satisfies this via `PairPos` (including flagging the
+/// third glyph when `valueFormat2 != 0` skips the second) and legacy `kern`; custom contextual
+/// shapers must mark boundaries whose shaping can change after an earlier split with
+/// `UnsafeToBreak` or `UnsafeToConcat`. Emitted `Layout.Glyph.flags` reflects the original or
+/// reshaped slices and can differ from conservative whole-line shaping flags (for example, a
+/// `PairPos` `valueFormat2 != 0` skip flag that would cross a splice boundary).
 ///
 /// Under `Balanced`, each segment first checks for known fallback (`max_width <= 0` or an original
 /// negative-advance atom) and runs the pure full-range binary search for a hint (no global-minimum
 /// guarantee under varying `LineBand` indents). Segments whose pure baseline and chosen target have
 /// no `UnsafeToBreak` edges or lookahead probes skip reshaping. Remaining segments compute the
 /// exact reshaped `Greedy` baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape probes
-/// (probing the pure hint first, then `hint - 1` when accepted so tight hints exit early), falling
+/// (probing the pure hint first when below `max_width`, then `hint - 1` once accepted, or starting
+/// at `max_width - 1` when the hint equals `max_width`, so tight hints exit early), falling
 /// back to the exact `Greedy` baseline if reshaping the baseline or any probed candidate produces a
 /// negative-advance atom. `Greedy` (and `Balanced` on known-fallback or pure-safe segments) skips
 /// suffix reshaping when `max_lines` stops emission; genuinely balanced segments that require
 /// reshaping may reshape beyond `max_lines` to evaluate the whole segment.
 ///
 /// Guarantees `out.status() == .Complete` on return. Enforces a checked reshape work budget
-/// (counting shaped bytes plus retained-tail atom copies) of
+/// (counting shaped bytes plus retained-tail atom and glyph copies) of
 /// `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` per greedy reshape pass and
 /// `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` per `layout_into` call. Fails with `Error.LimitExceeded`
 /// if a single line backs off more than `MAX_RESHAPE_PASSES` times, if either work bound is

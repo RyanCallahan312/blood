@@ -130,21 +130,27 @@ scroll_y = scroll_y.saturating_add(delta)
   grapheme-starting atom carrying neither `UnsafeToBreak` nor `UnsafeToConcat` (or the end of the
   run) is reshaped for subsequent lines, exposing any newly unsafe boundaries while leaving unbroken
   edges intact with original kerning. Boundaries with neither `UnsafeToBreak` nor `UnsafeToConcat`
-  are treated as independent splice points: `shape.Shaper.Pure` satisfies this via `PairPos`
-  (including flagging the third glyph when `valueFormat2 != 0` skips the second) and legacy `kern`,
-  and custom contextual shapers must mark boundaries whose shaping can change after an earlier split
-  with `UnsafeToBreak` or `UnsafeToConcat`. If a reshaped left slice overflows, the line backs off
+  are treated as independent splice points for glyph selection, positioning, and break correctness:
+  `shape.Shaper.Pure` satisfies this via `PairPos` (including flagging the third glyph when
+  `valueFormat2 != 0` skips the second) and legacy `kern`, and custom contextual shapers must mark
+  boundaries whose shaping can change after an earlier split with `UnsafeToBreak` or
+  `UnsafeToConcat`. Emitted `Layout.Glyph.flags` reflects the original or reshaped slices and can
+  differ from conservative whole-line shaping flags (for example, when a `PairPos`
+  `valueFormat2 != 0` skip flag would cross a splice boundary). If a reshaped left slice overflows,
+  the line backs off
   to the best earlier legal break (preferring soft breaks, else the last grapheme-aligned break) on
   the unsplit remainder, failing `Error.LimitExceeded` after more than `MAX_RESHAPE_PASSES` backoffs
   on one line. Each greedy reshape pass is also bounded to
   `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` work units and each `layout_into` call to
   `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` work units (counting shaped bytes plus retained-tail atom
-  copies), failing `Error.LimitExceeded` with `out` untouched if exceeded. Under `Balanced`,
+  and glyph copies), failing `Error.LimitExceeded` with `out` untouched if exceeded. Under
+  `Balanced`,
   known-fallback segments (`max_width <= 0` or an original negative-advance atom) dispatch straight
   to exact `Greedy`, and segments whose pure baseline and chosen target have no `UnsafeToBreak`
   edges or lookahead probes skip reshaping. Remaining segments compute the exact reshaped `Greedy`
   baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes (probing the pure
-  hint first, then `hint - 1` when accepted so tight hints exit early), accepting a candidate only
+  hint first when below `max_width`, then `hint - 1` once accepted, or starting at `max_width - 1`
+  when the hint equals `max_width`, so tight hints exit early), accepting a candidate only
   when it keeps the exact line count and does not worsen overflow against the original `max_width`
   and `bands`, and falling back to the exact `Greedy` baseline if reshaping the baseline or a probed
   candidate produces a negative-advance atom. `Greedy` (and `Balanced` on known-fallback or

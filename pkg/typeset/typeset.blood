@@ -20,8 +20,8 @@ pub const MAX_INLINE_BOXES: u32 = 65_536
 /// `Error.LimitExceeded`, and maximum exact-reshape `Balanced` target-width probes per segment.
 ///
 /// Also derives `layout_into`'s checked reshape work bounds (counting shaped bytes plus
-/// retained-tail atom copies): `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` per greedy reshape
-/// pass and `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` total per `layout_into` call.
+/// retained-tail atom and glyph copies): `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` per greedy
+/// reshape pass and `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` total per `layout_into` call.
 pub const MAX_RESHAPE_PASSES: u32 = 8
 /// Maximum paragraphs accepted by `Galley.from_text_lines`.
 pub const MAX_PARAGRAPHS: u32 = 1_048_576
@@ -181,8 +181,9 @@ pub enum BreakPolicy {
     /// `break_into` (and hint selection) runs a pure full-range binary search; `layout_into` skips
     /// reshaping for segments whose pure baseline and chosen target have no `UnsafeToBreak` edges
     /// or lookahead probes, and otherwise runs at most `MAX_RESHAPE_PASSES` exact-reshape probes
-    /// (trying the pure hint first, then `hint - 1` when accepted so tight hints exit early). Falls
-    /// back to exact `Greedy` when `max_width <= 0`, when the original segment has a
+    /// (trying the pure hint first when below `max_width`, then `hint - 1` once accepted, or
+    /// starting at `max_width - 1` when the hint equals `max_width`, so tight hints exit early).
+    /// Falls back to exact `Greedy` when `max_width <= 0`, when the original segment has a
     /// negative-advance atom, or when exact reshaping of the baseline or a probed candidate
     /// produces a negative-advance atom. Otherwise the target width is chosen over the whole
     /// hard-break segment even when `max_lines` truncates it.
@@ -412,7 +413,9 @@ pub struct Layout.Line {
 /// `x` includes the scaled horizontal glyph offset; `y` equals
 /// `line.baseline - baseline_shift - scaled_y_offset`. `x_advance` is the scaled advance, with any
 /// cluster `letter_spacing` and `word_spacing` added to the cluster's final glyph (and `Unit.ZERO`
-/// for `U+200B`).
+/// for `U+200B`). `flags` reflects the original or reshaped slice that produced the glyph, so after
+/// `layout_into` splices at a safe boundary it can differ from conservative whole-line shaping
+/// flags even though glyph IDs, positions, and breaks match.
 @derive(Copy, Eq, Show)
 pub struct Layout.Glyph {
     pub id: font.GlyphId,

@@ -341,11 +341,7 @@ priv fn prep_process_fn(
             }
             match op_ref {
                 .TypeSize { dst, ty, query } => {
-                    let layout = compiler.type_layout(m, mut memo, ty) ?? fail PrepFault.InvalidLayout(ty)
-                    let bits = match query {
-                        .Size => layout.size,
-                        .Align => layout.align,
-                    }
+                    let bits = compiler.layout_query(m, mut memo, ty, query) ?? fail .InvalidLayout(ty)
                     out.blocks[bi].insts[ii].op = compiler.BirOp.Const {
                         dst,
                         value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits },

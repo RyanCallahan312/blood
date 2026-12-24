@@ -363,3 +363,13 @@ pub fn Predicate.to_condition(p: Predicate, meta: FileMetaData) -> Condition fai
     }
     .Compare { column: p.col_index, op: p.op, value: move value }
 }
+
+/// Whether statistics prove that a column chunk holds only nulls. For a shredded variant, conditions on
+/// a `typed_value` column may only skip rows when this holds for the `value` column beside it, because
+/// that's where values of other types go.
+pub fn is_all_null(meta: FileMetaData, row_group: u64, column: u64) -> bool fails { Error } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(m) = c[0].meta_data else { return false }
+    let .Some(st) = m.statistics else { return false }
+    st.null_count == .Some(m.num_values)
+}

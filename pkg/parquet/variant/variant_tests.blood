@@ -1,0 +1,226 @@
+namespace parquet
+
+priv const VARIANT_DATA: str = "pkg/parquet/testdata/"
+
+/// Split a file that holds metadata followed by a value.
+priv fn split_variant(b: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let size: u64 = (b[0] >> 6).to_u64() + 1
+    let count: u64 = small_uint(b, 1, size)
+    let end: u64 = 1 + size * (count + 2) + small_uint(b, 1 + size * (count + 1), size)
+    (owned_bytes(b[0..end]), owned_bytes(b[end..b.len]))
+}
+
+priv fn variants_of(file: [u8]) -> Vec<Option<Variant>> fails { Error } {
+    let meta = read_metadata(file, Limits.default())?
+    let out: Vec<Option<Variant>> = []
+    for g in 0..meta.row_groups.len() {
+        let t = read_table(file, meta, g, [], ReadOptions {})?
+        for a in t.columns {
+            if t.tree.nodes[a.node].logical_type is .Some(.Variant(_)) || t.tree.nodes[a.node].name == "var" {
+                for v in read_variants(t.tree, a)? { out.push(v.clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "shredded variants from parquet-testing come back whole" {
+    provide { std.sys.SystemFs } {
+        let checked: u64 = 0
+        let wrong: Vec<str> = []
+        for k in 1..139u64 {
+            // The collection has no case 3.
+            if k == 3 { continue }
+            // The specification lets readers refuse these files, or read them as the collection documents.
+            let invalid: bool = k == 41 || k == 43 || k == 84 || k == 125 || k == 131 || k == 132 || k == 138
+            let name = "${VARIANT_DATA}shredded_variant/case-${if k < 10 { "00" } else if k < 100 { "0" } else { "" }}${k}${if invalid { "-INVALID" } else { "" }}"
+            let file = std.sys.Fs.read("${name}.parquet")?
+            let got = try variants_of(file)
+            if k == 40 || k == 42 || k == 87 || k == 127 || k == 128 || k == 137 {
+                if got.is_ok() { wrong.push("${k} should fail") }
+                continue
+            }
+            if got is .Err(e) { wrong.push("${k} ${e}") }
+            let .Ok(rows) = got else { continue }
+            for i in 0..rows.len() {
+                let .Some(v) = rows[i] else { continue }
+                let stored = try std.sys.Fs.read("${name}_row-${i}.variant.bin")
+                if stored is .Err(_) { wrong.push("${k} row ${i} no file: ${v}") }
+                let .Ok(bin) = stored else { continue }
+                let (metadata, value) = split_variant(bin)
+                let expected = Variant.decode(metadata, value)?
+                if v == expected { checked += 1 } else { wrong.push("${k}: ${v} != ${expected}") }
+            }
+        }
+        assert "${wrong}" == "[]"
+        assert checked == 137
+    }
+}
+
+test "malformed variants are refused" {
+    provide { std.sys.SystemFs } {
+        let accepted: Vec<str> = []
+        for name in [
+            "duplicate_field_offsets", "field_id_out_of_range", "int_overflow_in_bounds_check", "malformed_child_inside_well_formed_parent",
+            "negative_dictionary_size", "out_of_range_child_offset", "out_of_range_dictionary_size", "out_of_range_element_count",
+            "over_deep_nested_children", "oversized_primitive_size", "short_string_length_exceeds_buffer", "truncated_primitive_size",
+            "unknown_primitive_type", "variant_version_2_header",
+        ] {
+            let file = std.sys.Fs.read("${VARIANT_DATA}bad/variants/${name}.parquet")?
+            let meta = read_metadata(file, Limits.default())?
+            // These files hold the two parts as plain columns.
+            let metadata = read_column(file, meta, 0, 0, ReadOptions {})?
+            let value = read_column(file, meta, 0, 1, ReadOptions {})?
+            match try Variant.decode(metadata.values.bytes_at(0), value.values.bytes_at(0)) {
+                .Ok(_) => accepted.push(name.clone()),
+                .Err(e) => if !(e is .InvalidVariant(_)) { accepted.push("${name} ${e}") },
+            }
+        }
+        assert "${accepted}" == "[]"
+    }
+}
+
+priv fn official(name: str) -> Variant needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let metadata = std.sys.Fs.read("${VARIANT_DATA}variant/${name}.metadata")?
+    let value = std.sys.Fs.read("${VARIANT_DATA}variant/${name}.value")?
+    let v = Variant.decode(metadata, value)?
+    let (m, b) = v.encode()?
+    assert Variant.decode(m, b)? == v
+    v
+}
+
+test "official values decode as documented" {
+    provide { std.sys.SystemFs } {
+        assert official("primitive_null")? == .Null
+        assert official("primitive_boolean_true")? == .Bool { value: true }
+        assert official("primitive_boolean_false")? == .Bool { value: false }
+        assert official("primitive_int8")? == .Int8 { value: 42 }
+        assert official("primitive_int16")? == .Int16 { value: 1234 }
+        assert official("primitive_int32")? == .Int32 { value: 123456 }
+        assert official("primitive_int64")? == .Int64 { value: 1234567890123456789 }
+        assert official("primitive_float")? == .Float { value: 1234567940.0 }
+        assert official("primitive_double")? == .Double { value: 1234567890.1234 }
+        assert official("primitive_decimal4")? == .Decimal { unscaled: wide_int(1234), scale: 2, width: 4 }
+        assert official("primitive_decimal8")? == .Decimal { unscaled: wide_int(1234567890), scale: 2, width: 8 }
+        assert official("primitive_decimal16")? == .Decimal { unscaled: wide_int(1234567891234567890), scale: 2, width: 16 }
+        assert official("primitive_date")? == .Date { days: 20194 }
+        assert official("primitive_time")? == .Time { micros: 45234123456 }
+        assert official("primitive_timestamp")? == .Timestamp { value: 1744821296780000, utc: true, unit: .Micros }
+        assert official("primitive_timestampntz")? == .Timestamp { value: 1744806896780000, utc: false, unit: .Micros }
+        assert official("primitive_timestamp_nanos")? == .Timestamp { value: 1730982834123456789, utc: true, unit: .Nanos }
+        assert official("primitive_timestampntz_nanos")? == .Timestamp { value: 1730982834123456789, utc: false, unit: .Nanos }
+        assert official("primitive_uuid")? == .Uuid { bytes: std.text.from_hex("f24f9b6481fa49d1b74e8c09a6e31c56")? }
+        assert official("primitive_binary")? == .Binary { bytes: std.text.from_hex("031337deadbeefcafe")? }
+        assert official("short_string")? == .String { text: "Less than 64 bytes (\u{2764}\u{fe0f} with utf8)" }
+        let .String { text } = official("primitive_string")? else { fail Error.InvalidPage }
+        assert text.starts_with("This string is longer than 64 bytes")
+        assert official("array_empty")? == .Array { items: [] }
+        assert official("object_empty")? == .Object { fields: [] }
+        assert official("array_primitive")? == .Array { items: [.Int8 { value: 2 }, .Int8 { value: 1 }, .Int8 { value: 5 }, .Int8 { value: 9 }] }
+        let nested = official("object_nested")?
+        let .Some(seen) = nested.field("observation") else { fail Error.InvalidPage }
+        assert seen.field("location") == .Some(.String { text: "In the Volcano" })
+        let .Array { items } = official("array_nested")? else { fail Error.InvalidPage }
+        assert items.len() == 3 && items[1] == .Null
+        let wide = official("object_wide_field_ids")?
+        assert wide.field("f259") == .Some(.Int8 { value: 3 })
+        let long = official("object_wide_offsets")?
+        assert long.field("id") == .Some(.Int8 { value: 1 })
+        let _ = official("object_primitive")?
+        let .String { text: stored } = official("long_string")? else { fail Error.InvalidPage }
+        assert stored.len() > 64
+    }
+}
+
+priv fn object(fields: Vec<(str, Variant)>) -> Variant {
+    .Object { fields: [VariantField { name: f.0.clone(), value: f.1.clone() } for f in fields] }
+}
+
+priv fn string(s: str) -> Variant { .String { text: s.clone() } }
+
+/// Values of every type, and objects and lists that fit a shredded schema fully, partly or not at all.
+priv fn sample_variants() -> Vec<Option<Variant>> {
+    let big = I128 { hi: -5, lo: 77 }
+    [
+        .None, .Some(.Null), .Some(.Bool { value: true }), .Some(.Bool { value: false }), .Some(.Int8 { value: -128 }), .Some(.Int16 { value: -300 }),
+        .Some(.Int32 { value: std.i32.MIN }), .Some(.Int64 { value: std.i64.MIN }), .Some(.Float { value: -0.0 }), .Some(.Double { value: 1.5e300 }),
+        .Some(.Decimal { unscaled: wide_int(-12345), scale: 2, width: 4 }), .Some(.Decimal { unscaled: wide_int(-1234567890123), scale: 2, width: 8 }),
+        .Some(.Decimal { unscaled: big, scale: 2, width: 16 }), .Some(.Decimal { unscaled: wide_int(5), scale: 3, width: 4 }),
+        .Some(.Date { days: -1 }), .Some(.Time { micros: 5 }), .Some(.Timestamp { value: -7, utc: true, unit: .Micros }),
+        .Some(.Timestamp { value: 7, utc: false, unit: .Nanos }), .Some(.Binary { bytes: [0, 255] }), .Some(string("")), .Some(string("short")),
+        .Some(.String { text: "x".repeat(70) }), .Some(.Uuid { bytes: Vec.filled(16, 9) }), .Some(.Array { items: [] }),
+        .Some(.Array { items: [string("a"), .Null, .Int32 { value: 4 }, .Array { items: [string("deep")] }] }),
+        .Some(object([])), .Some(object([("a", .Int32 { value: 1 }), ("b", string("two"))])),
+        .Some(object([("a", string("not a number")), ("tags", .Array { items: [string("x"), string("y")] }), ("zed", .Null)])),
+        .Some(object([("a", .Null), ("b", object([("inner", .Int64 { value: 3 })])), ("tags", .Null)])),
+        .Some(object([("tags", .Array { items: [object([("a", .Int32 { value: 2 })]), string("z")] })])),
+    ]
+}
+
+test "variants round-trip through every shredded schema" {
+    let shapes: Vec<Vec<SchemaElement>> = [
+        [],
+        [SchemaElement.column("", .Optional, .Boolean)], [SchemaElement.column("", .Optional, .Int32)], [SchemaElement.column("", .Optional, .Int64)],
+        [SchemaElement.column("", .Optional, .Int32).with_logical(.Integer { bit_width: 8, signed: true })],
+        [SchemaElement.column("", .Optional, .Int32).with_logical(.Integer { bit_width: 16, signed: true })],
+        [SchemaElement.column("", .Optional, .Float)], [SchemaElement.column("", .Optional, .Double)],
+        [SchemaElement.column("", .Optional, .Int32).with_logical(.Decimal { precision: 9, scale: 2 })],
+        [SchemaElement.column("", .Optional, .Int64).with_logical(.Decimal { precision: 18, scale: 2 })],
+        [SchemaElement.column("", .Optional, .FixedLenByteArray).with_length(16).with_logical(.Decimal { precision: 38, scale: 2 })],
+        [SchemaElement.column("", .Optional, .ByteArray).with_logical(.Decimal { precision: 38, scale: 2 })],
+        [SchemaElement.column("", .Optional, .Int32).with_logical(.Date)],
+        [SchemaElement.column("", .Optional, .Int64).with_logical(.Time { utc: false, unit: .Micros })],
+        [SchemaElement.column("", .Optional, .Int64).with_logical(.Timestamp { utc: true, unit: .Micros })],
+        [SchemaElement.column("", .Optional, .Int64).with_logical(.Timestamp { utc: false, unit: .Nanos })],
+        [SchemaElement.column("", .Optional, .ByteArray)], [SchemaElement.column("", .Optional, .ByteArray).with_logical(.String)],
+        [SchemaElement.column("", .Optional, .FixedLenByteArray).with_length(16).with_logical(.Uuid)],
+        schema_list("", true, shredded_field("element", [SchemaElement.column("", .Optional, .ByteArray).with_logical(.String)])),
+        schema_struct("", true, [
+            shredded_field("a", [SchemaElement.column("", .Optional, .Int32)]),
+            shredded_field("b", []),
+            shredded_field("tags", schema_list("", true, shredded_field("element", [SchemaElement.column("", .Optional, .ByteArray).with_logical(.String)]))),
+        ]),
+    ]
+    let rows = sample_variants()
+    let all_binary: u64 = 0
+    for k in 0..shapes.len() {
+        let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+        schema.append_move(schema_variant("v", true, shapes[k].clone()))
+        let w = FileWriter.new(move schema, WriteOptions {})?
+        w.write_variants("v", rows)?
+        let (file, _) = FileWriter.finish(move w)?
+        let back = variants_of(file)?
+        assert back == rows
+        // Some value has to have reached the typed column.
+        let meta = read_metadata(file, Limits.default())?
+        let stored = read_column(file, meta, 0, 1, ReadOptions {})?.values.len()
+        if k == 0 { all_binary = stored } else { assert stored < all_binary }
+        assert !is_all_null(meta, 0, 1)?
+    }
+}
+
+test "bad variants are refused when writing" {
+    let twice = object([("a", .Null), ("a", .Null)])
+    assert (try twice.encode()) is .Err(.InvalidVariant(_))
+    assert (try (Variant.Uuid { bytes: [1] }).encode()) is .Err(.InvalidVariant(_))
+    assert (try (Variant.Decimal { unscaled: wide_int(1 << 40), scale: 0, width: 4 }).encode()) is .Err(.InvalidVariant(_))
+    assert (try (Variant.Timestamp { value: 0, utc: true, unit: .Millis }).encode()) is .Err(.InvalidVariant(_))
+    let deep: Variant = .Null
+    for _ in 0..600u64 { deep = .Array { items: [move deep] } }
+    assert (try deep.encode()) is .Err(.InvalidVariant(_))
+}
+
+test "altered variants never trap" {
+    let (metadata, value) = object([("a", .Array { items: [string("x"), .Int64 { value: 5 }] }), ("bc", object([("a", .Null)]))]).encode()?
+    let refused: u64 = 0
+    for at in 0..metadata.len() + value.len() {
+        for bits in 1..256u64 {
+            let m = metadata.clone()
+            let v = value.clone()
+            if at < m.len() { m[at] ^= bits.to_u8() } else { v[at - m.len()] ^= bits.to_u8() }
+            if (try Variant.decode(m, v)).is_err() { refused += 1 }
+        }
+    }
+    assert refused > 1000
+    for n in 0..value.len() { assert (try Variant.decode(metadata, value.view_of()[0..n])).is_err() }
+}

@@ -1,0 +1,183 @@
+/// Reading variant columns, with shredded parts put back together.
+namespace parquet
+
+/// Values before each entry of every leaf that holds nulls, by node.
+priv struct VariantReader {
+    priv tree: SchemaTree,
+    priv ranks: Vec<Vec<u64>>,
+}
+
+/// Rows of a variant column. `a` is an array of `tree` whose node carries the `Variant` annotation, as
+/// `read_table` returns it. A null row gives `.None`, which differs from a present `Variant.Null`.
+pub fn read_variants(tree: SchemaTree, a: Array) -> Vec<Option<Variant>> fails { Error } {
+    let n = tree.nodes[a.node]
+    if n.logical_type is .Some(.Variant { version }) && (version ?? 1) != 1 { fail bad_variant("unknown Variant version") }
+    check_shredding(tree, a)?
+    let r = VariantReader { tree: tree.clone(), ranks: [[] for _ in tree.nodes] }
+    collect_ranks(a, mut r.ranks)
+    let .Some(m) = variant_child(tree, a, "metadata") else { fail .InvalidSchema { msg: "a variant needs a metadata column" } }
+    if a.children[m].values is .None { fail .InvalidSchema { msg: "a variant's metadata has to be a column" } }
+    let out: Vec<Option<Variant>> = []
+    let names: Vec<str> = []
+    let known: Vec<u8> = []
+    for i in 0..a.len {
+        if !a.is_valid(i) {
+            out.push(.None)
+            continue
+        }
+        let bytes = variant_bytes(r, a.children[m], i)?
+        // Rows often share one dictionary.
+        if known != bytes {
+            names = decode_variant_names(bytes)?
+            known = move bytes
+        }
+        let v = construct_variant(r, a, i, names, 0)?
+        out.push(.Some(if move v is .Some(x) { move x } else { .Null }))
+    }
+    out
+}
+
+/// Whether shredding allows a `typed_value` column of this type.
+priv fn may_shred(pt: PhysicalType, width: u64, logical: Option<LogicalType>) -> bool {
+    match logical {
+        .None => pt != .Int96 && pt != .FixedLenByteArray,
+        .Some(.String) => pt == .ByteArray,
+        .Some(.Uuid) => pt == .FixedLenByteArray && width == 16,
+        .Some(.Date) => pt == .Int32,
+        .Some(.Integer { bit_width, signed: true }) => if bit_width == 64 { pt == .Int64 } else { pt == .Int32 },
+        .Some(.Decimal { .. }) => pt == .Int32 || pt == .Int64 || pt == .ByteArray || pt == .FixedLenByteArray,
+        .Some(.Time { utc: false, unit: .Micros }) => pt == .Int64,
+        .Some(.Timestamp { unit, .. }) => pt == .Int64 && unit != .Millis,
+        _ => false,
+    }
+}
+
+/// Fail when a `typed_value` column under `a` has a type that shredding doesn't allow.
+priv fn check_shredding(tree: SchemaTree, a: Array) fails { Error } {
+    let n = tree.nodes[a.node]
+    if n.name == "typed_value" {
+        let ok: bool = !(n.kind is .Map)
+        if a.values is .Some(v) { ok = may_shred(v.phys_type, v.width, n.logical_type) }
+        if !ok { fail .UnsupportedSchema { msg: "a variant can't be shredded into a column of this type" } }
+    }
+    for c in a.children { check_shredding(tree, c)? }
+}
+
+/// Position of a child by its field name.
+priv fn variant_child(tree: SchemaTree, a: Array, name: str) -> Option<u64> {
+    for k in 0..a.children.len() {
+        if tree.nodes[a.children[k].node].name == name { return .Some(k) }
+    }
+    .None
+}
+
+/// Index of entry `i` among a leaf's values.
+priv fn value_index(r: VariantReader, a: Array, i: u64) -> u64 {
+    if a.validity.is_empty() { i } else { r.ranks[a.node][i] }
+}
+
+priv fn variant_bytes(r: VariantReader, a: Array, i: u64) -> Vec<u8> fails { Error } {
+    let .Some(v) = a.values else { fail .InvalidSchema { msg: "a variant's value has to be a column" } }
+    if v.phys_type != .ByteArray { fail .InvalidSchema { msg: "a variant's metadata and value have to be byte arrays" } }
+    if !a.is_valid(i) { fail bad_variant("the metadata is missing") }
+    owned_bytes(v.bytes_at(value_index(r, a, i)))
+}
+
+/// Value of entry `i` of a group with `value` and `typed_value` fields, or `.None` when both are null.
+priv fn construct_variant(r: VariantReader, a: Array, i: u64, names: [str], depth: u64) -> Option<Variant> fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad_variant("a value is nested too deeply") }
+    let rest: Option<Variant> = .None
+    if variant_child(r.tree, a, "value") is .Some(k) && a.children[k].is_valid(i) {
+        rest = .Some(decode_whole_variant(names, variant_bytes(r, a.children[k], i)?)?)
+    }
+    let .Some(t) = variant_child(r.tree, a, "typed_value") else { return rest }
+    let typed = a.children[t]
+    if !typed.is_valid(i) { return rest }
+    match r.tree.nodes[typed.node].kind {
+        .Leaf(_) => {
+            if rest.is_some() { fail bad_variant("both value and typed_value are present") }
+            .Some(typed_variant(r, typed, i)?)
+        },
+        .List => {
+            if rest.is_some() { fail bad_variant("both value and typed_value are present") }
+            let items: Vec<Variant> = []
+            for j in typed.offsets[i]..typed.offsets[i + 1] {
+                let v = construct_variant(r, typed.children[0], j, names, depth + 1)?
+                items.push(if move v is .Some(x) { move x } else { .Null })
+            }
+            .Some(.Array { items: move items })
+        },
+        .Struct => {
+            let fields: Vec<VariantField> = []
+            for child in typed.children {
+                if construct_variant(r, child, i, names, depth + 1)? is .Some(x) {
+                    fields.push(VariantField { name: r.tree.nodes[child.node].name.clone(), value: x.clone() })
+                }
+            }
+            if rest is .Some(v) {
+                let .Object { fields: others } = v else { fail bad_variant("a shredded object has a value that isn't an object") }
+                for f in others {
+                    // A field that has its own columns shouldn't be here, and those columns win.
+                    let shredded: bool = false
+                    for child in typed.children { shredded = shredded || r.tree.nodes[child.node].name == f.name }
+                    if !shredded { fields.push(f.clone()) }
+                }
+            }
+            sort_variant_fields(mut fields)?
+            .Some(.Object { fields: move fields })
+        },
+        .Map => fail .UnsupportedSchema { msg: "a variant can't be shredded as a map" },
+    }
+}
+
+/// Variant for a present value of a `typed_value` column.
+priv fn typed_variant(r: VariantReader, a: Array, i: u64) -> Variant fails { Error } {
+    let .Some(v) = a.values else { fail .InvalidLevels }
+    let at: u64 = value_index(r, a, i)
+    let logical = r.tree.nodes[a.node].logical_type
+    match v.phys_type {
+        .Boolean => if logical is .None { return .Bool { value: v.bools[at] } },
+        .Float => if logical is .None { return .Float { value: v.f32s[at] } },
+        .Double => if logical is .None { return .Double { value: v.f64s[at] } },
+        .Int32 => match logical {
+            .None | .Some(.Integer { bit_width: 32, signed: true }) => return .Int32 { value: v.i32s[at] },
+            .Some(.Integer { bit_width: 8, signed: true }) => return .Int8 { value: std.num.clamp(v.i32s[at], -128, 127).to_i8() },
+            .Some(.Integer { bit_width: 16, signed: true }) => return .Int16 { value: std.num.clamp(v.i32s[at], -32768, 32767).to_i16() },
+            .Some(.Date) => return .Date { days: v.i32s[at] },
+            .Some(.Decimal { scale, .. }) => return .Decimal { unscaled: wide_int(v.i32s[at].to_i64()), scale: scale.to_u8(), width: 4 },
+            _ => {},
+        },
+        .Int64 => match logical {
+            .None | .Some(.Integer { bit_width: 64, signed: true }) => return .Int64 { value: v.i64s[at] },
+            .Some(.Time { utc: false, unit: .Micros }) => return .Time { micros: v.i64s[at] },
+            .Some(.Timestamp { utc, unit: .Micros }) => return .Timestamp { value: v.i64s[at], utc, unit: .Micros },
+            .Some(.Timestamp { utc, unit: .Nanos }) => return .Timestamp { value: v.i64s[at], utc, unit: .Nanos },
+            .Some(.Decimal { scale, .. }) => return .Decimal { unscaled: wide_int(v.i64s[at]), scale: scale.to_u8(), width: 8 },
+            _ => {},
+        },
+        .ByteArray | .FixedLenByteArray => {
+            let b = v.bytes_at(at)
+            match logical {
+                .None => if v.phys_type == .ByteArray { return .Binary { bytes: owned_bytes(b) } },
+                .Some(.String) => return .String { text: variant_text(b)? },
+                .Some(.Uuid) => return .Uuid { bytes: owned_bytes(b) },
+                .Some(.Decimal { scale, .. }) => return .Decimal { unscaled: big_endian_decimal(b)?, scale: scale.to_u8(), width: 16 },
+                _ => {},
+            }
+        },
+        .Int96 => {},
+    }
+    fail .UnsupportedSchema { msg: "a variant can't be shredded as ${v.phys_type} with ${logical}" }
+}
+
+/// Big-endian two's complement number of up to 16 significant bytes.
+priv fn big_endian_decimal(b: [u8]) -> I128 fails { Error } {
+    if b.len == 0 { return I128.zero() }
+    let fill: u8 = if b[0] >= 128 { 255 } else { 0 }
+    let out: [u8; 16] = [fill; 16]
+    for k in 0..b.len {
+        let from_end: u64 = b.len - 1 - k
+        if from_end < 16 { out[from_end] = b[k] } else if b[k] != fill { fail bad_variant("a decimal takes more than 16 bytes") }
+    }
+    I128 { lo: std.bytes.load_u64_le(out, 0), hi: std.bytes.load_i64_le(out, 8) }
+}

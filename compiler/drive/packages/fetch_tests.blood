@@ -7324,6 +7324,182 @@ test "ls-remote ref parser rejects malformed, duplicate, and conflicting refs" {
     }
 }
 
+test "cached Git replacement refs cannot fabricate branch or tag reachability" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "")
+        blood.drive_core.host_setenv("BLOOD_TOOLCHAIN_REPO", "")
+        assert pkg_git_isolated_env(.None).contains("GIT_NO_REPLACE_OBJECTS=1")
+        assert pkg_git_isolated_env(.Some("idx")).contains("GIT_NO_REPLACE_OBJECTS=1")
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-ref-replace")?
+        defer { pf_cleanup(root) }
+        let cache = "$root/cache"
+        let src = "$root/src"
+        let src_url = local_file_url(src)
+        std.sys.Fs.make_dir_all(src)?
+        pf_write("$src/package.blood", "Package { name: \"lib\", version: \"1.0.0\" }\n")
+        pf_write("$src/main.blood", "namespace lib\npub fn v() -> u64 { 1 }\n")
+        let _ = pf_git(["init", "-b", "main", "--", src.clone()])?
+        let _ = pf_git(["-C", src.clone(), "add", "--", "."])?
+        let tree = pf_git(["-C", src.clone(), "write-tree"])?.trim()
+        let a = pf_git(["-C", src.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "a"])?.trim()
+        let _ = pf_git(["-C", src.clone(), "update-ref", "refs/heads/main", a.clone()])?
+        let b = pf_git(["-C", src.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "b"])?.trim()
+        let replacement = pf_git(["-C", src.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", "${a}^{tree}", "-p", b.clone(), "-m", "replace"])?.trim()
+        let _ = pf_git(["-C", src.clone(), "update-ref", "refs/replace/$a", replacement.clone()])?
+        assert a != b
+        assert replacement != b
+        let src_on_ref = pf_git(["-C", src.clone(), "for-each-ref", "--contains=$b", "--format=%(refname)", "--", "refs/heads/", "refs/tags/"])?.trim()
+        assert src_on_ref == ""
+        let replacement_parent = pf_git(["-C", src.clone(), "rev-parse", "${replacement}^1"])?.trim()
+        assert replacement_parent == b
+        let pass_warm = PkgCheckouts {}
+        defer { pkg_checkouts_drop(pass_warm) }
+        let got_b = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), rev: b.clone(), hash: "" }, true, mut pass_warm)?
+        assert got_b.commit == b
+        let got_replace = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), rev: "refs/replace/$a", hash: "" }, true, mut pass_warm)?
+        assert got_replace.commit == replacement
+        let mirror = pkg_git_mirror_dir(cache, src_url)
+        assert pkg_git_local_exact_ref(mirror, "refs/replace/$a") == .Some(replacement.clone())
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert !pkg_git_commit_on_a_ref(cache, src_url, b, true, .Allow)?
+        assert !pkg_git_commit_on_a_ref(cache, src_url, b, false, .Allow)?
+        let locked_b = blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), ref: "refs/heads/main", rev: b.clone(), commit: b.clone(), hash: got_b.hash.clone() }
+        let pass_locked_offline = PkgCheckouts { offline: true }
+        defer { pkg_checkouts_drop(pass_locked_offline) }
+        let locked_b_offline_why = try {
+            let _ = pkg_fetch_in(cache, locked_b, true, mut pass_locked_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert locked_b_offline_why.contains("not on any branch or tag")
+        assert pf_fetch_refused(cache, locked_b, true, "not on any branch or tag")
+        let (locked_b_receipt, _) = pkg_fetch_git_receipt(cache, locked_b)
+        assert !std.sys.Fs.exists(locked_b_receipt)?
+        let _ = pf_git(["-C", src.clone(), "update-ref", "refs/tags/v-real", b.clone()])?
+        let got_b_on_tag = pkg_fetch_one(cache, locked_b, true)?
+        assert got_b_on_tag.commit == b
+        assert std.sys.Fs.exists(locked_b_receipt)?
+    }
+}
+
+test "mirror ref lookup and refresh keep NFC and NFD names distinct" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        for proto in [PkgGitProto.None, PkgGitProto.Https, PkgGitProto.File] {
+            let args = pkg_git_hardened_args_with(["--version"], proto, true)
+            let precompose_false = false
+            let default_ref_files = false
+            let last = args.len() - 1
+            for i in 0..last {
+                if args[i] != "-c" { continue }
+                if args[i + 1] == "core.precomposeunicode=false" { precompose_false = true }
+                if args[i + 1] == "init.defaultRefFormat=files" { default_ref_files = true }
+            }
+            assert precompose_false
+            assert default_ref_files
+        }
+        let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "")
+        blood.drive_core.host_setenv("BLOOD_TOOLCHAIN_REPO", "")
+        let nfc = "refs/tags/caf\u{00e9}"
+        let nfd = "refs/tags/cafe\u{0301}"
+        assert nfc != nfd
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-ref-unicode")?
+        defer { pf_cleanup(root) }
+        let cache = "$root/cache"
+        let cache_official = "$root/cache-official"
+        let source = "$root/source.git"
+        let source_url = local_file_url(source)
+        let work = "$root/work"
+        std.sys.Fs.make_dir_all(work)?
+        pf_write("$work/package.blood", "Package { name: \"core\", version: \"1.0.0\" }\n")
+        pf_write("$work/main.blood", "namespace core\npub fn v() -> u64 { 1 }\n")
+        let _ = pf_git(["init", "-b", "main", "--", work.clone()])?
+        let _ = pf_git(["-C", work.clone(), "add", "--", "."])?
+        let tree = pf_git(["-C", work.clone(), "write-tree"])?.trim()
+        let c1 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c1"])?.trim()
+        let c2 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c2"])?.trim()
+        let c3 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c3"])?.trim()
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/heads/main", c1.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed1", c1.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed2", c2.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed3", c3.clone()])?
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", work.clone(), source.clone()], .File)?
+        pf_cleanup("$source/refs")
+        std.sys.Fs.make_dir_all("$source/refs/heads")?
+        std.sys.Fs.make_dir_all("$source/refs/tags")?
+        let initial_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        initial_refs.push("${c1} refs/heads/main\n")
+        initial_refs.push("${c1} ${nfc}\n")
+        std.sys.Fs.write_atomic("$source/packed-refs", std.bytes.of_str(initial_refs))?
+        assert !pkg_git_has_loose_refs(source)?
+        let mirror = pkg_git_ensure_mirror(cache, source_url, false, .Allow)?
+        assert mirror == pkg_git_mirror_dir(cache, source_url)
+        assert pkg_git_local_exact_ref(mirror, nfc) == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, nfd) is .None
+        let refreshed_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        refreshed_refs.push("${c1} refs/heads/main\n")
+        refreshed_refs.push("${c2} ${nfd}\n")
+        refreshed_refs.push("${c1} ${nfc}\n")
+        std.sys.Fs.write_atomic("$source/packed-refs", std.bytes.of_str(refreshed_refs))?
+        assert !pkg_git_has_loose_refs(source)?
+        assert !pkg_git_commit_on_a_ref(cache, source_url, c3, false, .Allow)?
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert pkg_git_local_exact_ref(mirror, nfc) == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, nfd) == .Some(c2.clone())
+        assert pkg_git_resolve_rev(cache, source_url, nfd, false, .Allow)? == c2
+        assert pkg_git_resolve_rev(cache, source_url, nfc, false, .Allow)? == c1
+
+        blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", source_url)
+        let pass_official_warm = PkgCheckouts {}
+        defer { pkg_checkouts_drop(pass_official_warm) }
+        let got_official_c2 = pkg_fetch_in(cache_official, blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: c2.clone(), hash: "" }, true, mut pass_official_warm)?
+        assert got_official_c2.commit == c2
+        let official_mirror = pkg_git_mirror_dir(cache_official, source_url)
+        let _ = pf_git(["--git-dir", official_mirror.clone(), "config", "core.precomposeunicode", "true"])?
+        pf_cleanup("$official_mirror/refs")
+        std.sys.Fs.make_dir_all("$official_mirror/refs/heads")?
+        std.sys.Fs.make_dir_all("$official_mirror/refs/tags")?
+        let official_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        official_refs.push("${c1} refs/heads/main\n")
+        official_refs.push("${c1} ${nfc}\n")
+        std.sys.Fs.write_atomic("$official_mirror/packed-refs", std.bytes.of_str(official_refs))?
+        std.sys.Fs.write_atomic("$official_mirror/$nfd", std.bytes.of_str("${c2}\n"))?
+        let only_nfc = "refs/tags/only-caf\u{00e9}"
+        let only_nfd = "refs/tags/only-cafe\u{0301}"
+        let dir_nfc = "refs/tags/dir-caf\u{00e9}"
+        let dir_nfd = "refs/tags/dir-cafe\u{0301}"
+        std.sys.Fs.write_atomic("$official_mirror/$only_nfd", std.bytes.of_str("${c2}\n"))?
+        std.sys.Fs.make_dir_all("$official_mirror/$dir_nfd")?
+        std.sys.Fs.write_atomic("$official_mirror/$dir_nfd/sub", std.bytes.of_str("${c2}\n"))?
+        assert pkg_git_local_exact_ref(official_mirror, nfc) == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(official_mirror, nfd) == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(official_mirror, only_nfc) is .None
+        assert pkg_git_local_exact_ref(official_mirror, only_nfd) == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(official_mirror, "$dir_nfc/sub") is .None
+        assert pkg_git_local_exact_ref(official_mirror, "$dir_nfd/sub") == .Some(c2.clone())
+        let official_nfc_wrong = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: only_nfc.clone(), rev: c2.clone(), commit: c2.clone(), hash: got_official_c2.hash.clone() }
+        let pass_official_offline = PkgCheckouts { offline: true }
+        defer { pkg_checkouts_drop(pass_official_offline) }
+        let official_nfc_wrong_why = try {
+            let _ = pkg_fetch_in(cache_official, official_nfc_wrong, true, mut pass_official_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert official_nfc_wrong_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        let (official_nfc_tag_receipt, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, only_nfc, c2)
+        let (official_nfc_ref_receipt, _) = pkg_fetch_git_receipt(cache_official, official_nfc_wrong)
+        assert !std.sys.Fs.exists(official_nfc_tag_receipt)?
+        assert !std.sys.Fs.exists(official_nfc_ref_receipt)?
+    }
+}
+
 test "pkg lock and add enforce test_deps caps ceilings and root Grant caps bounds" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT"])

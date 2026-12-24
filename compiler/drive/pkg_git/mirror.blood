@@ -242,9 +242,9 @@ priv fn pkg_git_local_commit(mirror: str, spec: str) -> Option<str> needs { std.
 }
 
 /// Resolves an exact `refs/...` name in `mirror` by enumerating Git's stored ref name and OID
-/// and requiring a byte-for-byte match (avoiding both `rev-parse` prefix expansion and
-/// case-insensitive filesystem aliasing of loose refs under `show-ref --verify`), then peels it
-/// to a commit.
+/// with `core.precomposeunicode=false` and requiring a byte-for-byte match (avoiding `rev-parse`
+/// prefix expansion, case-insensitive filesystem aliasing of loose refs under `show-ref --verify`,
+/// and macOS NFC precomposition of loose NFD refs), then peels it to a commit.
 priv fn pkg_git_local_exact_ref(mirror: str, full_ref: str) -> Option<str> needs { std.os.Libc } {
     if !full_ref.starts_with("refs/") || !pkg_git_ref_ok(full_ref) { return .None }
     let out = try {

@@ -183,8 +183,9 @@ priv fn pkg_git_env_entry_blocked(entry: str, is_win: bool) -> bool {
 }
 
 /// Build an isolated environment for Git child processes, stripping ambient Git override
-/// variables, disabling system/global config, interactive prompts, and implicit lazy
-/// partial-clone fetches (`GIT_NO_LAZY_FETCH=1`), and optionally pinning `GIT_INDEX_FILE`.
+/// variables, disabling system/global config, interactive prompts, implicit lazy
+/// partial-clone fetches (`GIT_NO_LAZY_FETCH=1`), and replacement objects
+/// (`GIT_NO_REPLACE_OBJECTS=1`), and optionally pinning `GIT_INDEX_FILE`.
 /// Missing blobs on promisor mirrors are fetched explicitly in batches by
 /// `pkg_git_prefetch_missing_blobs`; leaving lazy fetch enabled during `clone` or `fetch` lets
 /// Git spawn recursive `git fetch` subprocesses against shallow sources.
@@ -202,6 +203,7 @@ priv fn pkg_git_isolated_env(index_file: Option<str>) -> Vec<str> {
     out.push("GIT_CONFIG_GLOBAL=$null_dev")
     out.push("GIT_TERMINAL_PROMPT=0")
     out.push("GIT_NO_LAZY_FETCH=1")
+    out.push("GIT_NO_REPLACE_OBJECTS=1")
     if index_file is .Some(idx) { out.push("GIT_INDEX_FILE=$idx") }
     out
 }
@@ -354,6 +356,7 @@ priv fn pkg_git_hardened_args_with(args: Vec<str>, proto: PkgGitProto, reset_cre
         "-c", "core.symlinks=false",
         "-c", "core.autocrlf=false",
         "-c", "core.eol=lf",
+        "-c", "core.precomposeunicode=false",
         "-c", "core.sshCommand=false",
         "-c", "submodule.recurse=false",
         "-c", "credential.interactive=never",
@@ -367,6 +370,7 @@ priv fn pkg_git_hardened_args_with(args: Vec<str>, proto: PkgGitProto, reset_cre
     let tail: Vec<str> = [
         "-c", "clone.defaultRemoteName=origin",
         "-c", "init.templateDir=",
+        "-c", "init.defaultRefFormat=files",
         "-c", "gc.auto=0",
         "-c", "filter.lfs.clean=",
         "-c", "filter.lfs.smudge=",

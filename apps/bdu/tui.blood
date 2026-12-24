@@ -174,7 +174,7 @@ pub fn paint_browser(mut g: terminal.Grid, tree: Tree, st: BrowserState, stats: 
 
     let fy: u64 = g.rows - 1u64
     let painted_del: bool = match st.modal {
-        Modal.None => if st.status.len == 0u64 {
+        .None => if st.status.len() == 0u64 {
             match st.delete_snap {
                 .Some(dsnap) => {
                     paint_delete_footer(mut g, fy, dsnap, st.si, chrome_bg, fg_amber, fg_muted, mut scratch)
@@ -242,10 +242,12 @@ priv fn format_delete_error_status(
     }
     let lbl: str = if errors == 1u64 { "error" } else { "errors" }
     if deleted_items > 0u64 {
-        if errors > 1u64 {
-            "delete failed for '$name' ($errors $lbl, $deleted_items removed, first: $why)"
-        } else {
+        if errors == 0u64 {
+            "delete incomplete for '$name' ($deleted_items removed): $why"
+        } else if errors == 1u64 {
             "delete failed for '$name' (1 error, $deleted_items removed): $why"
+        } else {
+            "delete failed for '$name' ($errors $lbl, $deleted_items removed, first: $why)"
         }
     } else {
         "delete failed for '$name' ($errors $lbl, first: $why)"
@@ -260,6 +262,7 @@ priv fn format_batch_failure(failed: u64, first_failure: str) -> str {
         "$first_failure (+$more more failed)"
     }
 }
+
 priv fn paint_delete_footer(
     mut g: terminal.Grid, row: u64, snap: DeleteSnapshot, si: bool,
     chrome_bg: terminal.Color, fg_amber: terminal.Color, fg_muted: terminal.Color,
@@ -282,7 +285,7 @@ priv fn paint_delete_footer(
         push_delete_counters(mut scratch, snap, milli, si)
         x = terminal.put_str_clipped(mut g, x, row, g.cols - x, scratch_str(scratch), meta_s)
     }
-    if snap.current_path.len > 0u64 && x + 4u64 < g.cols {
+    if snap.current_path.len() > 0u64 && x + 4u64 < g.cols {
         scratch.clear(); scratch.push_str("  · ")
         push_human_str(snap.current_path, mut scratch)
         let _ = terminal.put_str_clipped(mut g, x, row, g.cols - x, scratch_str(scratch), path_s)
@@ -631,6 +634,7 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                 st.set_terminal(nc, nr)
                 st.refresh(tree); dirty = true; continue
             }
+            let prev_status: str = if deleting { st.status.clone() } else { "" }
             match st.on_event(tree, ev) {
                 UiAction.Quit => return (move p, UiStop.Quit),
                 UiAction.Delete { target } => {
@@ -661,10 +665,10 @@ priv fn tui_pump<P: TuiPort + ?Discard>(
                 UiAction.None => { dirty = true },
             }
             if deleting {
-                status_until_ns = if st.status.len() > 0u64 {
-                    std.perf.now_ns() + DELETE_STATUS_HOLD_NS
-                } else {
-                    0u64
+                if st.status.len() == 0u64 {
+                    status_until_ns = 0u64
+                } else if st.status != prev_status || status_until_ns == 0u64 {
+                    status_until_ns = std.perf.now_ns() + DELETE_STATUS_HOLD_NS
                 }
             }
         }
@@ -818,7 +822,11 @@ priv fn run_tui_with_delete_hook<P: TuiPort + ?Discard, H: OpenHook + ?Discard, 
                     if batch_failed == 0u64 { batch_first_failure = msg.clone() }
                     batch_failed += 1u64
                     st.status = format_batch_failure(batch_failed, batch_first_failure)
-                    continue(move p, next_delete_or_idle(mut st, tree))
+                    let follow: UiStop = next_delete_or_idle(mut st, tree)
+                    if !(follow is .DeleteStart) && (st.modal is .ConfirmQuitDelete) {
+                        st.modal = .None
+                    }
+                    continue(move p, follow)
                 },
                 .Ok(spec) => {
                     let del_name: str = human_sanitize_str(tree.name_of(target))
@@ -924,8 +932,8 @@ priv fn run_tui_with_delete_hook<P: TuiPort + ?Discard, H: OpenHook + ?Discard, 
                     // Clear delete confirmation whose NodeId belonged to the previous tree; keep
                     // Filter/Help (no NodeId) so scan completion never drops keys into commands.
                     match st.modal {
-                        Modal.ConfirmDelete { .. } | Modal.ConfirmQuitDelete => { st.modal = Modal.None },
-                        Modal.None | Modal.Filter | Modal.Help => (),
+                        .ConfirmDelete | .ConfirmQuitDelete => { st.modal = .None },
+                        .None | .Filter | .Help => (),
                     }
                     if climbing { st.filter = ""; st.pending_anchor_name = leaf }
                     if st.status.starts_with("restarting") || st.status.starts_with("climbing") { st.status = "" }

@@ -307,7 +307,7 @@ pub fn BrowserState.on_event(mut st: BrowserState, tree: Tree, ev: terminal.Even
             else { st.modal = Modal.ConfirmDelete { target } }
         }
     } else if code == terminal.KEY_ESCAPE {
-        if st.filter.len == 0u64 {
+        if st.filter.len() == 0u64 {
             if st.is_deleting() { st.modal = Modal.ConfirmQuitDelete; return UiAction.None }
             return UiAction.Quit
         }

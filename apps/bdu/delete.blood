@@ -209,18 +209,17 @@ priv struct DeleteSpec {
     priv kind: EntryKind,
     priv expected_dir: Option<DirIdentity>,
     priv track_apparent: bool,
+    priv count_links: bool,
+    priv skip_leaf_bytes: bool,
+    /// Hardlinked inodes already charged to a strict ancestor of a directory target (because
+    /// another live link sits outside the target subtree), excluded from `total_bytes`.
+    priv skip_inodes: Vec<HlKey>,
     priv total_items: u64,
     priv total_bytes: u64,
 }
 
 priv fn errno_text(code: i32) -> str {
     "errno $code (${std.os.Errno.name(std.os.Errno { code })})"
-}
-
-priv fn bytes_to_vec(raw: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    out.push_bytes(raw)
-    out
 }
 
 priv fn validate_delete_component(raw: [u8]) -> Result<(), str> {
@@ -267,7 +266,7 @@ priv fn delete_spec_from_tree(tree: Tree, target: NodeId, apparent: bool) -> Res
         seg_buf.clear()
         tree.push_raw_leaf_into(rev_ids[k], mut seg_buf)
         if validate_delete_component(seg_buf.view_of()) is .Err(why) { return .Err(why) }
-        parent_segs.push(bytes_to_vec(seg_buf.view_of()))
+        parent_segs.push(std.slice.to_vec(seg_buf.view_of()))
     }
     let root_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tree.root_path.len())
     tree.push_root_raw_into(mut root_raw)
@@ -286,14 +285,34 @@ priv fn delete_spec_from_tree(tree: Tree, target: NodeId, apparent: bool) -> Res
     }
     let total_items: u64 = if kind is .Dir { add_sat(tree.items_of(target), 1u64) } else { 1u64 }
     let total_bytes: u64 = tree.bytes_of(target, apparent)
+    let skip_inodes: Vec<HlKey> = []
+    if !tree.count_links && (kind is .Dir) {
+        for r in 0..tree.hl.recs.len() {
+            let rec: HardlinkRec = tree.hl.recs[r]
+            if rec.seen == 0u32 || !rec.charged { continue }
+            if rec.charged_dir != target && tree.is_ancestor_of(rec.charged_dir, target) {
+                let di: u64 = rec.dev_idx.to_u64()
+                if di < tree.devs.len() {
+                    skip_inodes.push(HlKey { dev: tree.devs[di], ino: rec.ino })
+                }
+            }
+        }
+    }
+    let skip_leaf_bytes: bool = !tree.count_links
+        && !(kind is .Dir)
+        && tree.nodes[target.raw.to_u64()].flags.has(FLAG_HARDLINK)
+        && total_bytes == 0u64
     .Ok(DeleteSpec {
         root_raw: move root_raw,
         follow_root: tree.follow_root,
         parent_segs: move parent_segs,
-        leaf: bytes_to_vec(leaf_buf.view_of()),
+        leaf: std.slice.to_vec(leaf_buf.view_of()),
         kind,
         expected_dir,
         track_apparent: apparent,
+        count_links: tree.count_links,
+        skip_leaf_bytes,
+        skip_inodes: move skip_inodes,
         total_items,
         total_bytes,
     })
@@ -311,6 +330,8 @@ priv struct DeleteOutcome {
 
 priv struct DeleteContext {
     priv track_apparent: bool,
+    priv count_links: bool,
+    priv seen_inodes: std.Map<HlKey, ()>,
     priv sep: u8,
     priv rel_buf: std.bytes.Bytes,
     priv seen_entries: u64,
@@ -320,11 +341,20 @@ priv struct DeleteContext {
     priv errors: u64,
     priv first_error: str,
     priv cancelled: bool,
+    priv stopped_on_error: bool,
 }
 
-priv fn DeleteContext.new(track_apparent: bool) -> DeleteContext {
+priv fn DeleteContext.new(
+    track_apparent: bool,
+    count_links: bool,
+    skip_inodes: [HlKey],
+) -> DeleteContext {
+    let seen_inodes: std.Map<HlKey, ()> = std.Map.new()
+    for i in 0..skip_inodes.len() { seen_inodes.insert(skip_inodes[i], ()) }
     DeleteContext {
         track_apparent,
+        count_links,
+        seen_inodes: move seen_inodes,
         sep: path_sep_in(std.path.host_flavor()),
         rel_buf: std.bytes.Bytes.new(),
         seen_entries: 0u64,
@@ -334,6 +364,7 @@ priv fn DeleteContext.new(track_apparent: bool) -> DeleteContext {
         errors: 0u64,
         first_error: "",
         cancelled: false,
+        stopped_on_error: false,
     }
 }
 
@@ -412,6 +443,26 @@ priv fn stat_entry_bytes(st: std.sys.CStat, apparent: bool) -> u64 {
     }
 }
 
+/// Credits a removed entry's bytes following the scan's hardlink policy: when `!count_links`,
+/// each `(dev, ino)` is counted at most once (and skipped when pre-seeded as charged to a strict
+/// ancestor). Checks `seen_inodes` even at `nlink == 1` once populated, because unlinking the
+/// earlier links drops the final link's `nlink` to `1`.
+priv fn DeleteContext.removed_bytes(mut ctx: DeleteContext, st: std.sys.CStat) -> u64 {
+    let is_dir: bool = mode_to_kind(std.sys.stat_mode(st)) is .Dir
+    if !is_dir && !ctx.count_links {
+        let ino: u64 = std.sys.stat_ino(st)
+        if ino != 0u64 {
+            let nlink: u64 = std.sys.stat_nlink(st)
+            if nlink > 1u64 || ctx.seen_inodes.len() > 0u64 {
+                let key = HlKey { dev: std.sys.stat_dev(st), ino }
+                if ctx.seen_inodes.contains(key) { return 0u64 }
+                if nlink > 1u64 { ctx.seen_inodes.insert(key, ()) }
+            }
+        }
+    }
+    stat_entry_bytes(st, ctx.track_apparent)
+}
+
 priv fn dir_identity_matches(expected: Option<DirIdentity>, st: std.sys.CStat) -> bool {
     match expected {
         .None => true,
@@ -456,7 +507,9 @@ priv fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
     prog: DeleteProgress,
     hook: DH,
 ) -> DeleteOutcome needs { std.os.Libc } {
-    let ctx: DeleteContext = DeleteContext.new(spec.track_apparent)
+    let ctx: DeleteContext = DeleteContext.new(
+        spec.track_apparent, spec.count_links, spec.skip_inodes.view_of(),
+    )
     if ctx.check_cancel(prog) { return delete_outcome_from(move ctx) }
     if validate_delete_spec(spec) is .Err(why) {
         ctx.record_error(prog, why)
@@ -493,7 +546,11 @@ priv fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
                 } else if !(spec.kind is .Dir) {
                     let empty_rel: [Vec<u8>] = []
                     if ctx.before_entry<DH>(prog, hook, empty_rel, leaf) {
-                        let own_bytes: u64 = stat_entry_bytes(cst, spec.track_apparent)
+                        let own_bytes: u64 = if spec.skip_leaf_bytes {
+                            0u64
+                        } else {
+                            stat_entry_bytes(cst, spec.track_apparent)
+                        }
                         let code: i32 = try { parent.unlink_at_bytes(leaf, 0)?; 0 } catch {
                             std.os.Errno { code } => code,
                         }
@@ -521,7 +578,7 @@ priv fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
                                     },
                                     .Removed { stat } => {
                                         let bytes: u64 = match stat {
-                                            .Some(st) => stat_entry_bytes(st, ctx.track_apparent),
+                                            .Some(st) => ctx.removed_bytes(st),
                                             .None => 0u64,
                                         }
                                         ctx.record_removed(prog, 1u64, bytes)
@@ -530,7 +587,12 @@ priv fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
                                     },
                                     .Error { code } => {
                                         ctx.record_errno(prog, code)
-                                        .Continue
+                                        if ctx.check_cancel(prog) {
+                                            ctx.stopped_on_error = true
+                                            .Stop
+                                        } else {
+                                            .Continue
+                                        }
                                     },
                                 }
                             },
@@ -539,7 +601,9 @@ priv fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
                     } catch {
                         std.os.Errno { code } => .Some(code),
                     }
-                    if run_err is .Some(code) { ctx.record_errno(prog, code) }
+                    if !ctx.stopped_on_error {
+                        if run_err is .Some(code) { ctx.record_errno(prog, code) }
+                    }
                 }
             },
         }

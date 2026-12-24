@@ -1,0 +1,167 @@
+namespace parquet.arrow
+
+priv const DATA: str = "pkg/parquet/testdata/"
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("${DATA}${name}")? }
+
+/// Write a batch and read it back.
+priv fn round_trip(batch: arrow.RecordBatch) -> arrow.RecordBatch fails { parquet.Error } {
+    let w = new_writer(batch.schema(), parquet.WriteOptions {})?
+    write_batch(mut w, batch)?
+    let (file, meta) = parquet.FileWriter.finish(move w)?
+    read_batch(file, meta, 0, [], parquet.ReadOptions {}, ConvertOptions {})?
+}
+
+/// Whether two batches hold the same rows, however they lay them out.
+priv fn same_rows(a: arrow.RecordBatch, b: arrow.RecordBatch) -> bool fails { parquet.Error } {
+    let w = new_writer(a.schema(), parquet.WriteOptions {})?
+    let tree = w.tree()?
+    // Text shows the bits of floats, so NaN equals itself.
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    parquet.Table { tree: tree.clone(), columns: from_batch(tree, a)?, num_rows: a.num_rows() }.push_text(mut left)
+    parquet.Table { tree: tree.clone(), columns: from_batch(tree, b)?, num_rows: b.num_rows() }.push_text(mut right)
+    left.view_of() == right.view_of()
+}
+
+priv fn one_column(move a: arrow.Array) -> arrow.RecordBatch fails { arrow.Error } {
+    let dt = a.data_type()
+    arrow.RecordBatch.new(arrow.Schema.new([arrow.Field.new("c", move dt, true)]), [move a])?
+}
+
+/// `types.arrows` and `types.parquet` hold one table with every type PyArrow 27 can write, nulls included.
+test "every type that PyArrow writes comes back as PyArrow holds it" {
+    provide { std.sys.SystemFs } {
+        let (schema, batches) = arrow.read_stream(fixture("arrow/types.arrows")?)?
+        let file = fixture("arrow/types.parquet")?
+        let meta = parquet.read_metadata(file, parquet.Limits.default())?
+        let read = read_batch(file, meta, 0, [], parquet.ReadOptions {}, ConvertOptions {})?
+        assert batches.len() == 1 && read.num_columns() == schema.fields.len()
+        for i in 0..schema.fields.len() {
+            assert "${schema.fields[i].name} ${read.schema().fields[i].data_type}" == "${schema.fields[i].name} ${schema.fields[i].data_type}"
+            assert read.schema().fields[i].nullable == schema.fields[i].nullable
+        }
+        assert same_rows(batches[0], read)?
+        let ours = round_trip(batches[0])?
+        assert same_rows(batches[0], ours)?
+        for i in 0..schema.fields.len() { assert ours.schema().fields[i].data_type == schema.fields[i].data_type }
+        assert ours.schema().metadata == schema.metadata
+        // Slices start inside their buffers.
+        let part = arrow.RecordBatch.into_slice(move ours, 3, 11)?
+        assert same_rows(part, round_trip(part)?)?
+        // Without the stored schema, only what Parquet itself says is left.
+        let plain = arrow_schema(meta, parquet.SchemaTree.from_metadata(meta)?, ConvertOptions { use_stored_schema: false })?
+        let .Some(at) = plain.index_of("durns") else { fail parquet.Error.InvalidLevels }
+        assert plain.fields[at].data_type == .Int64
+    }
+}
+
+test "every readable file converts and survives the way back" {
+    provide { std.sys.SystemFs } {
+        let options = ConvertOptions { int96_unit: .Microsecond }
+        let checked: u64 = 0
+        for entry in std.sys.Fs.list("${DATA}")? {
+            let name = entry.name.clone()
+            if !name.ends_with(".parquet") { continue }
+            let file = fixture(name)?
+            let meta: Option<parquet.FileMetaData> = try parquet.read_metadata(file, parquet.Limits.default())
+            let .Some(m) = meta else { continue }
+            for g in 0..m.row_groups.len() {
+                let t: Option<parquet.Table> = try parquet.read_table(file, m, g, [], parquet.ReadOptions {})
+                let .Some(table) = t else { continue }
+                match try to_batch(m, table, options) {
+                    .Ok(batch) => {
+                        assert batch.num_rows() == table.num_rows
+                        // A file without rows has no row group to read back.
+                        if batch.num_rows() == 0 { continue }
+                        assert same_rows(batch, round_trip(batch)?)?
+                        checked += 1
+                    },
+                    // Two of its values lie outside 64-bit nanoseconds.
+                    .Err(_) => assert name == "flba12_timestamp.parquet",
+                }
+            }
+        }
+        assert checked > 60
+    }
+}
+
+test "INT96 timestamps use the unit asked for" {
+    let days: i64 = 2440588 + 2
+    let raw: Vec<u8> = []
+    raw.push_u64_le(3000000001)
+    raw.push_u32_le(days.to_u32())
+    assert int96_time(raw, .Second)? == 172803
+    assert int96_time(raw, .Microsecond)? == 172803000000
+    assert int96_time(raw, .Nanosecond)? == 172803000000001
+    // The documented values of int96_from_spark.parquet, the last of which Spark stored with a wrapped day.
+    provide { std.sys.SystemFs } {
+        let file = fixture("int96_from_spark.parquet")?
+        let meta = parquet.read_metadata(file, parquet.Limits.default())?
+        let b = read_batch(file, meta, 0, [], parquet.ReadOptions {}, ConvertOptions { int96_unit: .Microsecond })?
+        let .Primitive(p) = b.column(0) else { fail parquet.Error.InvalidLevels }
+        let expected: Vec<i64> = [1704141296123456, 1704070800000000, 253402225200000000, 1735599600000000, 0, 9089380393200000000]
+        assert [p.i64_at(i) for i in 0..6u64] == expected && !p.is_valid(4)
+        let nanos = try read_batch(file, meta, 0, [], parquet.ReadOptions {}, ConvertOptions {})
+        assert nanos is .Err(.InvalidArgument(_))
+    }
+}
+
+test "seconds, intervals and dictionaries of numbers are stored" {
+    let seconds = arrow.Int64Builder.new()
+    for x in [-5i64, 0, 7] { seconds.append(x) }
+    let b = round_trip(one_column(seconds.finish_as(.Timestamp { unit: .Second, timezone: .None })?)?)?
+    let .Primitive(p) = b.column(0) else { fail parquet.Error.InvalidLevels }
+    assert p.data_type() == .Timestamp { unit: .Millisecond, timezone: .None }
+    assert p.i64_at(0) == -5000 && p.i64_at(2) == 7000
+
+    let raw = std.bytes.Bytes.new()
+    for x in [3u32, 4, 5000000, 0] { raw.push_u32_le(x) }
+    let interval = arrow.PrimitiveArray.from_parts(.Interval { unit: .MonthDayNano }, arrow.Buffer.from_bytes(move raw), arrow.NullBuffer.none(1), 0, 1)?
+    let batch = one_column(.Primitive(move interval))?
+    assert same_rows(batch, round_trip(batch)?)?
+    assert round_trip(batch)?.schema() == batch.schema()
+
+    let keys = arrow.Int8Builder.with_capacity(3)
+    keys.append(1)
+    keys.append_null()
+    keys.append(1)
+    let .Primitive(k) = keys.finish() else { fail parquet.Error.InvalidLevels }
+    let d = arrow.DictionaryArray.from_parts(.Int8, false, move k, arrow.Array.from_i64s([9, 8]))?
+    let back = round_trip(one_column(.Dictionary(move d))?)?
+    let .Dictionary(e) = back.column(0) else { fail parquet.Error.InvalidLevels }
+    assert e.key_type() == .Int32 && e.values().len() == 1 && e.key_index(2) == 0 && !e.is_valid(1)
+}
+
+priv fn stored(move dt: arrow.DataType, bytes: [u8]) -> Result<arrow.RecordBatch, parquet.Error> fails { arrow.Error } {
+    let .Some(width) = dt.primitive_byte_width() else { fail .TypeMismatch }
+    let a = arrow.PrimitiveArray.from_parts(move dt, arrow.Buffer.from_slice(bytes), arrow.NullBuffer.none(bytes.len / width), 0, bytes.len / width)?
+    let batch = one_column(.Primitive(move a))?
+    try round_trip(batch)
+}
+
+test "values that Parquet can't store exactly are refused" {
+    // One millisecond past midnight, a negative interval, half a millisecond, and a decimal too wide for its precision.
+    assert stored(.Date64, [1, 0, 0, 0, 0, 0, 0, 0])? is .Err(.InvalidArgument(_))
+    assert stored(.Interval { unit: .YearMonth }, [255, 255, 255, 255])? is .Err(.InvalidArgument(_))
+    assert stored(.Interval { unit: .MonthDayNano }, [0, 0, 0, 0, 0, 0, 0, 0, 32, 161, 7, 0, 0, 0, 0, 0])? is .Err(.InvalidArgument(_))
+    assert stored(.Decimal64 { precision: 9, scale: 0 }, [0, 0, 0, 0, 1, 0, 0, 0])? is .Err(.InvalidArgument(_))
+    assert stored(.Decimal64 { precision: 9, scale: -1 }, [0, 0, 0, 0, 0, 0, 0, 0])? is .Err(.UnsupportedSchema(_))
+    let empty = arrow.Schema.new([arrow.Field.new("s", .Struct { fields: [] }, true)])
+    assert (try new_writer(empty, parquet.WriteOptions {})) is .Err(.UnsupportedSchema(_))
+}
+
+test "logical types without an Arrow type keep their meaning through field metadata" {
+    let schema: Vec<parquet.SchemaElement> = [
+        parquet.SchemaElement.group("schema", .Required, 5),
+        parquet.SchemaElement.column("u", .Optional, .FixedLenByteArray).with_length(16).with_logical(.Uuid).with_field_id(7),
+        parquet.SchemaElement.column("j", .Optional, .ByteArray).with_logical(.Json),
+        parquet.SchemaElement.column("g", .Optional, .ByteArray).with_logical(.Geometry { crs: .Some("EPSG:3857") }),
+        parquet.SchemaElement.column("h", .Optional, .ByteArray).with_logical(.Geography { crs: .None, algorithm: .Some(.Karney) }),
+    ]
+    schema.append_move(parquet.schema_variant("v", true, []))
+    let w = parquet.FileWriter.new(schema.clone(), parquet.WriteOptions {})?
+    let (_, meta) = parquet.FileWriter.finish(move w)?
+    let s = arrow_schema(meta, parquet.SchemaTree.from_metadata(meta)?, ConvertOptions {})?
+    assert parquet_schema(s)? == schema
+}

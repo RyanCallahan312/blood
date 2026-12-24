@@ -1,0 +1,395 @@
+/// Arrow schemas for Parquet files, and the other way round.
+namespace parquet.arrow
+
+/// Key-value metadata entry that holds the Arrow schema a file was written from, as other Arrow
+/// implementations store it.
+pub const SCHEMA_KEY: str = "ARROW:schema"
+
+priv const FIELD_ID_KEY: str = "PARQUET:field_id"
+priv const EXTENSION_KEY: str = "ARROW:extension:name"
+priv const EXTENSION_METADATA_KEY: str = "ARROW:extension:metadata"
+
+@derive(Copy, Eq, Show)
+pub struct ConvertOptions {
+    /// Unit for `INT96` timestamps. Nanoseconds only reach from the year 1677 to 2262, and a value outside
+    /// the unit's range is an error.
+    pub int96_unit: arrow.TimeUnit = .Nanosecond,
+    /// Follow the Arrow schema stored in the file, which restores what Parquet's own schema can't say,
+    /// such as time zones, durations, dictionaries and large offsets.
+    pub use_stored_schema: bool = true,
+}
+
+/// Metadata of the `geoarrow.wkb` extension type.
+@derive(Eq, Show, std.Json)
+priv struct GeoInfo {
+    pub crs: Option<str> = .None,
+    pub edges: Option<str> = .None,
+}
+
+/// Result of a call into `arrow`, with its error in this package's terms.
+priv fn built<T>(move r: Result<T, arrow.Error>) -> T fails { parquet.Error } {
+    match move r {
+        .Ok(x) => x,
+        .Err(e) => fail .Arrow { msg: "${e}" },
+    }
+}
+
+/// Arrow schema for the top-level fields in `tree`.
+pub fn arrow_schema(meta: parquet.FileMetaData, tree: parquet.SchemaTree, options: ConvertOptions) -> arrow.Schema fails { parquet.Error } {
+    let hint: Option<arrow.Schema> = if options.use_stored_schema { stored_schema(meta) } else { .None }
+    let fields: Vec<arrow.Field> = []
+    for root in tree.roots {
+        let wanted: Option<arrow.Field> = .None
+        if hint is .Some(s) {
+            if s.index_of(tree.nodes[root].name) is .Some(i) { wanted = .Some(s.fields[i].clone()) }
+        }
+        fields.push(field_of(meta, tree, root, wanted, options)?)
+    }
+    let metadata: Vec<arrow.MetadataEntry> = []
+    for kv in meta.key_value_metadata {
+        if kv.key != SCHEMA_KEY { metadata.push(arrow.MetadataEntry { key: kv.key.clone(), value: kv.value.clone() ?? "" }) }
+    }
+    if hint is .Some(s) {
+        for e in s.metadata {
+            if metadata.find_index({ m => m.key == e.key }) is .None { metadata.push(e.clone()) }
+        }
+    }
+    arrow.Schema.with_metadata(move fields, move metadata)
+}
+
+/// The Arrow schema stored in the file, or `.None` when there is none that can be read.
+priv fn stored_schema(meta: parquet.FileMetaData) -> Option<arrow.Schema> {
+    for kv in meta.key_value_metadata {
+        if kv.key != SCHEMA_KEY { continue }
+        let .Some(text) = kv.value else { return .None }
+        // A schema that can't be read only means the file's own types are used.
+        let bytes: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)
+        let .Some(message) = bytes else { return .None }
+        return try arrow.decode_schema_hint(message)
+    }
+    .None
+}
+
+priv fn field_of(
+    meta: parquet.FileMetaData,
+    tree: parquet.SchemaTree,
+    node: u64,
+    hint: Option<arrow.Field>,
+    options: ConvertOptions,
+) -> arrow.Field fails { parquet.Error } {
+    let n = tree.nodes[node]
+    let wanted: Option<arrow.DataType> = if hint is .Some(h) { .Some(h.data_type.clone()) } else { .None }
+    let dt = match n.kind {
+        .Leaf { leaf } => {
+            let base = leaf_type(meta.leaves[leaf], options)?
+            if wanted is .Some(w) { apply_hint(move base, w) } else { move base }
+        },
+        .Struct => {
+            let fields: Vec<arrow.Field> = []
+            for k in n.children {
+                fields.push(field_of(meta, tree, k, child_hint(wanted, tree.nodes[k].name), options)?)
+            }
+            arrow.DataType.Struct { fields: move fields }
+        },
+        .List => {
+            let item = field_of(meta, tree, n.children[0], item_hint(wanted), options)?
+            if item_hint(wanted) is .Some(h) { item.name = h.name.clone() }
+            list_type(n, move item, wanted)
+        },
+        .Map => {
+            // A set, stored as a map without values, is a list of keys.
+            if n.children.len() == 1 {
+                let key = field_of(meta, tree, n.children[0], item_hint(wanted), options)?
+                return arrow.Field { data_type: list_type(n, move key, wanted), ..field_shell(n, hint, .None) }
+            }
+            let entries: Vec<arrow.Field> = []
+            let names: Vec<str> = [tree.nodes[k].name.clone() for k in n.children]
+            if item_hint(wanted) is .Some(h) {
+                if h.data_type is .Struct { fields } && fields.len() == 2 { names = [f.name.clone() for f in fields] }
+            }
+            for k in 0..2u64 {
+                let f = field_of(meta, tree, n.children[k], child_hint(item_type(wanted), names[k]), options)?
+                f.name = names[k].clone()
+                entries.push(move f)
+            }
+            // Arrow has no null keys, and `to_array` refuses them.
+            entries[0].nullable = false
+            let name: str = if item_hint(wanted) is .Some(h) { h.name.clone() } else { "entries" }
+            let entry = arrow.Field.new(name, .Struct { fields: move entries }, false)
+            arrow.DataType.Map { item: Box.new(move entry), keys_sorted: wanted is .Some(.Map { keys_sorted: true, .. }) }
+        },
+    }
+    let logical = if n.kind is .Leaf { leaf } { meta.leaves[leaf].logical_type.clone() } else { n.logical_type.clone() }
+    // Arrow counts every entry of a null column as null.
+    let nullable: bool = n.nullable || dt is .Null
+    let dict_id: Option<i64> = if dt is .Dictionary { .. } && hint is .Some(h) { h.dict_id } else { .None }
+    arrow.Field { data_type: move dt, nullable, dict_id, ..field_shell(n, hint, logical) }
+}
+
+/// A node's field without its type: its name, whether it can be null, and its metadata.
+priv fn field_shell(n: parquet.Node, hint: Option<arrow.Field>, logical: Option<parquet.LogicalType>) -> arrow.Field {
+    let metadata: Vec<arrow.MetadataEntry> = []
+    if hint is .Some(h) {
+        for e in h.metadata {
+            if e.key != FIELD_ID_KEY { metadata.push(e.clone()) }
+        }
+    }
+    if n.field_id is .Some(id) { metadata.push(arrow.MetadataEntry { key: FIELD_ID_KEY, value: "${id}" }) }
+    if metadata.find_index({ m => m.key == EXTENSION_KEY }) is .None {
+        if extension_of(logical) is .Some(e) {
+            metadata.push(arrow.MetadataEntry { key: EXTENSION_KEY, value: e.0.clone() })
+            metadata.push(arrow.MetadataEntry { key: EXTENSION_METADATA_KEY, value: e.1.clone() })
+        }
+    }
+    arrow.Field { name: n.name.clone(), data_type: .Null, nullable: n.nullable, metadata: move metadata }
+}
+
+/// Arrow extension type and its metadata for a logical type that Arrow has no plain type for.
+priv fn extension_of(logical: Option<parquet.LogicalType>) -> Option<(str, str)> {
+    match logical {
+        .Some(.Uuid) => .Some(("arrow.uuid", "")),
+        .Some(.Json) => .Some(("arrow.json", "")),
+        .Some(.Variant { .. }) => .Some(("arrow.parquet.variant", "")),
+        .Some(.Geometry { crs }) => .Some(("geoarrow.wkb", std.json.encode(GeoInfo { crs: .Some(crs.clone() ?? "OGC:CRS84") }))),
+        .Some(.Geography { crs, algorithm }) => {
+            let edges: str = match algorithm {
+                .None | .Some(.Spherical) => "spherical",
+                .Some(.Vincenty) => "vincenty",
+                .Some(.Thomas) => "thomas",
+                .Some(.Andoyer) => "andoyer",
+                .Some(.Karney) => "karney",
+            }
+            .Some(("geoarrow.wkb", std.json.encode(GeoInfo { crs: .Some(crs.clone() ?? "OGC:CRS84"), edges: .Some(edges) })))
+        },
+        _ => .None,
+    }
+}
+
+priv fn child_hint(dt: Option<arrow.DataType>, name: str) -> Option<arrow.Field> {
+    let .Some(.Struct { fields }) = dt else { return .None }
+    for f in fields {
+        if f.name == name { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn item_hint(dt: Option<arrow.DataType>) -> Option<arrow.Field> {
+    match dt {
+        .Some(.List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. }) => .Some(item.view().to_owned()),
+        _ => .None,
+    }
+}
+
+priv fn item_type(dt: Option<arrow.DataType>) -> Option<arrow.DataType> {
+    if item_hint(dt) is .Some(f) { .Some(f.data_type.clone()) } else { .None }
+}
+
+priv fn list_type(n: parquet.Node, move item: arrow.Field, wanted: Option<arrow.DataType>) -> arrow.DataType {
+    if n.logical_type is .Some(.FiniteVector { num_elements }) { return .FixedSizeList { item: Box.new(move item), list_size: num_elements } }
+    match wanted {
+        .Some(.LargeList { .. }) => .LargeList { item: Box.new(move item) },
+        .Some(.FixedSizeList { list_size, .. }) => .FixedSizeList { item: Box.new(move item), list_size },
+        _ => .List { item: Box.new(move item) },
+    }
+}
+
+priv fn time_unit(u: parquet.TimeUnit) -> arrow.TimeUnit {
+    match u { .Millis => .Millisecond, .Micros => .Microsecond, .Nanos => .Nanosecond }
+}
+
+/// Arrow type that a column's own annotation asks for.
+priv fn leaf_type(leaf: parquet.LeafColumn, options: ConvertOptions) -> arrow.DataType fails { parquet.Error } {
+    match leaf.logical_type {
+        .Some(.Null) => return .Null,
+        .Some(.String | .Json) => return .Utf8,
+        .Some(.Integer { bit_width, signed }) => {
+            return if bit_width == 8 { if signed { .Int8 } else { .UInt8 } }
+                else if bit_width == 16 { if signed { .Int16 } else { .UInt16 } }
+                else if bit_width == 32 { if signed { .Int32 } else { .UInt32 } }
+                else if signed { .Int64 } else { .UInt64 }
+        },
+        .Some(.Decimal { precision, scale }) => {
+            if precision > 76 { fail .UnsupportedSchema { msg: "${leaf.dotted_path()} has more digits than an Arrow decimal" } }
+            return if precision > 38 { .Decimal256 { precision: precision.to_u8(), scale: scale.to_i8() } } else { .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() } }
+        },
+        .Some(.Date) => return .Date32,
+        .Some(.Time { unit, .. }) => return if unit is .Millis { .Time32 { unit: .Millisecond } } else { .Time64 { unit: time_unit(unit) } },
+        .Some(.Timestamp { utc, unit }) => return .Timestamp { unit: time_unit(unit), timezone: if utc { .Some("UTC") } else { .None } },
+        .Some(.Float16) => return .Float16,
+        .Some(.Interval) => return .Interval { unit: .MonthDayNano },
+        _ => {},
+    }
+    match leaf.phys_type {
+        .Boolean => .Boolean,
+        .Int32 => .Int32,
+        .Int64 => .Int64,
+        .Int96 => .Timestamp { unit: options.int96_unit, timezone: .None },
+        .Float => .Float32,
+        .Double => .Float64,
+        .ByteArray => .Binary,
+        .FixedLenByteArray => .FixedSizeBinary { byte_width: leaf.type_length },
+    }
+}
+
+/// Type the stored schema gives, when the column's values can be shown that way.
+priv fn apply_hint(move base: arrow.DataType, hint: arrow.DataType) -> arrow.DataType {
+    let same: bool = match (base, hint) {
+        (.Utf8, .LargeUtf8) | (.Binary, .LargeBinary) | (.Int64, .Duration { .. }) | (.Date32, .Date64) | (.Interval { .. }, .Interval { .. }) => true,
+        (.Timestamp { unit, timezone: .Some(_) }, .Timestamp { unit: _, timezone: .Some(zone) }) => {
+            return .Timestamp { unit, timezone: .Some(zone.clone()) }
+        },
+        (
+            .Decimal128 { precision: p, scale: s } | .Decimal256 { precision: p, scale: s },
+            .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale } | .Decimal256 { precision, scale },
+        ) => p == precision && s == scale,
+        (_, .Dictionary { value_type, ordered, .. }) => {
+            if base is .Null { return base }
+            // A row group can hold more distinct values than the original key type counts.
+            return .Dictionary { key_type: .Int32, value_type: Box.new(apply_hint(move base, value_type.view())), ordered }
+        },
+        _ => false,
+    }
+    if same { hint.clone() } else { base }
+}
+
+/// Parquet schema for an Arrow schema, beginning with the root group.
+pub fn parquet_schema(schema: arrow.Schema) -> Vec<parquet.SchemaElement> fails { parquet.Error } {
+    let out: Vec<parquet.SchemaElement> = [parquet.SchemaElement.group("schema", .Required, schema.fields.len())]
+    for f in schema.fields { out.append_move(elements_of(f)?) }
+    out
+}
+
+/// Start a file for record batches with this schema, which is stored in the file for Arrow readers.
+pub fn new_writer(schema: arrow.Schema, move options: parquet.WriteOptions) -> parquet.FileWriter fails { parquet.Error } {
+    parquet.FileWriter.new(parquet_schema(schema)?, with_schema(schema, move options)?)?
+}
+
+/// Options that also store `schema` and its metadata in the file.
+pub fn with_schema(schema: arrow.Schema, move options: parquet.WriteOptions) -> parquet.WriteOptions fails { parquet.Error } {
+    let message = std.bytes.Bytes.new()
+    let _ = built(try arrow.write_schema_message(mut message, schema, arrow.IpcWriteOptions {}))?
+    for e in schema.metadata {
+        if options.key_value_metadata.find_index({ kv => kv.key == e.key }) is .None {
+            options.key_value_metadata.push(parquet.KeyValue { key: e.key.clone(), value: .Some(e.value.clone()) })
+        }
+    }
+    options.key_value_metadata.push(parquet.KeyValue { key: SCHEMA_KEY, value: .Some(std.enc.base64_str(message.view_of(), .Standard)) })
+    options
+}
+
+priv fn metadata_value(f: arrow.Field, key: str) -> Option<str> {
+    for e in f.metadata {
+        if e.key == key { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+priv fn elements_of(f: arrow.Field) -> Vec<parquet.SchemaElement> fails { parquet.Error } {
+    let repetition: parquet.RepetitionType = if f.nullable || f.data_type is .Null { .Optional } else { .Required }
+    let out = typed_elements(f, f.data_type, repetition)?
+    if metadata_value(f, FIELD_ID_KEY) is .Some(text) {
+        // An id that isn't a number is only text, and stays in the stored schema.
+        let id: Option<i32> = try std.num.parse_i32(text)
+        if id.is_some() { out[0].field_id = id }
+    }
+    out
+}
+
+priv fn typed_elements(f: arrow.Field, dt: arrow.DataType, repetition: parquet.RepetitionType) -> Vec<parquet.SchemaElement> fails { parquet.Error } {
+    let optional: bool = repetition == .Optional
+    match dt {
+        .Struct { fields } => {
+            if fields.is_empty() { fail .UnsupportedSchema { msg: "${f.name} is a struct without fields, which Parquet can't store" } }
+            let out = parquet.schema_struct(f.name, optional, [elements_of(x)? for x in fields])
+            if metadata_value(f, EXTENSION_KEY) == .Some("arrow.parquet.variant") {
+                out[0] = out[0].clone().with_logical(.Variant { version: .Some(1) })
+            }
+            out
+        },
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => parquet.schema_list(f.name, optional, elements_of(item.view())?),
+        .Map { item, .. } => {
+            let .Struct { fields } = item.view().data_type else { fail .InvalidSchema { msg: "${f.name} is a map without entries" } }
+            if fields.len() != 2 { fail .InvalidSchema { msg: "${f.name} is a map without a key and a value" } }
+            parquet.schema_map(f.name, optional, elements_of(fields[0])?, elements_of(fields[1])?)
+        },
+        .Dictionary { value_type, .. } => typed_elements(f, value_type.view(), repetition)?,
+        _ => [leaf_element(f, dt, repetition)?],
+    }
+}
+
+priv fn leaf_element(f: arrow.Field, dt: arrow.DataType, r: parquet.RepetitionType) -> parquet.SchemaElement fails { parquet.Error } {
+    let int32 = parquet.SchemaElement.column(f.name, r, .Int32)
+    let int64 = parquet.SchemaElement.column(f.name, r, .Int64)
+    let bytes = parquet.SchemaElement.column(f.name, r, .ByteArray)
+    let fixed = parquet.SchemaElement.column(f.name, r, .FixedLenByteArray)
+    let extension = metadata_value(f, EXTENSION_KEY) ?? ""
+    match dt {
+        .Null => int32.with_logical(.Null),
+        .Boolean => parquet.SchemaElement.column(f.name, r, .Boolean),
+        .Int8 => int32.with_logical(.Integer { bit_width: 8, signed: true }),
+        .Int16 => int32.with_logical(.Integer { bit_width: 16, signed: true }),
+        .Int32 => int32,
+        .Int64 | .Duration { .. } => int64,
+        .UInt8 => int32.with_logical(.Integer { bit_width: 8, signed: false }),
+        .UInt16 => int32.with_logical(.Integer { bit_width: 16, signed: false }),
+        .UInt32 => int32.with_logical(.Integer { bit_width: 32, signed: false }),
+        .UInt64 => int64.with_logical(.Integer { bit_width: 64, signed: false }),
+        .Float16 => fixed.with_length(2).with_logical(.Float16),
+        .Float32 => parquet.SchemaElement.column(f.name, r, .Float),
+        .Float64 => parquet.SchemaElement.column(f.name, r, .Double),
+        .Utf8 | .LargeUtf8 => bytes.with_logical(if extension == "arrow.json" { .Json } else { .String }),
+        .Binary | .LargeBinary => {
+            if extension != "geoarrow.wkb" { return bytes }
+            bytes.with_logical(geo_type(metadata_value(f, EXTENSION_METADATA_KEY) ?? "")?)
+        },
+        .FixedSizeBinary { byte_width } => {
+            let e = fixed.with_length(byte_width)
+            if extension == "arrow.uuid" && byte_width == 16 { e.with_logical(.Uuid) } else { move e }
+        },
+        .Date32 | .Date64 => int32.with_logical(.Date),
+        .Time32 { .. } => int32.with_logical(.Time { utc: false, unit: .Millis }),
+        .Time64 { unit } => int64.with_logical(.Time { utc: false, unit: stored_unit(unit) }),
+        .Timestamp { unit, timezone } => int64.with_logical(.Timestamp { utc: timezone.is_some(), unit: stored_unit(unit) }),
+        .Interval { .. } => fixed.with_length(12).with_logical(.Interval),
+        .Decimal32 { precision, scale } | .Decimal64 { precision, scale } | .Decimal128 { precision, scale } | .Decimal256 { precision, scale } => {
+            if scale < 0 { fail .UnsupportedSchema { msg: "${f.name} has a negative scale, which Parquet can't store" } }
+            let logical: parquet.LogicalType = .Decimal { precision: precision.to_i32(), scale: scale.to_i32() }
+            if scale.to_i32() > precision.to_i32() { fail .UnsupportedSchema { msg: "${f.name} has a scale above its precision, which Parquet can't store" } }
+            if precision <= 9 { int32.with_logical(logical) }
+            else if precision <= 18 { int64.with_logical(logical) }
+            else { fixed.with_length(decimal_width(precision)).with_logical(logical) }
+        },
+        _ => fail .UnsupportedSchema { msg: "${f.name} has a type that Parquet can't store" },
+    }
+}
+
+/// Fewest bytes that hold every decimal of this precision.
+priv fn decimal_width(precision: u8) -> i32 {
+    let n: i32 = 1
+    while !(parquet.LogicalType.Decimal { precision: precision.to_i32(), scale: 0 }).fits(.FixedLenByteArray, n) { n += 1 }
+    n
+}
+
+/// Parquet has no seconds, so they're stored as milliseconds.
+priv fn stored_unit(u: arrow.TimeUnit) -> parquet.TimeUnit {
+    match u { .Second | .Millisecond => .Millis, .Microsecond => .Micros, .Nanosecond => .Nanos }
+}
+
+/// Logical type for the metadata of a `geoarrow.wkb` field.
+priv fn geo_type(text: str) -> parquet.LogicalType fails { parquet.Error } {
+    let info = GeoInfo {}
+    if text != "" {
+        info = std.json.decode<GeoInfo>(text) catch { _ => fail .InvalidSchema { msg: "geoarrow.wkb metadata that isn't understood: ${text}" } }
+    }
+    let crs: Option<str> = if info.crs == .Some("OGC:CRS84") { .None } else { info.crs.clone() }
+    let .Some(edges) = info.edges else { return .Geometry { crs } }
+    match edges {
+        "planar" => .Geometry { crs },
+        "spherical" => .Geography { crs, algorithm: .Some(.Spherical) },
+        "vincenty" => .Geography { crs, algorithm: .Some(.Vincenty) },
+        "thomas" => .Geography { crs, algorithm: .Some(.Thomas) },
+        "andoyer" => .Geography { crs, algorithm: .Some(.Andoyer) },
+        "karney" => .Geography { crs, algorithm: .Some(.Karney) },
+        _ => fail .InvalidSchema { msg: "unknown geoarrow.wkb edges ${edges}" },
+    }
+}

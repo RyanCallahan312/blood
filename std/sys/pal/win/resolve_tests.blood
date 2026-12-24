@@ -1,0 +1,86 @@
+/// Tests for Windows `Fs.resolve` lexical `..` folding before junctions (#4274).
+namespace std
+
+/// Calls `std.sys.Fs.resolve(path)` and checks it fails with `want` reporting `path`.
+priv fn win_resolve_err_is(path: str, want: std.sys.IoKind) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.resolve(path)?
+        false
+    } catch {
+        std.sys.IoError { kind, path: err_path } => kind == want && err_path == path,
+    }
+}
+
+/// Reads `path` as UTF-8 text.
+priv fn win_read_utf8(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { at: _ } => fail std.sys.io(.Invalid, path),
+    }
+}
+
+test "Windows Fs.resolve folds dot-dot before junctions, matching Fs.read" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("win_resolve_junc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        assert std.sys.Fs.resolve(root)? == root
+        let target_dir = "$root\\real\\inner"
+        let links_dir = "$root\\links"
+        let junc = "$links_dir\\j"
+        let dang = "$links_dir\\dang"
+        let dang2 = "$links_dir\\dang2"
+        std.sys.Fs.make_dir_all(target_dir)?
+        std.sys.Fs.create_dir(links_dir)?
+        std.sys.write_text("$root\\real\\note.txt", "target")?
+        std.sys.write_text("$links_dir\\note.txt", "junction")?
+        std.sys.write_text("$root\\secret.txt", "outside")?
+        std.r#test.make_dir_link(junc, target_dir)?
+        std.r#test.make_dir_link(dang, "$root\\gone")?
+        std.r#test.make_dir_link(dang2, dang)?
+        defer {
+            let _ = try std.sys.Fs.remove(junc)
+            let _ = try std.sys.Fs.remove(dang)
+            let _ = try std.sys.Fs.remove(dang2)
+        }
+
+        let via_junc = "$junc\\..\\note.txt"
+        let resolved = std.sys.Fs.resolve(via_junc)?
+        assert resolved == "$links_dir\\note.txt"
+        assert win_read_utf8(via_junc)? == "junction"
+        assert win_read_utf8(resolved)? == "junction"
+
+        assert std.sys.Fs.resolve("$links_dir\\missing\\..\\note.txt")? == "$links_dir\\note.txt"
+        assert std.sys.Fs.resolve("$links_dir\\note.txt\\..\\note.txt")? == "$links_dir\\note.txt"
+
+        let escape = "$junc\\..\\..\\secret.txt"
+        let esc_res = std.sys.Fs.resolve(escape)?
+        assert esc_res == "$root\\secret.txt"
+        assert !std.path.is_under_in(.Windows, esc_res, links_dir)
+        assert win_read_utf8(escape)? == win_read_utf8(esc_res)?
+
+        assert std.sys.Fs.resolve(junc)? == target_dir
+        assert std.sys.Fs.resolve("$junc\\missing.txt")? == "$target_dir\\missing.txt"
+        assert std.sys.Fs.resolve("$junc\\..\\missing.txt")? == "$links_dir\\missing.txt"
+        assert std.sys.Fs.resolve(dang)? == "$root\\gone"
+        assert std.sys.Fs.resolve(dang2)? == "$root\\gone"
+        assert std.sys.Fs.resolve("$dang\\child")? == "$root\\gone\\child"
+        assert std.sys.Fs.resolve("$dang\\..\\note.txt")? == "$links_dir\\note.txt"
+
+        for bad in [
+            "$links_dir\\note.txt\\",
+            "$links_dir\\note.txt\\.",
+            "$links_dir\\note.txt/",
+            "$links_dir\\note.txt/.",
+            "$links_dir\\note.txt\\ ",
+            "$links_dir\\note.txt\\...",
+        ] {
+            assert win_resolve_err_is(bad, .NotDir)
+        }
+    }
+}

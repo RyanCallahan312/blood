@@ -141,6 +141,9 @@ priv fn win_query_reparse_tag_strict(h: u64) -> u32 fails { std.os.Errno } {
     }
 }
 
+/// Maximum UTF-16 code-unit buffer size accepted from Win32 path-query APIs.
+priv const WIN_PATH_QUERY_MAX: u32 = 65536
+
 /// Queries the normalized `\\?\...` wide path of an open directory handle via
 /// `GetFinalPathNameByHandleW` (used only by fallback `..` resolution and `linkat`).
 priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {

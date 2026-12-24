@@ -1,0 +1,61 @@
+/// Windows `Fs.resolve` lexical normalization helper (`GetFullPathNameW`).
+namespace std
+
+/// Strips a synthetic `\\?\` prefix produced by `GetFullPathNameW` (for example on `//?/C:/...`)
+/// and trims trailing separators down to the parsed root floor.
+priv fn win_normalize_full_input(move full: str) -> str {
+    let wp = std.path.parse_win_prefix(full)
+    let trimmed_end = std.path.win_trim_end(full, wp)
+    let trimmed = if trimmed_end < full.len() {
+        full[0..trimmed_end].clone()
+    } else {
+        full
+    }
+    win_normalize_verbatim_prefix(move trimmed, "\\\\?\\")
+}
+
+/// Expands non-verbatim Windows path `path` via `GetFullPathNameW`, anchoring relative,
+/// bare-rooted, and drive-relative paths and folding `.`, `..`, `/`, and trailing dots or spaces
+/// identically to Win32 file opens. Never call on strict verbatim (`\\?\`) paths because
+/// `GetFullPathNameW` folds `.` and `..` even there.
+priv fn win_full_path_name(path: str) -> str fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        let wide_len = if wide.len() > 0 { wide.len() - 1 } else { 0 }
+        let out = loop (cap: u32 = 512) {
+            let buf = win_u16_zeroed(cap.to_u64())
+            let got = provide { WinFsSys } {
+                WinFsSys.get_full_path_name_w(
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
+                    cap,
+                    std.rt.win_opt_ptr(win_fs_u16_ptr(buf.view_of())),
+                    .None,
+                )
+            }
+            if got == 0 {
+                let gle = provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.get_last_error()
+                }
+                fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            }
+            if got < cap {
+                buf.truncate(got.to_u64())
+                break try {
+                    std.sys.utf16_to_utf8(buf)?
+                } catch {
+                    std.sys.Utf16Invalid { at: _ } => fail std.os.Errno { code: std.os.EINVAL },
+                }
+            }
+            if got >= WIN_PATH_QUERY_MAX {
+                fail std.os.Errno { code: std.os.ENAMETOOLONG }
+            }
+            continue(got + 1)
+        }
+        if wide.len() == 0 || wide[wide_len] != 0u16 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        out
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}

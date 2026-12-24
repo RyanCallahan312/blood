@@ -614,15 +614,30 @@ pub layer std.sys.SystemFs: std.sys.Fs {
             fail std.sys.io(std.sys.IoKind.Invalid, path)
         };
         let flavor: std.path.PathFlavor = std.path.host_flavor();
-        let base: str = if std.sys.resolve_needs_cwd_in(flavor, path) {
+        let need_dir = resolve_needs_dir_in(flavor, path)
+        let target_path = if std.os.target() is .Windows
+            && !std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind)
+        {
+            let tok = fs_enter_blocking()
+            defer std.rt.exit_blocking(tok)
+            let full = try { win_full_path_name(path)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, path),
+            }
+            if resolve_needs_dir_in(.Windows, full) {
+                need_dir = true
+            }
+            win_normalize_full_input(move full)
+        } else {
+            path.clone()
+        }
+        let base: str = if std.sys.resolve_needs_cwd_in(flavor, target_path) {
             provide { std.sys.FsSys } { std.sys.cwd()? }
         } else {
             ""
         };
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
-        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path);
-        let need_dir = resolve_needs_dir_in(flavor, path)
+        let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, target_path);
         loop {
             match std.path.resolve_next(mut w) {
                 std.Option.None {} => break std.path.resolve_finish(w),

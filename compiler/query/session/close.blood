@@ -744,27 +744,154 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     }
 }
 
-pub fn QuerySession.closed(mut cs: QuerySession, root: blood_core.Product) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
-    let link = selected_root(cs, root)?
+@derive(Copy)
+priv enum CloseMemo { Bypass, Store }
+
+priv enum ClosedLookup {
+    Hit(ClosedBundle)
+    Miss { memo: CloseMemo, disk_dir: str, writable: bool }
+}
+
+priv fn verify_link_member_rows(
+    members: Map<(blood_core.Product, blood_core.Product), (blood.link.UnitId, blood.Hash)>,
+    link: blood_core.Product,
+    rows: [DevRow],
+) fails { QueryFault } {
+    for row in rows {
+        let proj = row.key.projection(row.counted)
+        if members.get_cloned((link, proj)) != .Some((row.id, row.stamp)) { fail .Invalid }
+    }
+}
+
+/// Cheaply check that `inputs` matches `link` and this session's pinned target and decoded
+/// `r.members` table without re-decoding or re-packing the `.LinkInputs` facet.
+priv fn verify_closed_link_inputs(
+    cs: QuerySession, link: blood_core.Product, inputs: LinkInputs,
+) fails { QueryFault } {
+    if !(cs.reader.scope is .Roots) || inputs.units.len() == 0 { fail .Invalid }
+    let .Some(raw_target) = cs.reader.wave.parameters.get_view(close_target_key()) else {
+        fail .Invalid
+    }
+    let target = decode_answer<CloseTarget>(raw_target.view_of()) ?? fail .Invalid
+    if inputs.request.target != target.triple { fail .Invalid }
+    match link.subject {
+        .Member(id) => {
+            if inputs.request.state != target.state { fail .Invalid }
+            if inputs.request.exports.len() != target.exports.len() { fail .Invalid }
+            for i in 0..target.exports.len() {
+                if as_id(inputs.request.exports[i]) != target.exports[i] { fail .Invalid }
+            }
+            match inputs.request.roots {
+                .Main { entry } => if as_id(entry) != id { fail .Invalid }
+                .Tests { tests } => {
+                    if target.library() || tests.len() != 1 || as_id(tests[0]) != id ||
+                        inputs.cones.len() != 1 || inputs.cases.len() != 1 {
+                        fail .Invalid
+                    }
+                }
+            }
+        }
+        .Group(digest) => {
+            if link.specialization is .Some || target.library() || target.state is .Some {
+                fail .Invalid
+            }
+            if inputs.request.exports.len() != 0 || inputs.request.state is .Some { fail .Invalid }
+            let .Tests { tests } = inputs.request.roots else { fail .Invalid }
+            if tests.len() == 0 || inputs.cones.len() != tests.len() ||
+                inputs.cases.len() != tests.len() {
+                fail .Invalid
+            }
+            let rkey = test_cohort_param_key(digest)
+            let .Some(raw_roster) = cs.reader.wave.parameters.get_view(rkey) else {
+                fail .Invalid
+            }
+            if blood_core.digest(TEST_COHORT_ROSTER_DOMAIN, raw_roster.view_of()) != digest {
+                fail .Invalid
+            }
+            let roster = decode_answer<Vec<blood_core.DefId>>(raw_roster.view_of()) ?? fail .Invalid
+            let ri: u64 = 0
+            for i in 0..tests.len() {
+                if i > 0 && !lineage_before(tests[i - 1], tests[i]) { fail .Invalid }
+                while ri < roster.len() && lineage_before(as_lineage(roster[ri]), tests[i]) {
+                    ri += 1
+                }
+                if ri >= roster.len() || as_lineage(roster[ri]) != tests[i] { fail .Invalid }
+                ri += 1
+            }
+        }
+        _ => fail .Invalid
+    }
+    verify_link_member_rows(cs.reader.members, link, inputs.units.view_of())?
+}
+
+priv fn closed_lookup(
+    cs: QuerySession, link: blood_core.Product,
+) -> ClosedLookup needs { std.sys.Fs } fails { QueryFault } {
     let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold
     if !bypass {
         if cs.closed_full.get_cloned(link) is .Some(cached) {
             live_fence(cs)?
-            return cached
+            return .Hit(cached)
         }
     }
+    let memo: CloseMemo = if bypass { .Bypass } else { .Store }
     let disk_dir = if !bypass { cs.cache_dir.clone() } else { "" }
     let writable = !bypass && cs.close_cache_writable
-    let (program, pending) = closed_at_cached(mut cs.reader, link, disk_dir, writable, cs.index_kind, cs.result.replayed_from)?
+    .Miss { memo, disk_dir, writable }
+}
+
+priv fn closed_finish(
+    mut cs: QuerySession, link: blood_core.Product, memo: CloseMemo,
+    move program: ClosedBundle, move pending: Option<PendingCloseWrite>,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     live_fence(cs)?
     if move pending is .Some(write) {
         let guard = CloseLiveGuard { expected_owner: cs.result.owner, pin: cs.result.evaluated }
         close_commit_pending_write(move write, cs.reader.owner, cs.reader.cache.pin, guard)
     }
-    if !bypass && program.units.len() <= CLOSE_MEMO_MAX_UNITS && cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
+    if memo is .Store && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
+        cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_full.insert(link, program.clone())
     }
     program
+}
+
+pub fn QuerySession.closed(
+    mut cs: QuerySession, root: blood_core.Product,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    match closed_lookup(cs, link)? {
+        .Hit(cached) => cached
+        .Miss { memo, disk_dir, writable } => {
+            let (program, pending) = closed_at_cached(
+                mut cs.reader, link, disk_dir, writable, cs.index_kind, cs.result.replayed_from,
+            )?
+            closed_finish(mut cs, link, memo, move program, move pending)?
+        }
+    }
+}
+
+/// Close `root` using the `LinkInputs` already returned by `cs.selected_link(root)` on this same
+/// session, avoiding a second `.LinkInputs` unpack after `selected_link` moved it out of the
+/// session cache. Checks `inputs.request`, non-empty `inputs.units`, and every unit row's
+/// `(id, stamp)` against this session's decoded member table (failing `QueryFault.Invalid` on
+/// mismatch), without re-decoding or re-hashing the remaining fields; callers must pass the
+/// unmodified `LinkInputs` returned by `cs.selected_link(root)` on this session.
+pub fn QuerySession.closed_with_link(
+    mut cs: QuerySession, root: blood_core.Product, inputs: LinkInputs,
+) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
+    let link = selected_root(cs, root)?
+    verify_closed_link_inputs(cs, link, inputs)?
+    match closed_lookup(cs, link)? {
+        .Hit(cached) => cached
+        .Miss { memo, disk_dir, writable } => {
+            let (program, pending) = close_link_inputs_cached(
+                mut cs.reader, link, inputs, disk_dir, writable,
+                cs.index_kind, cs.result.replayed_from,
+            )?
+            closed_finish(mut cs, link, memo, move program, move pending)?
+        }
+    }
 }
 
 priv fn verify_closed_test_batch(links: Map<blood_core.Product, LinkInputs>, indexes: Map<blood_core.Product, CohortLinkIndex>, link: blood_core.Product, batch: SelectedTestBatch) fails { QueryFault } {
@@ -815,10 +942,7 @@ pub fn QuerySession.closed_test_batch(mut cs: QuerySession, batch: SelectedTestB
     }
     ensure_dev_link(mut cs.reader, link)?
     verify_closed_test_batch(cs.reader.links, cs.cohort_index, link, batch)?
-    for row in batch.link.units {
-        let proj = row.key.projection(row.counted)
-        if cs.reader.members.get_cloned((link, proj)) != .Some((row.id, row.stamp)) { fail QueryFault.Invalid }
-    }
+    verify_link_member_rows(cs.reader.members, link, batch.link.units.view_of())?
     let bypass = close_cache_env_bypass() || cs.reader.cache.mode is .Cold
     let batch_key: Option<blood_core.ContentDigest> = if !bypass && batch.link.units.len() <= CLOSE_MEMO_MAX_UNITS {
         .Some(blood_core.digest(CLOSE_BATCH_KEY_TAG, blood_core.packed(batch.link)))

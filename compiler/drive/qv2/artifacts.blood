@@ -1099,7 +1099,7 @@ fn qv2_artifacts(
         if emit_ir {
             prefetched = Map.new()
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
-            let prog = try { cs.closed(root.product)? } catch {
+            let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
             let library_prog = qv2_target_program(prog, env.shape.kind)
@@ -1166,7 +1166,7 @@ fn qv2_artifacts(
             sources_complete = true
         }
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
-        let prog = try { cs.closed(root.product)? } catch {
+        let prog = try { cs.closed_with_link(root.product, link)? } catch {
             why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
         }
         if !dev && release_dbg_warning(link, prog, .Build) is .Some(warning) { product.warnings.push(warning) }

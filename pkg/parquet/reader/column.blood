@@ -49,6 +49,13 @@ pub struct ColumnReader {
     /// Page positions from `use_offset_index`, or empty.
     priv pages: Vec<PageLocation> = [],
     priv next_page: u64 = 0,
+    /// Set when the chunk is encrypted.
+    priv cipher: Option<ModuleCipher> = .None,
+    /// The next page is a dictionary, which an encrypted chunk can't tell before decrypting its header.
+    priv expects_dictionary: bool = false,
+    priv data_pages: u64 = 0,
+    /// Decrypted page body.
+    priv plain: Vec<u8> = [],
 }
 
 /// Start reading leaf `column` of a row group. `file_len` bounds the offsets in the footer. When the
@@ -86,6 +93,8 @@ pub fn ColumnReader.new(
         dictionary: Values.new(leaf.phys_type, leaf.type_length),
         scratch: PageScratch { zstd: std.compress.zstd.DecompressScratch.new() },
         pending: Column.for_leaf(leaf),
+        cipher: chunk_cipher(meta, row_group, column)?,
+        expects_dictionary: (cm.dictionary_page_offset ?? 0) > 0,
     }
 }
 
@@ -170,7 +179,25 @@ pub fn ColumnReader.read_page(
     let visible: [u8] = window[0..std.num.min(window_end, r.end) - window_start]
     let offset: u64 = r.pos - window_start
     let no_stats: Option<Statistics> = .None
-    let (hdr, body_at) = read_page_header(visible, offset, r.options.limits, false, mut no_stats) catch {
+    // Decrypted header, and the file bytes it took up.
+    let header: Vec<u8> = []
+    let header_len: u64 = 0
+    let is_dictionary: bool = r.expects_dictionary
+    let ordinal: u64 = if indexed { r.next_page } else { r.data_pages }
+    if r.cipher is .Some(c) {
+        let left: u64 = r.end - r.pos
+        if left < 4 { fail .Truncated }
+        if visible.len() - offset < 4 { return .NeedBytes { at: r.pos, len: std.num.min(left, 65536) } }
+        header_len = module_length(visible[offset..visible.len()])?
+        if header_len > left { fail .Truncated }
+        if header_len > r.options.limits.max_page_bytes { fail .SizeLimit }
+        if header_len > visible.len() - offset { return .NeedBytes { at: r.pos, len: header_len } }
+        let module: u8 = if is_dictionary { MODULE_DICTIONARY_HEADER } else { MODULE_DATA_HEADER }
+        let _ = open_module(c, module, ordinal, visible[offset..offset + header_len], mut header)?
+    }
+    let sealed: bool = header_len > 0
+    let (hdr, header_end) = read_page_header(if sealed { header.view_of() } else { visible }, if sealed { 0 } else { offset }, r.options.limits, false, mut no_stats) catch {
+        Error.Truncated if sealed => fail .InvalidPage,
         Error.Truncated if window_end < r.end => {
             // The header is cut off, so ask for twice as much.
             let have: u64 = window_end - r.pos
@@ -179,6 +206,7 @@ pub fn ColumnReader.read_page(
         },
         e => fail e,
     }
+    let body_at: u64 = if sealed { offset + header_len } else { header_end }
     let size: u64 = hdr.compressed_page_size.to_u64()
     if size > visible.len() - body_at {
         let need: u64 = body_at - offset + size
@@ -187,6 +215,11 @@ pub fn ColumnReader.read_page(
     }
     let body: [u8] = visible[body_at..body_at + size]
     r.pos += body_at - offset + size
+    if sealed {
+        if is_dictionary != (hdr.page_type == .DictionaryPage) { fail .InvalidPage }
+        r.expects_dictionary = false
+        if !is_dictionary { r.data_pages += 1 }
+    }
     match hdr.page_type {
         .IndexPage => {},
         .DictionaryPage => {
@@ -194,7 +227,7 @@ pub fn ColumnReader.read_page(
             r.load_dictionary(hdr, body)?
         },
         .DataPage | .DataPageV2 => {
-            r.data_page(hdr, body, mut out)?
+            r.data_page(hdr, body, ordinal, mut out)?
             if indexed {
                 r.next_page += 1
                 let end: u64 = if r.next_page < r.pages.len() { r.pages[r.next_page].first_row_index.to_u64() } else { r.num_rows }
@@ -224,7 +257,7 @@ priv fn ColumnReader.check_crc(r: ColumnReader, hdr: PageHeader, body: [u8]) fai
     }
 }
 
-priv fn ColumnReader.load_dictionary(mut r: ColumnReader, hdr: PageHeader, body: [u8]) fails { Error } {
+priv fn ColumnReader.load_dictionary(mut r: ColumnReader, hdr: PageHeader, stored: [u8]) fails { Error } {
     let .Some(dh) = hdr.dictionary else { fail .InvalidDictionary }
     if r.has_dictionary { fail .InvalidDictionary }
     if dh.encoding != .Plain && dh.encoding != .PlainDictionary {
@@ -233,6 +266,9 @@ priv fn ColumnReader.load_dictionary(mut r: ColumnReader, hdr: PageHeader, body:
     let count: u64 = dh.num_values.to_u64()
     let size: u64 = hdr.uncompressed_page_size.to_u64()
     let limit: u64 = r.options.limits.max_page_bytes
+    r.plain.clear()
+    if r.cipher is .Some(c) { open_page(c, hdr, MODULE_DICTIONARY_PAGE, 0, stored, mut r.plain)? }
+    let body: [u8] = if r.cipher.is_some() { r.plain.view_of() } else { stored }
     if r.codec == .Uncompressed {
         if body.len() != size { fail .InvalidDictionary }
         decode_plain(body, count, limit, mut r.dictionary)?
@@ -254,7 +290,7 @@ priv fn data_page_shape(hdr: PageHeader, max_rep: u64) -> (u64, Option<u64>) fai
     (slots, if max_rep == 0 { .Some(slots) } else { .None })
 }
 
-priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, body: [u8], mut out: Column) fails { Error } {
+priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8], ordinal: u64, mut out: Column) fails { Error } {
     let (slots, known_rows) = data_page_shape(hdr, r.leaf.max_rep)?
     if slots > r.slots_left { fail .InvalidPage }
     r.slots_left -= slots
@@ -270,8 +306,11 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, body: [u8],
             return
         }
     }
-    r.check_crc(hdr, body)?
+    r.check_crc(hdr, stored)?
     if slots == 0 { return }
+    r.plain.clear()
+    if r.cipher is .Some(c) { open_page(c, hdr, MODULE_DATA_PAGE, ordinal, stored, mut r.plain)? }
+    let body: [u8] = if r.cipher.is_some() { r.plain.view_of() } else { stored }
     if whole {
         let rows: u64 = decode_data_page(
             hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
@@ -431,13 +470,27 @@ priv fn decode_values(
 
 /// Read a footer, with nested schemas allowed, from a file held in memory.
 pub fn read_metadata(file: [u8], limits: Limits) -> FileMetaData fails { Error } {
+    let (footer, sealed) = footer_of(file, limits)?
+    decode_footer(footer, sealed, .None)?
+}
+
+/// Read the footer of a file that may be encrypted. The result keeps the keys for reading its columns.
+/// A column whose key is missing only fails once it's read.
+pub fn read_encrypted_metadata(file: [u8], keys: DecryptionKeys, limits: Limits) -> FileMetaData fails { Error } {
+    let (footer, sealed) = footer_of(file, limits)?
+    decode_footer(footer, sealed, .Some(keys.clone()))?
+}
+
+/// Bytes of the footer without its length and magic, and whether it's encrypted.
+priv fn footer_of(file: [u8], limits: Limits) -> ([u8], bool) from { file } fails { Error } {
     let n: u64 = file.len()
     if n < 12 { fail .Truncated }
-    if !has_parquet_magic(file, 0) || !has_parquet_magic(file, n - 4) { fail .InvalidMagic }
+    let sealed: bool = has_encrypted_magic(file, 0) && has_encrypted_magic(file, n - 4)
+    if !sealed && (!has_parquet_magic(file, 0) || !has_parquet_magic(file, n - 4)) { fail .InvalidMagic }
     let len: u64 = std.bytes.load_u32_le(file, n - 8).to_u64()
     if len == 0 || len > n - 12 { fail .InvalidFooterLength }
     if len > limits.max_footer_bytes { fail .SizeLimit }
-    decode_file_metadata(file[n - 8 - len..n - 8], false)?
+    (file[n - 8 - len..n - 8], sealed)
 }
 
 /// Values of a column chunk's dictionary page, or `.None` unless every data page uses the dictionary.

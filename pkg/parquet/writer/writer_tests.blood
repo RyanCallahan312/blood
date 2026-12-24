@@ -226,3 +226,32 @@ test "a bloom filter holds every value written" {
     }
     assert hits < 40
 }
+
+priv fn number_and_text(n: u64) -> Vec<Column> {
+    let text = Values.new(.ByteArray, 0)
+    text.bytes = Vec.filled(n * 100, 'x')
+    text.offsets = [i * 100 for i in 0..n + 1]
+    [Column { values: sample_values(.Int32, 0, n), num_rows: n }, Column { values: move text, num_rows: n }]
+}
+
+test "a row group that fails to write leaves nothing behind" {
+    // An encrypted chunk can't hold more than 32,768 pages, and here the second column needs 40,000.
+    let encryption = EncryptionOptions { footer_key: Key.new(b"0123456789abcdef")?, seed: Key.new(b"0123456789abcdef0123456789abcdef")? }
+    let options = WriteOptions { max_page_bytes: 100, encryption: .Some(move encryption), column: ColumnOptions { dictionary: false } }
+    let w = FileWriter.new([
+        SchemaElement.group("schema", .Required, 2),
+        SchemaElement.column("a", .Required, .Int32),
+        SchemaElement.column("b", .Required, .ByteArray),
+    ], move options)?
+    w.write_row_group(number_and_text(10))?
+    let first = w.take_output()
+    assert (try w.write_row_group(number_and_text(40000))) is .Err(.InvalidArgument(_) | .SizeLimit)
+    assert w.take_output().is_empty()
+    w.write_row_group(number_and_text(20))?
+    let (rest, _) = FileWriter.finish(move w)?
+    first.append_copy(rest)
+    let meta = read_encrypted_metadata(first, DecryptionKeys { footer: .Some(Key.new(b"0123456789abcdef")?) }, Limits.default())?
+    assert meta.num_rows == 30 && meta.row_groups.len() == 2
+    assert read_column(first, meta, 1, 0, ReadOptions {})?.values == sample_values(.Int32, 0, 20)
+    assert read_column(first, meta, 1, 1, ReadOptions {})?.values.len() == 20
+}

@@ -336,6 +336,8 @@ pub struct FileMetaData {
     pub footer_signing_key_metadata: Option<Vec<u8>> = .None,
     /// Bytes of a binary protocol extension (field 32767), which this package keeps but can't read.
     pub extension: Option<Vec<u8>> = .None,
+    /// Set when the footer was read with keys.
+    priv decryptor: Option<FileDecryptor> = .None,
 }
 
 /// Parquet `DataPageHeader` (V1).

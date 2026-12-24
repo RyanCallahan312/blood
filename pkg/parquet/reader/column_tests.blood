@@ -28,3 +28,48 @@ test "selecting rows keeps repeated values with their row" {
     assert out.def_levels == [0, 1, 1, 1]
     assert out.rep_levels == [0, 0, 1, 1]
 }
+
+test "V1 pages may start inside a row, and index pages are skipped" {
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+    schema.append_move(schema_list("l", false, [SchemaElement.column("element", .Required, .Int32)]))
+    let c = Column { values: Values.new(.Int32, 0), max_def: 1, max_rep: 1, num_rows: 3, def_levels: Vec.filled(6, 1), rep_levels: [0, 1, 1, 1, 0, 0] }
+    c.values.i32s = [1, 2, 3, 4, 5, 6]
+    let w = FileWriter.new(move schema, WriteOptions { page_index: false, column: ColumnOptions { statistics: false } })?
+    w.write_row_group([c.clone()])?
+    let (_, meta) = FileWriter.finish(move w)?
+    // Replace the pages with an index page and three data pages, split after the 2nd and 5th value.
+    let file: Vec<u8> = std.bytes.of_str("PAR1")
+    let empty_page = PageHeader { page_type: .IndexPage, uncompressed_page_size: 3, compressed_page_size: 3, crc: .None, data_v1: .None, data_v2: .None, dictionary: .None }
+    write_page_header(mut file, empty_page, .None)
+    file.push_bytes([9u8, 9, 9])
+    for span in [(0u64, 2u64), (2, 5), (5, 6)] {
+        let body: Vec<u8> = []
+        let counts: Vec<i64> = [0, 0]
+        encode_levels(c.rep_levels.view_of()[span.0..span.1], 1, .Rle, true, mut counts, mut body)
+        encode_levels(c.def_levels.view_of()[span.0..span.1], 1, .Rle, true, mut counts, mut body)
+        encode_plain(c.values, span.0, span.1, mut body)
+        let size: i32 = body.len().to_i32()
+        let h = DataPageHeader { num_values: (span.1 - span.0).to_i32(), encoding: .Plain, def_level_encoding: .Rle, rep_level_encoding: .Rle }
+        write_page_header(mut file, PageHeader { page_type: .DataPage, uncompressed_page_size: size, compressed_page_size: size, crc: .None, data_v1: .Some(h), data_v2: .None, dictionary: .None }, .None)
+        file.push_bytes(body)
+    }
+    let .Some(m) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidPage }
+    let changed: ColumnMetaData = m.clone()
+    changed.codec = .Uncompressed
+    changed.dictionary_page_offset = .None
+    changed.data_page_offset = 4
+    changed.total_compressed_size = file.len().to_i64() - 4
+    meta.row_groups[0].columns[0].meta_data = .Some(move changed)
+    let at: u64 = file.len()
+    meta.write_into(mut file)
+    finish_footer(mut file, at, "PAR1")?
+    let parsed = read_metadata(file, Limits.default())?
+    let all = read_column(file, parsed, 0, 0, ReadOptions {})?
+    assert all.values.i32s == c.values.i32s && all.rep_levels == c.rep_levels && all.num_rows == 3
+    let expected: Vec<Vec<i32>> = [[1, 2, 3, 4], [5], [6]]
+    for i in 0..3u64 {
+        let one = read_column(file, parsed, 0, 0, ReadOptions { rows: .Some([RowRange { start: i, end: i + 1 }]) })?
+        assert one.values.i32s == expected[i] && one.num_rows == 1
+    }
+    assert read_page_headers(file, parsed, 0, 0, Limits.default())?.len() == 4
+}

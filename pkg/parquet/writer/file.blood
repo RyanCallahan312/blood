@@ -59,7 +59,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
         }
     }
     let meta = FileMetaData {
-        version: 2,
+        version: options.file_version,
         schema: move schema,
         leaves: move leaves,
         num_rows: 0,
@@ -67,6 +67,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
         key_value_metadata: options.key_value_metadata.clone(),
         created_by: .Some(options.created_by.clone()),
         column_orders: move orders,
+        extension: options.footer_extension.clone(),
     }
     let encryptor: Option<FileEncryptor> = .None
     let seed = Key { bytes: [] }

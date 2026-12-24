@@ -34,12 +34,21 @@ priv enum DirState {
 @derive(Copy)
 priv enum IndexState { Empty, Pending, Ready(Indexes), Damaged(blood_core.ContentDigest) }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum LeafState {
     Empty
     Pending
     Ready { start: u64, count: u64 }
     Damaged
+}
+
+/// Waiting slot for an absent leaf digest in `PinRoute.pending_leaves`.
+/// When two slots or trees share an absent digest, it degrades to `.Shared`
+/// and both stay `.Pending` (falling back to [[leaf_range]]).
+@derive(Copy, Eq)
+priv enum PendingLeaf {
+    One { slot: RouteSlot, index: u32 }
+    Shared
 }
 
 /// Packed byte bounds of one validated `(key, value)` cell inside a radix leaf.
@@ -60,6 +69,7 @@ priv struct RootRoute {
     priv leaf_states: Vec<LeafState> = []
     priv leaf_heads: Vec<u64> = []
     priv leaf_spans: Vec<LeafSpan> = []
+    priv indexed_leaves: std.BTreeMap<blood_core.ContentDigest, LeafState> = std.BTreeMap.new()
 }
 
 priv struct PinRoute {
@@ -67,7 +77,7 @@ priv struct PinRoute {
     priv leaves_indexed: bool = false
     indexes_at: blood_core.ContentDigest = blood_core.ContentDigest.zero()
     indexes_state: IndexState = .Empty
-    priv pending_leaves: Map<blood_core.ContentDigest, u64> = Map.new()
+    priv pending_leaves: std.BTreeMap<blood_core.ContentDigest, PendingLeaf> = std.BTreeMap.new()
     definitions: RootRoute = RootRoute {}
     bindings: RootRoute = RootRoute {}
     assets: RootRoute = RootRoute {}

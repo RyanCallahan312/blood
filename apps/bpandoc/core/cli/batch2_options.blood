@@ -212,6 +212,7 @@ priv fn cob_template_context_set_option_bools(mut ctx: TemplateContext, lof: boo
 pub struct CobTemplateHeadParts {
     pub pkg_lines: str
     pub early_pkg_lines: str
+    pub table_pkg_lines: str
     pub late_pkg_lines: str
     pub documentclass: str
 }

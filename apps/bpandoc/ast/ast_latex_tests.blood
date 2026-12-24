@@ -1988,3 +1988,35 @@ test "ast latex caption positions reorder figures and tables" {
     assert tab_above == "\\begin{longtable}[]{@{}l@{}}\n\\caption{Cap}\\tabularnewline\n\\toprule\\noalign{}\nH \\\\\n\\midrule\\noalign{}\n\\endfirsthead\n\\toprule\\noalign{}\nH \\\\\n\\midrule\\noalign{}\n\\endhead\n\\bottomrule\\noalign{}\n\\endlastfoot\nC \\\\\n\\end{longtable}\n"
     assert tab_below == "\\begin{longtable}[]{@{}l@{}}\n\\toprule\\noalign{}\nH \\\\\n\\midrule\\noalign{}\n\\endhead\n\\bottomrule\\noalign{}\n\\tabularnewline\n\\caption{Cap}\n\\endlastfoot\nC \\\\\n\\end{longtable}\n"
 }
+
+test "ast latex standalone tables preamble rules" {
+    let table_md: str = "| a | b |\n|---|---|\n| 1 | 2 |\n"
+    let with_table: str = alt_render_md(table_md, true, "auto", 72u64)?
+    let tables_block: str = r####"\usepackage{longtable,booktabs,array}
+\usepackage{caption}
+\captionsetup[table]{skip=6pt}
+\newcounter{none} % for unnumbered tables
+\usepackage{calc} % for calculating minipage widths
+% Correct order of tables after \paragraph or \subparagraph
+\usepackage{etoolbox}
+\makeatletter
+\patchcmd\longtable{\par}{\if@noskipsec\mbox{}\fi\par}{}{}
+\makeatother
+\setlength{\emergencystretch}{3em}"####
+    assert with_table.contains(tables_block)
+    let no_table: str = alt_render_md("# Hi\n", true, "auto", 72u64)?
+    assert !no_table.contains("longtable,booktabs,array")
+    let yes_vars: Vec<CliVar> = Vec.new<CliVar>()
+    yes_vars.push(CliVar { key: "tables", value: "true" })
+    let plain_src: str = r####"{"pandoc-api-version":[1,24],"meta":{},"blocks":[{"t":"Para","c":[{"t":"Str","c":"Hi"}]}]}"####
+    let forced: str = alt_render_cite_cfg(plain_src, true, 200u64, LatexCiteMode.Off, yes_vars.view_of())?
+    assert forced.contains("\\usepackage{longtable,booktabs,array}")
+    let no_vars: Vec<CliVar> = Vec.new<CliVar>()
+    no_vars.push(CliVar { key: "tables", value: "" })
+    let md_src: str = r####"{"pandoc-api-version":[1,24],"meta":{},"blocks":[{"t":"Table","c":[["",[],[]],[null,[{"t":"Plain","c":[{"t":"Str","c":"Caption"}]}]],[[{"t":"AlignLeft"},{"t":"ColWidthDefault"}],[{"t":"AlignRight"},{"t":"ColWidthDefault"}]],[["",[],[]],[[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"H1"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"H2"}]}]]]]]],[[["",[],[]],0,[],[[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"a"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"b"}]}]]]],[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"c"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"d"}]}]]]]]]],[["",[],[]],[]]]}]}"####
+    let suppressed: str = alt_render_cite_cfg(md_src, true, 200u64, LatexCiteMode.Off, no_vars.view_of())?
+    assert !suppressed.contains("longtable,booktabs,array")
+    let false_meta: str = r####"{"pandoc-api-version":[1,24],"meta":{"tables":{"t":"MetaBool","c":false}},"blocks":[{"t":"Table","c":[["",[],[]],[null,[{"t":"Plain","c":[{"t":"Str","c":"Caption"}]}]],[[{"t":"AlignLeft"},{"t":"ColWidthDefault"}],[{"t":"AlignRight"},{"t":"ColWidthDefault"}]],[["",[],[]],[[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"H1"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"H2"}]}]]]]]],[[["",[],[]],0,[],[[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"a"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"b"}]}]]]],[["",[],[]],[[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"c"}]}]],[["",[],[]],{"t":"AlignDefault"},1,1,[{"t":"Plain","c":[{"t":"Str","c":"d"}]}]]]]]]],[["",[],[]],[]]]}]}"####
+    let meta_off: str = alt_render(false_meta, true, "auto", 72u64)?
+    assert !meta_off.contains("longtable,booktabs,array")
+}

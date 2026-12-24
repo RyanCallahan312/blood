@@ -14,6 +14,8 @@ pub struct HtmlTocOptions {
     pub title_prefix: str = ""
     pub css: Vec<str> = []
     pub html4: bool = false
+    pub lang: str = ""
+    pub dir: str = ""
 }
 
 /// One collected TOC heading. label is the rendered break-marker HTML stream for the

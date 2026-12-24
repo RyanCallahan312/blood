@@ -152,7 +152,7 @@ priv fn render_latex_with_options(
     let before_inc: str = include_join_blank(includes.include_before.view_of())
     let after_inc: str = include_join_blank(includes.include_after.view_of())
     let out = std.bytes.Bytes.with_capacity(body.len() + title.len * 2 + 3300 + header_inc.len + before_inc.len + after_inc.len)
-    al_push_template_head(mut out, Vec.new<str>(), CobTemplateHeadParts { pkg_lines: header_inc, early_pkg_lines: "", late_pkg_lines: "", documentclass: documentclass.clone() })?
+    al_push_template_head(mut out, Vec.new<str>(), CobTemplateHeadParts { pkg_lines: header_inc, early_pkg_lines: "", table_pkg_lines: "", late_pkg_lines: "", documentclass: documentclass.clone() })?
     out.push_str("\\hypersetup{\n")
     if title.len > 0 {
         out.push_str("  pdftitle={")

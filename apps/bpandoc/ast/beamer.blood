@@ -1210,6 +1210,10 @@ priv fn ab_render_standalone(
         al_append_highlight_preamble(mut early, opts.highlight_style)
         out.push_str(early)
     }
+    let table_budget: u64 = 0u64
+    let body_has_tables: bool = al_blocks_have_table(doc.arena, doc.blocks, 1u64, mut table_budget)?
+    let emit_tables: bool = al_template_var_truthy(doc.arena, meta, vars.view_of(), "tables", body_has_tables)?
+    if emit_tables { out.push_str(AL_BEAMER_TABLES_PREAMBLE) }
     if babel_lang.len > 0u64 {
         out.push_str("\\ifLuaTeX\n\\usepackage[bidi=basic,shorthands=off]{babel}\n\\else\n\\usepackage[bidi=default,shorthands=off]{babel}\n\\fi\n\\ifLuaTeX\n  \\usepackage{selnolig} % disable illegal ligatures\n\\fi\n")
     }

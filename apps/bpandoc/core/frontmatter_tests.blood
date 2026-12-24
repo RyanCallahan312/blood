@@ -126,3 +126,10 @@ test "CLI syntax-highlighting none and heading shift preserve document fields" {
         _ => assert false,
     }
 }
+
+test "frontmatter preserves dir metadata alongside lang" {
+    let fm = frontmatter_extract("---\nlang: en\ndir: rtl\n---\nBody.\n")
+    assert fm.body == "Body.\n"
+    assert fm.meta_json.contains("\"lang\":{\"t\":\"MetaInlines\"")
+    assert fm.meta_json.contains("\"dir\":{\"t\":\"MetaInlines\",\"c\":[{\"t\":\"Str\",\"c\":\"rtl\"}]}")
+}

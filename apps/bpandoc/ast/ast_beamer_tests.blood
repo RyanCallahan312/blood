@@ -1337,3 +1337,28 @@ x & y \\
     let opts: BeamerOptions = abt_opts(false, 1u64, false, false)
     assert abt_render_doc(src, false, "auto", 72u64, false, opts)? == want
 }
+
+test "ast beamer standalone tables preamble rules" {
+    let md: str = "| a | b |\n|---|---|\n| 1 | 2 |\n"
+    let opts: BeamerOptions = abt_opts(false, 1u64, false, false)
+    let with_table: str = abt_render_md(md, true, false, opts)?
+    let tables_block: str = r####"\usepackage{longtable,booktabs,array}
+\usepackage{caption}
+\captionsetup[table]{skip=6pt}
+\newcounter{none} % for unnumbered tables
+\usepackage{calc} % for calculating minipage widths
+\usepackage{caption}
+% Make caption package work with longtable
+\makeatletter
+\def\fnum@table{\tablename~\thetable}
+\makeatother
+\setlength{\emergencystretch}{3em}"####
+    assert with_table.contains(tables_block)
+    let no_table: str = abt_render_md("# Frame\n", true, false, opts)?
+    assert !no_table.contains("longtable,booktabs,array")
+    let vars: Vec<CliVar> = Vec.new<CliVar>()
+    vars.push(CliVar { key: "tables", value: "yes" })
+    let forced_opts: BeamerOptions = BeamerOptions { slide_level_set: false, slide_level: 1u64, incremental: false, number_sections: false, variables: vars }
+    let forced: str = abt_render_md("# Frame\n", true, false, forced_opts)?
+    assert forced.contains("\\usepackage{longtable,booktabs,array}")
+}

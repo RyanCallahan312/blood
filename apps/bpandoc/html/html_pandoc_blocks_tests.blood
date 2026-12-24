@@ -381,3 +381,36 @@ test "html list nesting budget rejects over-deep list depth" {
     assert hpb_list_depth_rejected(100000u64)?
     assert !hpb_list_depth_rejected(3u64)?
 }
+
+test "html standalone document lang and dir attributes" {
+    let doc: Document = Document { blocks: Vec.new<Block>(), meta_json: "{}" }
+    let opts: HtmlTocOptions = html_toc_options_default()
+    opts.lang = "en"
+    opts.dir = "rtl"
+    let out: Vec<u8> = render_html_with_options(move doc, true, "T", "", "none", 72u64, opts)?
+    assert std.text.starts_with(hpb_text(out), "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"en\" xml:lang=\"en\" dir=\"rtl\">\n")
+    let doc4: Document = Document { blocks: Vec.new<Block>(), meta_json: "{}" }
+    let opts4: HtmlTocOptions = html_toc_options_default()
+    opts4.lang = "fr-CA"
+    opts4.dir = "rtl"
+    opts4.html4 = true
+    let out4: Vec<u8> = render_html_with_options(move doc4, true, "T", "", "none", 72u64, opts4)?
+    assert std.text.starts_with(hpb_text(out4), "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"fr-CA\" xml:lang=\"fr-CA\" dir=\"rtl\">\n")
+}
+
+test "html python f-strings decorators and magic methods" {
+    let lines: str = "def __init__(self, name):\n    print(f\"hello {name}\")\n@decorator"
+    let b: Vec<Block> = Vec.new<Block>()
+    let r: Vec<Run> = Vec.new<Run>()
+    r.push(hpb_run(lines))
+    b.push(Block.Para { runs: move r, kind: "code", info: "python", quote_depth: 0 })
+    let out: Vec<u8> = render_html_with(Document { blocks: b, meta_json: "{}" }, false, "", "auto", 72u64)?
+    let expected: str = """
+<div class="sourceCode" id="cb1"><pre
+class="sourceCode python"><code class="sourceCode python"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">def</span> <span class="fu">__init__</span>(<span class="va">self</span>, name):</span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>    <span class="bu">print</span>(<span class="ss">f&quot;hello </span><span class="sc">{</span>name<span class="sc">}</span><span class="ss">&quot;</span>)</span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="at">@decorator</span></span></code></pre></div>
+
+"""
+    assert hpb_text(out) == expected
+}

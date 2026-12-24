@@ -285,7 +285,7 @@ priv fn render_html_with_options_raw(
     }
     let highlight_styles: bool = html_pd_text_contains(body.view_of(), "<div class=\"sourceCode\"")
     let quotes_css: bool = options.html_q_tags && (body_quotes || html_meta_json_has_quoted(meta_json))
-    html_pd_standalone_document(body.view_of(), meta, head_out, head_title_html, title_html, toc_bytes.view_of(), mode, columns, math_standalone, standalone_has_math, highlight_styles, options.highlight_style, includes, options.title_prefix.clone(), options.css.view_of(), options.html4, quotes_css)?
+    html_pd_standalone_document(body.view_of(), meta, head_out, head_title_html, title_html, toc_bytes.view_of(), mode, columns, math_standalone, standalone_has_math, highlight_styles, options.highlight_style, includes, options.title_prefix, options.css.view_of(), options.html4, quotes_css, options.lang, options.dir)?
 }
 
 priv fn html_pd_mark_breaks(mut stream: std.bytes.Bytes, text: str) {
@@ -589,6 +589,35 @@ priv fn html_pd_trim_document_css(after_title: str) -> str {
     }
 }
 
+/// Emit a quoted root-tag attribute value, escaping double quotes so template
+/// variables cannot terminate the attribute.
+priv fn html_pd_out_dquoted(mut out: std.bytes.Bytes, value: str) fails { Fault } {
+    let bytes: [u8] = value
+    for i in 0..bytes.len {
+        if bytes[i] == '"' {
+            html_pd_out_str(mut out, "&quot;")?
+        } else {
+            html_pd_out_byte(mut out, bytes[i])?
+        }
+    }
+}
+
+/// Emit the root `<html>` `lang`/`xml:lang`/`dir` attributes from template values.
+priv fn html_pd_out_html_lang_attrs(mut out: std.bytes.Bytes, lang: str, dir: str) fails { Fault } {
+    if lang.len > 0u64 {
+        html_pd_out_str(mut out, " lang=\"")?
+        html_pd_out_dquoted(mut out, lang)?
+        html_pd_out_str(mut out, "\" xml:lang=\"")?
+        html_pd_out_dquoted(mut out, lang)?
+        html_pd_out_byte(mut out, '"')?
+    }
+    if dir.len > 0u64 {
+        html_pd_out_str(mut out, " dir=\"")?
+        html_pd_out_dquoted(mut out, dir)?
+        html_pd_out_byte(mut out, '"')?
+    }
+}
+
 /// Assemble the shared Pandoc 3.15 standalone HTML5 chrome around rendered body bytes.
 /// `body_title_html` is the already HTML-escaped/rendered title-block heading content;
 /// an empty string omits the title block while still writing head title metadata.
@@ -610,20 +639,22 @@ priv fn html_pd_standalone_document(
     css: [str],
     html4: bool,
     quotes_css: bool,
+    lang: str,
+    dir: str,
 ) -> Vec<u8> fails { Fault } {
     let header_inc: str = include_join_indent2(includes.header_includes.view_of())
     let before_body: str = include_join_nl(includes.include_before.view_of())
     let after_body: str = include_join_nl(includes.include_after.view_of())
     let out = std.bytes.Bytes.with_capacity(512u64)
-    let prefix: str = HTML_PD_STANDALONE_PREFIX
     let marker: str = "  <title>"
     if html4 {
-        html_pd_out_str(mut out, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n  <meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\" />\n  <meta http-equiv=\"Content-Style-Type\" content=\"text/css\" />\n  <meta name=\"generator\" content=\"pandoc 3.15\" />\n")?
-    } else if std.text.ends_with(prefix, marker) {
-        let cut: u64 = prefix.len - marker.len
-        html_pd_out_str(mut out, prefix[0..cut])?
+        html_pd_out_str(mut out, "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">\n<html xmlns=\"http://www.w3.org/1999/xhtml\"")?
+        html_pd_out_html_lang_attrs(mut out, lang, dir)?
+        html_pd_out_str(mut out, ">\n<head>\n  <meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\" />\n  <meta http-equiv=\"Content-Style-Type\" content=\"text/css\" />\n  <meta name=\"generator\" content=\"pandoc 3.15\" />\n")?
     } else {
-        html_pd_out_str(mut out, prefix)?
+        html_pd_out_str(mut out, HTML_PD_STANDALONE_OPEN)?
+        html_pd_out_html_lang_attrs(mut out, lang, dir)?
+        html_pd_out_str(mut out, HTML_PD_STANDALONE_HEAD)?
     }
     for i in 0..meta.authors.len() {
         html_pd_out_str(mut out, "  <meta name=\"author\" content=\"")?

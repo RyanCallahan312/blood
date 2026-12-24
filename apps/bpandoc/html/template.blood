@@ -52,7 +52,8 @@
 /// header are assembled dynamically in html_pandoc.blood.
 namespace bpandoc
 
-priv const HTML_PD_STANDALONE_PREFIX: str = "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"generator\" content=\"pandoc 3.15\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, user-scalable=yes\" />\n  <title>"
+priv const HTML_PD_STANDALONE_OPEN: str = "<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\""
+priv const HTML_PD_STANDALONE_HEAD: str = ">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"generator\" content=\"pandoc 3.15\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, user-scalable=yes\" />\n"
 
 priv const HTML_PD_STANDALONE_AFTER_TITLE: str = """
 </title>

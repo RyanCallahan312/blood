@@ -1,4 +1,4 @@
-/// Native Markdown YAML frontmatter extraction for the title/author/date/lang/pagetitle and include metadata subset.
+/// Native Markdown YAML frontmatter extraction for the title/author/date/lang/dir/pagetitle and include metadata subset.
 namespace bpandoc
 
 pub struct Frontmatter {
@@ -91,7 +91,8 @@ priv fn fm_ensure_field(mut fields: Vec<FmField>, key: str) -> u64 {
 }
 
 priv fn fm_key_supported(key: str) -> bool {
-    key == "title" || key == "author" || key == "date" || key == "lang" || key == "pagetitle"
+    key == "title" || key == "author" || key == "date" || key == "lang" || key == "dir"
+        || key == "pagetitle"
         || key == "header-includes" || key == "include-before" || key == "include-after"
 }
 
@@ -133,7 +134,7 @@ priv fn fm_write_inlines(mut w: std.json.Writer, text: str) {
 }
 
 /// Extract a leading YAML metadata block (`---` ... `---`/`...`) with the native
-/// title/author/date/lang/pagetitle/header-includes/include-before/include-after scalar/list
+/// title/author/date/lang/dir/pagetitle/header-includes/include-before/include-after scalar/list
 /// subset. Other keys are ignored; the returned body starts after the closing delimiter and
 /// `meta_json` is a Pandoc metadata object or `"{}"`.
 pub fn frontmatter_extract(src: str) -> Frontmatter {

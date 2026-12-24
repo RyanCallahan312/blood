@@ -693,6 +693,116 @@ priv fn al_meta_bool_truthy(arena: AstArena, meta: [AstMetaEntry], key: str) -> 
     }
 }
 
+/// Pandoc template truthiness for a metadata value (`$if(key)$`): booleans use their
+/// value, strings/inlines/blocks are true when nonempty, lists when any item is true.
+priv fn al_meta_template_truthy(arena: AstArena, id: AstMetaId, depth: u64, mut budget: u64) -> bool fails { Fault } {
+    al_depth(depth)?
+    let metas: [AstMetaValue] = arena.metas.view_of()
+    if id.index >= metas.len() { fail Fault.Format }
+    budget += 1u64
+    if budget > AL_MAX_NODES { fail Fault.Format }
+    match metas[id.index] {
+        .Bool { value } => value,
+        .String { value } => value.len > 0u64,
+        .Map { .. } => true,
+        .List { items } => {
+            for i in 0..items.len() {
+                if al_meta_template_truthy(arena, items[i], depth + 1u64, mut budget)? { return true }
+            }
+            false
+        },
+        .Inlines { .. } | .Blocks { .. } => {
+            let b: u64 = 0u64
+            let t: str = al_meta_raw_text(arena, id, depth + 1u64, mut b)?
+            t.len > 0u64
+        },
+    }
+}
+
+/// Resolve a template boolean variable: explicit CLI values override metadata, and
+/// absent sources fall back to the writer-detected default.
+priv fn al_template_var_truthy(
+    arena: AstArena,
+    meta: [AstMetaEntry],
+    variables: [CliVar],
+    key: str,
+    default_value: bool,
+) -> bool fails { Fault } {
+    let present: bool = false
+    let truthy: bool = false
+    for i in 0..variables.len() {
+        if variables[i].key == key {
+            present = true
+            if variables[i].value.len > 0u64 { truthy = true }
+        }
+    }
+    if present { return truthy }
+    match al_meta_lookup(meta, key) {
+        Option.Some(id) => {
+            let budget: u64 = 0u64
+            return al_meta_template_truthy(arena, id, 1u64, mut budget)?
+        },
+        Option.None => {},
+    }
+    default_value
+}
+
+/// Whether any block in the document (including nested containers) is a table.
+priv fn al_blocks_have_table(arena: AstArena, ids: Vec<AstBlockId>, depth: u64, mut budget: u64) -> bool fails { Fault } {
+    al_depth(depth)?
+    let blocks: [AstBlock] = arena.blocks.view_of()
+    for i in 0..ids.len() {
+        let bid: AstBlockId = ids[i]
+        if bid.index >= blocks.len() { fail Fault.Format }
+        budget += 1u64
+        if budget > AL_MAX_NODES { fail Fault.Format }
+        match blocks[bid.index] {
+            .Table { .. } => return true,
+            .BlockQuote { blocks: k } | .Div { blocks: k, .. } | .Figure { blocks: k, .. } => {
+                if al_blocks_have_table(arena, k, depth + 1u64, mut budget)? { return true }
+            },
+            .OrderedList { items, .. } | .BulletList { items } => {
+                for j in 0..items.len() {
+                    if al_blocks_have_table(arena, items[j], depth + 1u64, mut budget)? { return true }
+                }
+            },
+            .DefinitionList { items } => {
+                for j in 0..items.len() {
+                    for d in 0..items[j].definitions.len() {
+                        if al_blocks_have_table(arena, items[j].definitions[d], depth + 1u64, mut budget)? { return true }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv const AL_TABLES_PREAMBLE: str = r#"\usepackage{longtable,booktabs,array}
+\usepackage{caption}
+\captionsetup[table]{skip=6pt}
+\newcounter{none} % for unnumbered tables
+\usepackage{calc} % for calculating minipage widths
+% Correct order of tables after \paragraph or \subparagraph
+\usepackage{etoolbox}
+\makeatletter
+\patchcmd\longtable{\par}{\if@noskipsec\mbox{}\fi\par}{}{}
+\makeatother
+"#;
+
+priv const AL_BEAMER_TABLES_PREAMBLE: str = r#"\usepackage{longtable,booktabs,array}
+\usepackage{caption}
+\captionsetup[table]{skip=6pt}
+\newcounter{none} % for unnumbered tables
+\usepackage{calc} % for calculating minipage widths
+\usepackage{caption}
+% Make caption package work with longtable
+\makeatletter
+\def\fnum@table{\tablename~\thetable}
+\makeatother
+"#;
+
 priv fn al_meta_list_items(arena: AstArena, id: AstMetaId) -> Vec<AstMetaId> {
     let out: Vec<AstMetaId> = Vec.new<AstMetaId>()
     let metas: [AstMetaValue] = arena.metas.view_of()
@@ -4876,6 +4986,7 @@ priv fn al_push_template_head(mut out: std.bytes.Bytes, langs: Vec<str>, parts: 
     out.push_str("}\n")
     out.push_str(LX_TEMPLATE_HEAD[dc_cls_end..mc_end].clone())
     out.push_str(parts.early_pkg_lines)
+    out.push_str(parts.table_pkg_lines)
     if langs.len() > 0u64 {
         out.push_str("\\ifLuaTeX\n\\usepackage[bidi=basic,shorthands=off]{babel}\n\\else\n\\usepackage[bidi=default,shorthands=off]{babel}\n\\fi\n\\ifLuaTeX\n  \\usepackage{selnolig} % disable illegal ligatures\n\\fi\n")
     }
@@ -5108,6 +5219,10 @@ priv fn render_ast_latex_with_settings(
     let header_inc: str = include_join_nl(options.includes.header_includes.view_of())
     let before_inc: str = include_join_blank(options.includes.include_before.view_of())
     let after_inc: str = include_join_blank(options.includes.include_after.view_of())
+    let table_budget: u64 = 0u64
+    let body_has_tables: bool = al_blocks_have_table(doc.arena, doc.blocks, 1u64, mut table_budget)?
+    let emit_tables: bool = al_template_var_truthy(doc.arena, doc.meta.view_of(), variables, "tables", body_has_tables)?
+    let table_pkg_lines: str = if emit_tables { AL_TABLES_PREAMBLE.clone() } else { "" }
     let out = std.bytes.Bytes.with_capacity(body.len() + 4096u64 + header_inc.len + before_inc.len + after_inc.len)
     let trimmed_lang: str = std.text.trim(lang_text).clone()
     let langs: Vec<str> = Vec.new<str>()
@@ -5171,7 +5286,7 @@ priv fn render_ast_latex_with_settings(
         out.push_str("  xmp=true}\n")
     }
     pkg_lines.push(header_inc)
-    al_push_template_head(mut out, langs, CobTemplateHeadParts { pkg_lines, early_pkg_lines, late_pkg_lines, documentclass: docclass })?
+    al_push_template_head(mut out, langs, CobTemplateHeadParts { pkg_lines, early_pkg_lines, table_pkg_lines, late_pkg_lines, documentclass: docclass })?
     let title_id_opt: Option<AstMetaId> = al_meta_lookup(doc.meta.view_of(), "title")
     let title_tex: str = match title_id_opt {
         Option.Some(id) => {

@@ -3577,6 +3577,16 @@ pub fn render_ast_html_with_options(mut doc: AstDocument, wrap: str, columns: u6
     } else {
         ""
     }
+    let page_lang: str = if template_entries_truthy(global_entries.view_of(), "lang") {
+        template_entries_display(global_entries.view_of(), "lang") ?? ""
+    } else {
+        ""
+    }
+    let page_dir: str = if template_entries_truthy(global_entries.view_of(), "dir") {
+        template_entries_display(global_entries.view_of(), "dir") ?? ""
+    } else {
+        ""
+    }
     let has_title_cli: bool = template_has_cli_key(options.variables.view_of(), options.variable_events.view_of(), "title")
     let body_title_from_cli: Option<str> = if has_title_cli {
         if template_entries_truthy(global_entries.view_of(), "title") {
@@ -3633,6 +3643,6 @@ pub fn render_ast_html_with_options(mut doc: AstDocument, wrap: str, columns: u6
     let empty_toc: Vec<u8> = Vec.new<u8>()
     let highlight_styles: bool = html_pd_text_contains(out.view_of(), "<div class=\"sourceCode\"")
     let quotes_css: bool = options.html_q_tags && (frag_used_q_tags || html_meta_json_has_quoted(meta_json))
-    let page: Vec<u8> = html_pd_standalone_document(out.view_of(), meta, head_title, head_is_html, body_title_html, empty_toc.view_of(), mode, columns, math_standalone, has_math, highlight_styles, options.highlight_style, options.includes, effective_title_prefix, effective_css.view_of(), options.html4, quotes_css)?
+    let page: Vec<u8> = html_pd_standalone_document(out.view_of(), meta, head_title, head_is_html, body_title_html, empty_toc.view_of(), mode, columns, math_standalone, has_math, highlight_styles, options.highlight_style, options.includes, effective_title_prefix, effective_css.view_of(), options.html4, quotes_css, page_lang, page_dir)?
     citeproc_standalone_css(move page)
 }

@@ -3213,6 +3213,16 @@ priv fn run_convert(move args: CliConvert, run: (str, str, [u8]) -> std.Result<s
         ""
     }
     let legacy_css: Vec<str> = template_entries_string_list(legacy_globals.view_of(), "css")
+    let legacy_lang: str = if template_entries_truthy(legacy_globals.view_of(), "lang") {
+        template_entries_display(legacy_globals.view_of(), "lang") ?? ""
+    } else {
+        ""
+    }
+    let legacy_dir: str = if template_entries_truthy(legacy_globals.view_of(), "dir") {
+        template_entries_display(legacy_globals.view_of(), "dir") ?? ""
+    } else {
+        ""
+    }
     let legacy_has_pt: bool = template_has_cli_key(variables.view_of(), variable_events.view_of(), "pagetitle")
     let legacy_has_title: bool = template_has_cli_key(variables.view_of(), variable_events.view_of(), "title")
     let legacy_pt_cli: Option<str> = if legacy_has_pt {
@@ -3248,6 +3258,8 @@ priv fn run_convert(move args: CliConvert, run: (str, str, [u8]) -> std.Result<s
         title_prefix: legacy_title_prefix,
         css: legacy_css,
         html4: output_is_html4,
+        lang: legacy_lang,
+        dir: legacy_dir,
     }
     let body_title_opt: Option<str> = meta_body_title(doc.meta_json)
     let head_title_opt: Option<str> = meta_head_title(doc.meta_json)

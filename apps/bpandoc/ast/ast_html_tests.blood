@@ -1858,3 +1858,25 @@ test "ast html id prefix expansion is bounded before rendering" {
     let doc: AstDocument = parse_ast(src)?
     assert aht_rejects_doc_opts(move doc, AstHtmlOptions { id_prefix: too_big })?
 }
+
+test "ast html standalone lang and dir attributes" {
+    let src: str = r##"{"pandoc-api-version":[1,24],"meta":{"lang":{"t":"MetaInlines","c":[{"t":"Str","c":"fr-CA"}]},"dir":{"t":"MetaString","c":"rtl"}},"blocks":[{"t":"Para","c":[{"t":"Str","c":"Body"}]}]}"##
+    let opts: AstHtmlOptions = AstHtmlOptions { standalone: true, stem_title: "-" }
+    let out: str = aht_render_options(src, "auto", 72u64, opts)?
+    assert out.starts_with("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"fr-CA\" xml:lang=\"fr-CA\" dir=\"rtl\">\n")
+    let vars: Vec<CliVar> = Vec.new<CliVar>()
+    vars.push(CliVar { key: "lang", value: "de" })
+    let vopts: AstHtmlOptions = AstHtmlOptions { standalone: true, stem_title: "-", variables: vars }
+    let vout: str = aht_render_options(src, "auto", 72u64, vopts)?
+    assert vout.starts_with("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"de\" xml:lang=\"de\" dir=\"rtl\">\n")
+    let evars: Vec<CliVar> = Vec.new<CliVar>()
+    evars.push(CliVar { key: "lang", value: "" })
+    let eopts: AstHtmlOptions = AstHtmlOptions { standalone: true, stem_title: "-", variables: evars }
+    let eout: str = aht_render_options(src, "auto", 72u64, eopts)?
+    assert eout.starts_with("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" dir=\"rtl\">\n")
+    let xvars: Vec<CliVar> = Vec.new<CliVar>()
+    xvars.push(CliVar { key: "lang", value: "a\"b" })
+    let xopts: AstHtmlOptions = AstHtmlOptions { standalone: true, stem_title: "-", variables: xvars }
+    let xout: str = aht_render_options(src, "auto", 72u64, xopts)?
+    assert xout.starts_with("<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" lang=\"a&quot;b\" xml:lang=\"a&quot;b\" dir=\"rtl\">\n")
+}

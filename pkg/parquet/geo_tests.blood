@@ -1,0 +1,95 @@
+namespace parquet
+
+test "statistics computed here match the ones in official files" {
+    provide { std.sys.SystemFs } {
+        let compared: u64 = 0
+        for name in ["geospatial", "geospatial-with-nan", "crs-default", "crs-srid", "crs-arbitrary-value", "crs-projjson", "geography-points", "geography-lines", "geography-polygons"] {
+            let file = std.sys.Fs.read("pkg/parquet/testdata/${name}.parquet")?
+            let meta = read_metadata(file, Limits.default())?
+            for g in 0..meta.row_groups.len() {
+                for i in 0..meta.leaves.len() {
+                    let .Some(m) = meta.row_groups[g].columns[i].meta_data else { fail Error.InvalidPage }
+                    let .Some(stored) = m.geospatial_statistics else { continue }
+                    let .Some(ours) = geospatial_statistics(read_column(file, meta, g, i, ReadOptions {})?.values, meta.leaves[i].logical_type) else {
+                        fail Error.InvalidPage
+                    }
+                    if !name.starts_with("geography") {
+                        assert ours == stored
+                    } else {
+                        assert ours.geospatial_types == stored.geospatial_types
+                        // The writer of these files widened its boxes by rounding on the sphere.
+                        assert ours.bbox.is_some() == (name == "geography-points")
+                        if ours.bbox is .Some(a) && stored.bbox is .Some(b) {
+                            let gap: f64 = std.num.max(std.num.max(a.xmin - b.xmin, b.xmax - a.xmax), std.num.max(a.ymin - b.ymin, b.ymax - a.ymax))
+                            assert gap >= 0.0 && gap < 0.000000001
+                        }
+                    }
+                    compared += 1
+                }
+            }
+        }
+        assert compared == 186
+    }
+}
+
+/// WKB of a point with the given type code and coordinates.
+priv fn point(code: u32, xs: [f64], little: bool) -> Vec<u8> {
+    let out: Vec<u8> = [if little { 1 } else { 0 }]
+    let head: [u8; 4] = [0; 4]
+    if little { std.bytes.store_u32_le_slice(mut head, 0, code) } else { std.bytes.store_u32_be_slice(mut head, 0, code) }
+    out.push_bytes(head)
+    for x in xs {
+        let bits: u64 = x.to_bits()
+        for k in 0..8u64 { out.push_byte((bits >> (if little { k } else { 7 - k } * 8)).to_u8()) }
+    }
+    out
+}
+
+priv fn geometries(items: Vec<Vec<u8>>) -> Values {
+    let v = Values.new(.ByteArray, 0)
+    for x in items {
+        v.bytes.push_bytes(x)
+        v.offsets.push(v.bytes.len())
+    }
+    v
+}
+
+test "bounds cover every axis, skip NaN and ignore bad WKB" {
+    let geometry: Option<LogicalType> = .Some(.Geometry { crs: .None })
+    let nan: f64 = std.f64.NAN
+    let v = geometries([point(3001, [1.0, 2.0, 3.0, 4.0], true), point(2001, [-1.0, nan, 9.0], false), point(1, [nan, nan], true)])
+    let .Some(st) = geospatial_statistics(v, geometry) else { fail Error.InvalidPage }
+    assert st.geospatial_types == [1, 2001, 3001]
+    let .Some(b) = st.bbox else { fail Error.InvalidPage }
+    assert (b.xmin, b.xmax, b.ymin, b.ymax) == (-1.0, 1.0, 2.0, 2.0)
+    assert b.zmin == .Some(3.0) && b.mmin == .Some(4.0) && b.mmax == .Some(9.0)
+    let .Some(empty) = geospatial_statistics(geometries([point(1, [nan, nan], true)]), geometry) else { fail Error.InvalidPage }
+    assert empty.bbox is .None
+    let whole = point(1, [1.0, 2.0], true)
+    for n in 0..whole.len() {
+        let part: Vec<u8> = []
+        part.push_bytes(whole.view_of()[0..n])
+        assert geospatial_statistics(geometries([move part]), geometry) is .None
+    }
+    // A collection that claims 4 billion members, and one nested too deeply.
+    assert geospatial_statistics(geometries([[1, 7, 0, 0, 0, 255, 255, 255, 255]]), geometry) is .None
+    let deep: Vec<u8> = []
+    for _ in 0..1000u64 { deep.push_bytes([1u8, 7, 0, 0, 0, 1, 0, 0, 0]) }
+    assert geospatial_statistics(geometries([move deep]), geometry) is .None
+}
+
+test "written files carry geospatial statistics that prune row groups" {
+    let element = SchemaElement.column("g", .Required, .ByteArray)
+    element.logical_type = .Some(.Geometry { crs: .None })
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), move element], WriteOptions {})?
+    for x in [0.0f64, 100.0] {
+        w.write_row_group([Column { values: geometries([point(1, [x, 5.0], true), point(1, [x + 10.0, 6.0], true)]), num_rows: 2 }])?
+    }
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let near = BoundingBox { xmin: 5.0, xmax: 6.0, ymin: 0.0, ymax: 9.0 }
+    assert row_group_may_intersect(meta, 0, 0, near)? && !row_group_may_intersect(meta, 1, 0, near)?
+    // This one wraps around the antimeridian, from 105 through 180 to -170.
+    let wrapped = BoundingBox { xmin: 105.0, xmax: -170.0, ymin: 0.0, ymax: 9.0 }
+    assert !row_group_may_intersect(meta, 0, 0, wrapped)? && row_group_may_intersect(meta, 1, 0, wrapped)?
+}

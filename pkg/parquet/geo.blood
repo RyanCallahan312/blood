@@ -1,0 +1,125 @@
+/// Bounds and types of geometries stored as well-known binary (WKB).
+namespace parquet
+
+/// Deepest nesting of geometry collections that statistics cover.
+priv const MAX_GEOMETRY_DEPTH: u64 = 32
+
+/// Bounds and type codes of the geometries seen so far.
+priv struct GeoBounds {
+    /// Lowest and highest X, Y, Z and M. An axis without values keeps its infinities.
+    priv low: [f64; 4] = [std.f64.INFINITY; 4],
+    priv high: [f64; 4] = [std.f64.NEG_INFINITY; 4],
+    priv types: Vec<i32> = [],
+    /// Only points, whose bounds don't depend on how edges curve.
+    priv only_points: bool = true,
+}
+
+/// Read position in one WKB value.
+priv struct WkbCursor {
+    priv at: u64 = 0,
+    priv little: bool = true,
+}
+
+priv fn wkb_u32(data: [u8], mut cur: WkbCursor) -> Option<u32> {
+    if data.len - cur.at < 4 { return .None }
+    let v: u32 = if cur.little { std.bytes.load_u32_le(data, cur.at) } else { std.bytes.load_u32_be(data, cur.at) }
+    cur.at += 4
+    .Some(v)
+}
+
+/// Add `count` coordinates to the bounds. False when the value ends too early.
+priv fn add_points(mut b: GeoBounds, data: [u8], mut cur: WkbCursor, count: u64, has_z: bool, has_m: bool) -> bool {
+    let axes: u64 = 2 + if has_z { 1 } else { 0 } + if has_m { 1 } else { 0 }
+    if count > (data.len - cur.at) / (axes * 8) { return false }
+    for _ in 0..count {
+        for k in 0..axes {
+            let bits: u64 = if cur.little { std.bytes.load_u64_le(data, cur.at) } else { std.bytes.load_u64_be(data, cur.at) }
+            cur.at += 8
+            let v: f64 = std.f64.from_bits(bits)
+            // NaN stands for a missing coordinate, as in an empty point.
+            if v != v { continue }
+            let axis: u64 = if k == 2 && !has_z { 3 } else { k }
+            if v < b.low[axis] { b.low[axis] = v }
+            if v > b.high[axis] { b.high[axis] = v }
+        }
+    }
+    true
+}
+
+/// Add one geometry, with the ones inside it. False when it isn't valid WKB.
+priv fn add_wkb(mut b: GeoBounds, data: [u8], mut cur: WkbCursor, depth: u64) -> bool {
+    if depth > MAX_GEOMETRY_DEPTH || cur.at >= data.len || data[cur.at] > 1 { return false }
+    cur.little = data[cur.at] == 1
+    cur.at += 1
+    let .Some(code) = wkb_u32(data, mut cur) else { return false }
+    let kind: u32 = code % 1000
+    if code >= 4000 || kind == 0 || kind > 7 { return false }
+    let has_z: bool = code / 1000 == 1 || code / 1000 == 3
+    let has_m: bool = code / 1000 >= 2
+    if depth == 0 && !b.types.contains(code.to_i32()) { b.types.push(code.to_i32()) }
+    if kind != 1 && kind != 4 && kind != 7 { b.only_points = false }
+    if kind == 1 { return add_points(mut b, data, mut cur, 1, has_z, has_m) }
+    let .Some(count) = wkb_u32(data, mut cur) else { return false }
+    if kind == 2 { return add_points(mut b, data, mut cur, count.to_u64(), has_z, has_m) }
+    for _ in 0..count {
+        if kind == 3 {
+            let .Some(points) = wkb_u32(data, mut cur) else { return false }
+            if !add_points(mut b, data, mut cur, points.to_u64(), has_z, has_m) { return false }
+        } else if !add_wkb(mut b, data, mut cur, depth + 1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Statistics of a geometry or geography column, or `.None` when a value isn't valid ISO WKB. A geography
+/// gets a bounding box only when it holds nothing but points: its edges can reach past their ends.
+priv fn geospatial_statistics(v: Values, logical: Option<LogicalType>) -> Option<GeospatialStatistics> {
+    let sphere: bool = false
+    match logical {
+        .Some(.Geometry(_)) => {},
+        .Some(.Geography { .. }) => sphere = true,
+        _ => return .None,
+    }
+    let b = GeoBounds {}
+    for i in 0..v.len() {
+        let data = v.bytes_at(i)
+        let cur = WkbCursor {}
+        if !add_wkb(mut b, data, mut cur, 0) || cur.at != data.len { return .None }
+    }
+    b.types.sort()
+    let box: Option<BoundingBox> = .None
+    let in_range: bool = b.low[0] >= -180.0 && b.high[0] <= 180.0 && b.low[1] >= -90.0 && b.high[1] <= 90.0
+    if b.low[0] <= b.high[0] && b.low[1] <= b.high[1] && (!sphere || (b.only_points && in_range)) {
+        let has_z: bool = b.low[2] <= b.high[2]
+        let has_m: bool = b.low[3] <= b.high[3]
+        box = .Some(BoundingBox {
+            xmin: b.low[0], xmax: b.high[0], ymin: b.low[1], ymax: b.high[1],
+            zmin: if has_z { .Some(b.low[2]) } else { .None }, zmax: if has_z { .Some(b.high[2]) } else { .None },
+            mmin: if has_m { .Some(b.low[3]) } else { .None }, mmax: if has_m { .Some(b.high[3]) } else { .None },
+        })
+    }
+    .Some(GeospatialStatistics { bbox: move box, geospatial_types: move b.types })
+}
+
+priv fn x_overlaps(a: BoundingBox, b: BoundingBox) -> bool {
+    // A box with xmin > xmax wraps around the antimeridian.
+    if a.xmin > a.xmax && b.xmin > b.xmax { return true }
+    if a.xmin > a.xmax { return b.xmax >= a.xmin || b.xmin <= a.xmax }
+    if b.xmin > b.xmax { return a.xmax >= b.xmin || a.xmin <= b.xmax }
+    a.xmin <= b.xmax && b.xmin <= a.xmax
+}
+
+/// Whether two boxes share a point in X and Y.
+pub fn BoundingBox.intersects(a: BoundingBox, b: BoundingBox) -> bool {
+    x_overlaps(a, b) && a.ymin <= b.ymax && b.ymin <= a.ymax
+}
+
+/// Whether a row group may hold a geometry that touches `area`, going by the column's bounding box.
+pub fn row_group_may_intersect(meta: FileMetaData, row_group: u64, column: u64, area: BoundingBox) -> bool fails { Error } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(m) = c[0].meta_data else { return true }
+    let .Some(st) = m.geospatial_statistics else { return true }
+    let .Some(b) = st.bbox else { return true }
+    b.intersects(area)
+}

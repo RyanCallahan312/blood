@@ -7078,7 +7078,7 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         pf_cleanup("$source/refs")
         std.sys.Fs.make_dir_all("$source/refs/heads")?
         std.sys.Fs.make_dir_all("$source/refs/tags")?
-        let initial_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        let initial_refs = "# pack-refs with: sorted \n"
         initial_refs.push("${c2} refs/Heads/topic\n")
         initial_refs.push("${c2} refs/Tags/topic\n")
         initial_refs.push("${c1} refs/heads/main\n")
@@ -7092,6 +7092,9 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         let legacy_key = blood.digest("blood.pkg.git-mirror.v1", source_url).hex()
         let legacy_mirror = "${pkg_git_cache_dir(cache)}/$legacy_key.git"
         let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", source.clone(), legacy_mirror.clone()], .File)?
+        let _ = pkg_cache_git(["--git-dir", legacy_mirror.clone(), "fetch", "--no-tags", "--", source_url.clone(), "refs/Tags/topic:refs/tags/topic"], .File)?
+        assert pkg_git_local_exact_ref(legacy_mirror, "refs/tags/topic") == .Some(c2.clone())
+        assert pkg_git_local_on_a_ref(legacy_mirror, c2)? is .Some
         let mirror = pkg_git_mirror_dir(cache, source_url)
         assert legacy_mirror != mirror
         let legacy_on_ref = pkg_git_commit_on_a_ref(cache, source_url, c2, true, .Allow)?
@@ -7135,8 +7138,10 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         assert pf_fetch_refused(cache, locked_branch, true, "not on any branch or tag")
         let (locked_tag_receipt, _) = pkg_fetch_git_receipt(cache, locked_tag)
         let (locked_branch_receipt, _) = pkg_fetch_git_receipt(cache, locked_branch)
+        let (locked_tag_sidecar, _) = pkg_official_tag_receipt(cache, source_url, "refs/tags/topic", c2)
         assert !std.sys.Fs.exists(locked_tag_receipt)?
         assert !std.sys.Fs.exists(locked_branch_receipt)?
+        assert !std.sys.Fs.exists(locked_tag_sidecar)?
 
         // Official overrides resolve exact tag case and redact differently cased pin failures.
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", source_url)
@@ -7170,7 +7175,7 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         assert !std.sys.Fs.exists(official_ref_receipt_path)?
 
         // Refresh trims heads/tags into sorted packed-refs while preserving colliding-case names.
-        let refreshed_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        let refreshed_refs = "# pack-refs with: sorted \n"
         refreshed_refs.push("${c2} refs/Heads/topic\n")
         refreshed_refs.push("${c2} refs/Tags/topic\n")
         refreshed_refs.push("${c1} refs/heads/main\n")
@@ -7226,9 +7231,9 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         assert !official_fresh_wrong_online_why.contains(source)
         assert !official_fresh_wrong_online_why.contains(source_url)
         let (official_fresh_upper_tag_receipt, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/Fresh/two", c3)
-        let (official_fresh_wrong_ref_receipt, _) = pkg_fetch_git_receipt(cache_official, official_fresh_wrong)
+        let (official_fresh_ref_receipt, _) = pkg_fetch_git_receipt(cache_official, official_fresh_wrong)
         assert !std.sys.Fs.exists(official_fresh_upper_tag_receipt)?
-        assert !std.sys.Fs.exists(official_fresh_wrong_ref_receipt)?
+        assert !std.sys.Fs.exists(official_fresh_ref_receipt)?
         let official_fresh_right = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/fresh/two", rev: c3.clone(), commit: c3.clone(), hash: got_official_raw.hash.clone() }
         let pass_fresh_right_offline = PkgCheckouts { offline: true }
         defer pkg_checkouts_drop(pass_fresh_right_offline)
@@ -7240,23 +7245,35 @@ test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 
         assert pkg_official_tag_receipt_matches(cache_official, official_fresh_right)
         assert !std.sys.Fs.exists(official_fresh_upper_tag_receipt)?
         assert !pkg_official_tag_receipt_matches(cache_official, official_fresh_wrong)
-        assert std.sys.Fs.exists(official_fresh_wrong_ref_receipt)?
+        // The ref-class receipt is shared across ref names for (url, commit), while the v2 tag receipt stays per-tag.
+        assert std.sys.Fs.exists(official_fresh_ref_receipt)?
 
         // Direct cached ref updates evict directory/file conflicts and pack stray loose refs.
+        pkg_git_update_cached_ref(mirror, "refs/custom/xy", c2)?
+        pkg_git_update_cached_ref(mirror, "refs/custom/df-rc1", c2)?
         let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/custom/loose", c1.clone()])?
         assert pkg_git_has_loose_refs(mirror)?
         pkg_git_update_cached_ref(mirror, "refs/custom/df/sub", c3)?
         assert !pkg_git_has_loose_refs(mirror)?
         assert pkg_git_local_exact_ref(mirror, "refs/custom/loose") == .Some(c1.clone())
         assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") == .Some(c3.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/xy") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df-rc1") == .Some(c2.clone())
         pkg_git_update_cached_ref(mirror, "refs/custom/df", c1)?
         assert pkg_git_local_exact_ref(mirror, "refs/custom/df") == .Some(c1.clone())
         assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/xy") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df-rc1") == .Some(c2.clone())
         assert !pkg_git_has_loose_refs(mirror)?
         pkg_git_update_cached_ref(mirror, "refs/custom/df/sub", c4)?
         assert pkg_git_local_exact_ref(mirror, "refs/custom/df") is .None
         assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") == .Some(c4.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/xy") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df-rc1") == .Some(c2.clone())
         assert !pkg_git_has_loose_refs(mirror)?
+        pkg_git_update_cached_ref(mirror, "refs/custom/loose", c2)?
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/loose") == .Some(c2.clone())
         let bad_update_ref_why = try {
             pkg_git_update_cached_ref(mirror, "refs/tags/bad..name", c1)?
             ""
@@ -7301,7 +7318,7 @@ test "ls-remote ref parser rejects malformed, duplicate, and conflicting refs" {
         let _ = pkg_git_parse_ls_remote_refs(conflict_reverse, url)?
         ""
     } catch { PkgFault { why } => why }
-    assert conflict_reverse_why == "conflicting Git ref 'refs/tags/v1' advertised by $url"
+    assert conflict_reverse_why == "conflicting Git ref 'refs/tags/v1/sub' advertised by $url"
     let malformed = [
         "${oid_a}\trefs/Tags/topic\n",
         "${oid_a}\trefs/Heads/topic\n",
@@ -7359,10 +7376,10 @@ test "cached Git replacement refs cannot fabricate branch or tag reachability" {
         assert replacement_parent == b
         let pass_warm = PkgCheckouts {}
         defer { pkg_checkouts_drop(pass_warm) }
-        let got_b = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), rev: b.clone(), hash: "" }, true, mut pass_warm)?
-        assert got_b.commit == b
         let got_replace = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), rev: "refs/replace/$a", hash: "" }, true, mut pass_warm)?
         assert got_replace.commit == replacement
+        let got_b = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: src_url.clone(), rev: b.clone(), hash: "" }, true, mut pass_warm)?
+        assert got_b.commit == b
         let mirror = pkg_git_mirror_dir(cache, src_url)
         assert pkg_git_local_exact_ref(mirror, "refs/replace/$a") == .Some(replacement.clone())
         assert !pkg_git_has_loose_refs(mirror)?
@@ -7389,17 +7406,20 @@ test "cached Git replacement refs cannot fabricate branch or tag reachability" {
 test "mirror ref lookup and refresh keep NFC and NFD names distinct" {
     provide { std.os.Libc, std.sys.SystemFs } {
         for proto in [PkgGitProto.None, PkgGitProto.Https, PkgGitProto.File] {
-            let args = pkg_git_hardened_args_with(["--version"], proto, true)
-            let precompose_false = false
-            let default_ref_files = false
-            let last = args.len() - 1
-            for i in 0..last {
-                if args[i] != "-c" { continue }
-                if args[i + 1] == "core.precomposeunicode=false" { precompose_false = true }
-                if args[i + 1] == "init.defaultRefFormat=files" { default_ref_files = true }
+            for reset_cred in [false, true] {
+                let args = pkg_git_hardened_args_with(["--version"], proto, reset_cred)
+                assert args.len() >= 2
+                let precompose_false = false
+                let default_ref_files = false
+                let last = args.len() - 1
+                for i in 0..last {
+                    if args[i] != "-c" { continue }
+                    if args[i + 1] == "core.precomposeunicode=false" { precompose_false = true }
+                    if args[i + 1] == "init.defaultRefFormat=files" { default_ref_files = true }
+                }
+                assert precompose_false
+                assert default_ref_files
             }
-            assert precompose_false
-            assert default_ref_files
         }
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
         defer { bp_restore_env(saved) }
@@ -7435,7 +7455,7 @@ test "mirror ref lookup and refresh keep NFC and NFD names distinct" {
         pf_cleanup("$source/refs")
         std.sys.Fs.make_dir_all("$source/refs/heads")?
         std.sys.Fs.make_dir_all("$source/refs/tags")?
-        let initial_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        let initial_refs = "# pack-refs with: sorted \n"
         initial_refs.push("${c1} refs/heads/main\n")
         initial_refs.push("${c1} ${nfc}\n")
         std.sys.Fs.write_atomic("$source/packed-refs", std.bytes.of_str(initial_refs))?
@@ -7444,7 +7464,7 @@ test "mirror ref lookup and refresh keep NFC and NFD names distinct" {
         assert mirror == pkg_git_mirror_dir(cache, source_url)
         assert pkg_git_local_exact_ref(mirror, nfc) == .Some(c1.clone())
         assert pkg_git_local_exact_ref(mirror, nfd) is .None
-        let refreshed_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        let refreshed_refs = "# pack-refs with: sorted \n"
         refreshed_refs.push("${c1} refs/heads/main\n")
         refreshed_refs.push("${c2} ${nfd}\n")
         refreshed_refs.push("${c1} ${nfc}\n")
@@ -7467,7 +7487,7 @@ test "mirror ref lookup and refresh keep NFC and NFD names distinct" {
         pf_cleanup("$official_mirror/refs")
         std.sys.Fs.make_dir_all("$official_mirror/refs/heads")?
         std.sys.Fs.make_dir_all("$official_mirror/refs/tags")?
-        let official_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        let official_refs = "# pack-refs with: sorted \n"
         official_refs.push("${c1} refs/heads/main\n")
         official_refs.push("${c1} ${nfc}\n")
         std.sys.Fs.write_atomic("$official_mirror/packed-refs", std.bytes.of_str(official_refs))?

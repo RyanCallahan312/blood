@@ -1,0 +1,437 @@
+/// Unit pins for `std.tasks.fiber_spawn` capture crossing checks (`cx_spawn` with `SpawnKind.Fiber`).
+/// A cooperative VM fiber runs its closure asynchronously relative to the caller, so it shares
+/// `Tasks.fork`'s capture crossing rule without `all`/`race` mutable result slots or
+/// `CallbackShareable` propagation.
+namespace blood.own
+
+priv const FIBER_EXT_ORIGIN: blood.NominalOrigin = blood.NominalOrigin { a: 512u64, b: 99u64 }
+
+/// Shared type table for `fiber_spawn` crossing tests:
+/// 0: u64, 1: Unit, 2: () -> (), 3: Param(0), 4: AtomicHandle (slot 4),
+/// 5: std.Pinned (slot 5), 6: InteriorCell (slot 6), 7: Token (linear, slot 7),
+/// 8: CancelToken (slot 8), 9: OptionU64 (slot 9).
+priv fn fiber_test_types() -> Vec<blood.TyNode> {
+    [
+        .Int { signed: false, bits: 64u8 },
+        .Unit,
+        .Closure { params: [], ret: sct_ty(1), forwards_fails: false },
+        .Param { index: 0u32 },
+        .Named { slot: cxt_slot_path(4u16), args: [] },
+        .Named { slot: cxt_slot_path(5u16), args: [] },
+        .Named { slot: cxt_slot_path(6u16), args: [] },
+        .Named { slot: cxt_slot_path(7u16), args: [] },
+        .Named { slot: cxt_slot_path(8u16), args: [] },
+        .Named { slot: cxt_slot_path(9u16), args: [] },
+    ]
+}
+
+priv fn fiber_callback_fn_sig() -> blood.Sig {
+    blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [],
+        types: blood.Types { nodes: [
+            .Int { signed: false, bits: 64u8 },
+            .Unit,
+            .Closure { params: [], ret: sct_ty(1), forwards_fails: false },
+        ] },
+        node: .Fn {
+            params: [blood.SigParam { binder: .View, ty: sct_ty(2) }],
+            ret: sct_ty(0), needs: [], fails: [], has_requires: false,
+            intrinsic: .None, inline: false, budget: .None, from: [],
+        },
+    }
+}
+
+/// Shared signature environment:
+///   0: `fiber_spawn` (named `spawn_name`; `""` models an unvouched non-`std` function)
+///   1: `std.tasks.det_fork_id`
+///   2: `app.other`
+///   3: `std.rt.AtomicCell` (`AlwaysShared`)
+///   4: `AtomicHandle { cell: AtomicCell }` (`Portable + Shareable`)
+///   5: `std.Pinned` (`!Portable && !Shareable`)
+///   6: `InteriorCell { raw: u64 }` (`interior_mut: true`)
+///   7: `linear struct Token { id: u64 }`
+///   8: `std.tasks.CancelToken` (`ScopeBound`: `Shareable`, `!Portable`)
+///   9: `enum OptionU64 { None, Some { value: u64 } }`
+///  10: `ext_helper() -> u64` (caller supplies `unshared_extern` in `slot_sigs[10]`)
+///  11: unmarked Blood service `PlainSvc { fn ping() -> u64 }` (`shareable: false`)
+///  12: stateless layer `PlainLayer: PlainSvc`
+priv fn fiber_test_env(spawn_name: str) -> blood.Sigs {
+    let word = blood.TyNode.Int { signed: false, bits: 64u8 }
+    let atomic_cell = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Struct { origin: blood.STD_RT_ATOMIC_CELL_ORIGIN, fields: [], ownership: .Affine },
+    }
+    let atomic_handle = blood.Sig {
+        hash: blood.zero_hash(), generics: [],
+        types: blood.Types { nodes: [.Named { slot: cxt_slot_path(0u16), args: [] }] },
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 512u64, b: 1u64 },
+            fields: [blood.SigField { name: "cell", ty: sct_ty(0), has_default: false, private: true }],
+            ownership: .Affine,
+        },
+    }
+    let pinned = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Struct { origin: STD_PINNED_ORIGIN, fields: [], ownership: .Copy },
+    }
+    let interior = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [word.clone()] },
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 512u64, b: 2u64 },
+            fields: [blood.SigField { name: "raw", ty: sct_ty(0), has_default: false, private: true }],
+            ownership: .Affine,
+            interior_mut: true,
+        },
+    }
+    let token = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [word.clone()] },
+        node: .Struct {
+            origin: blood.NominalOrigin { a: 512u64, b: 3u64 },
+            fields: [blood.SigField { name: "id", ty: sct_ty(0), has_default: false, private: true }],
+            ownership: .Linear,
+        },
+    }
+    let cancel = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Struct { origin: blood.STD_TASKS_CANCEL_TOKEN_ORIGIN, fields: [], ownership: .Copy },
+    }
+    let opt_u64 = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [word.clone()] },
+        node: .Enum {
+            origin: blood.NominalOrigin { a: 512u64, b: 4u64 },
+            variants: [
+                blood.SigVariant { name: "None", fields: [] },
+                blood.SigVariant { name: "Some", fields: [blood.SigField { name: "value", ty: sct_ty(0), has_default: false, private: false }] },
+            ],
+            ownership: .Copy,
+        },
+    }
+    let ping_op = blood.SigOp { name: "ping", params: [], ret: sct_ty(0), fails: [], symbol: .None }
+    let plain_svc = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [word] },
+        node: .Service { origin: blood.NominalOrigin { a: 512u64, b: 5u64 }, ops: [ping_op], foreign: false, shareable: false },
+    }
+    let plain_layer = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] },
+        node: .Layer { services: [cxt_slot_path(0u16)], self_ty: .None, params: [], needs: [] },
+    }
+    let edges: Vec<Vec<Option<u32>>> = Vec.filled(13, Vec.new<Option<u32>>())
+    edges[4] = [.Some(3u32)]
+    edges[12] = [.Some(11u32)]
+    blood.Sigs {
+        slot: [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32],
+        defs: Vec.filled(13, blood.zero_hash()),
+        sigs: [
+            fiber_callback_fn_sig(),
+            fiber_callback_fn_sig(),
+            fiber_callback_fn_sig(),
+            atomic_cell,
+            atomic_handle,
+            pinned,
+            interior,
+            token,
+            cancel,
+            opt_u64,
+            cxt_fn_sig([]),
+            plain_svc,
+            plain_layer,
+        ],
+        edges,
+        names: [
+            spawn_name.clone(),
+            "std.tasks.det_fork_id",
+            "app.other",
+            "", "", "", "", "", "", "", "", "", "",
+        ],
+    }
+}
+
+priv fn fiber_empty_slot_sigs() -> Vec<Option<blood.FactsSig>> {
+    let sigs = Vec.filled(13, Option<blood.FactsSig>.None)
+    sigs[0] = .Some(empty_sig(1u32))
+    sigs
+}
+
+priv fn fiber_unit_body() -> blood.cfg.Cfg {
+    let lit = blood.cfg.Op.Pure { dst: blood.Ordinal.of(0), scalar: .Lit { bits: 0 }, args: [], traps: false }
+    let b = sct_cfg(fiber_test_types(), [1], [lit], 0)
+    b.header.ret = sct_ty(1)
+    b
+}
+
+/// Builds a root CFG with one local (0, `local_ty`, `param_count` 0 or 1) calling slot 0
+/// (`fiber_spawn`) with a closure capturing `captures` under `modes`.
+priv fn fiber_capture_cfg(
+    local_ty: u64,
+    param_count: u32,
+    move captures: Vec<blood.LocalId>,
+    move modes: Vec<blood.Binder>,
+    move cl_body: blood.cfg.Cfg,
+) -> blood.cfg.Cfg {
+    let mk = blood.cfg.Op.Closure { dst: blood.Ordinal.of(0), closure: blood.Ordinal.of(0), captures: [] }
+    let call = blood.cfg.Op.Call {
+        dst: blood.Ordinal.of(1),
+        callee: .Slot { slot: 0u16 },
+        args: [sct_temp(0)],
+        type_args: [],
+        evidence: [],
+        conventions: [.View],
+    }
+    let g = sct_cfg(fiber_test_types(), [2, 0], [mk, call], 1)
+    g.header.param_count = param_count
+    g.header.ret = sct_ty(0)
+    blood.Column.append(mut g.locals, blood.cfg.CfgLocal { ty: sct_ty(local_ty), binder: .View })
+    if cl_body.locals.rows.len() == 0 {
+        for loc in g.locals.rows { blood.Column.append(mut cl_body.locals, loc) }
+    }
+    blood.Column.append(mut g.closures, blood.cfg.CfgClosure {
+        params: [], captures, capture_modes: modes, ret: sct_ty(1), body: cl_body,
+    })
+    g
+}
+
+@derive(Copy)
+priv enum FiberBodyKind { Root, Lifted }
+
+/// Builds a CFG that forwards its root callable formal (local 0: `() -> ()`) straight to slot 0.
+priv fn fiber_forward_cfg(kind: FiberBodyKind) -> blood.cfg.Cfg {
+    let read = blood.cfg.Op.Read { dst: blood.Ordinal.of(0), site: blood.Ordinal.of(0) }
+    let call = blood.cfg.Op.Call {
+        dst: blood.Ordinal.of(1),
+        callee: .Slot { slot: 0u16 },
+        args: [sct_temp(0)],
+        type_args: [],
+        evidence: [],
+        conventions: [.View],
+    }
+    let g = sct_cfg(fiber_test_types(), [2, 0], [read, call], 1)
+    g.header.param_count = 1u32
+    g.header.lifted = kind is .Lifted
+    g.header.ret = sct_ty(0)
+    blood.Column.append(mut g.locals, blood.cfg.CfgLocal { ty: sct_ty(2), binder: .View })
+    let pl = add_local_place(mut g, 0u64, 2u64)
+    blood.Column.append(mut g.uses, blood.cfg.UseSite { op: blood.Ordinal.of(0), place: pl, how: .View })
+    g
+}
+
+priv fn judge_fiber_crossing(
+    g: blood.cfg.Cfg,
+    self_row: Option<u32>,
+    env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+) -> CrossingResult fails { blood.Unsupported } {
+    let d = build_body_domains(g, env)?
+    let o = build_callee_oracle(g, env, mut d, slot_sigs, .None, [])?
+    crossing_judge_in(g, g, self_row, env, d, o)?
+}
+
+priv fn has_worker_violation(r: CrossingResult, want: blood.WorkerViolation) -> bool {
+    if r.diags.len() != 1 || !(r.diags[0].code is .WorkerViolation) { return false }
+    let Why.Worker { violation } = r.diags[0].why else { return false }
+    match (violation, want) {
+        (.CaptureNotPortable, .CaptureNotPortable) => true
+        (.LinearCapture, .LinearCapture) => true
+        (.UnsharedExtern { origin: a }, .UnsharedExtern { origin: b }) => a == b
+        _ => false
+    }
+}
+
+test "fiber_spawn rejects Binder.Mut captures including a None-to-Some single-write local" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+    let g_mut = fiber_capture_cfg(0, 0u32, [blood.Ordinal.of(0)], [.Mut], fiber_unit_body())
+    let r_mut = judge_fiber_crossing(g_mut, .None, env, fiber_empty_slot_sigs())?
+    assert has_worker_violation(r_mut, .CaptureNotPortable)
+
+    // Local 0 starts as `OptionU64.None` (variant 0) and the fiber writes `Some(1)` (variant 1) once.
+    let cl_body = sct_cfg(fiber_test_types(), [0, 9, 1], [
+        .Pure { dst: blood.Ordinal.of(0), scalar: .Lit { bits: 1 }, args: [], traps: false },
+        .Make { dst: blood.Ordinal.of(1), shape: .Enum { variant: 1u32 }, parts: [blood.Ordinal.of(0)] },
+        .Fill { dst: blood.Ordinal.of(0), src: blood.Ordinal.of(1) },
+        .Pure { dst: blood.Ordinal.of(2), scalar: .Lit { bits: 0 }, args: [], traps: false },
+    ], 2)
+    cl_body.header.ret = sct_ty(1)
+    blood.Column.append(mut cl_body.locals, blood.cfg.CfgLocal { ty: sct_ty(9), binder: .View })
+    let _ = add_local_place(mut cl_body, 0u64, 9u64)
+
+    let g_slot = sct_cfg(fiber_test_types(), [9, 2, 0], [
+        .Make { dst: blood.Ordinal.of(0), shape: .Enum { variant: 0u32 }, parts: [] },
+        .Fill { dst: blood.Ordinal.of(0), src: blood.Ordinal.of(0) },
+        .Closure { dst: blood.Ordinal.of(1), closure: blood.Ordinal.of(0), captures: [] },
+        .Call { dst: blood.Ordinal.of(2), callee: .Slot { slot: 0u16 }, args: [sct_temp(1)], type_args: [], evidence: [], conventions: [.View] },
+    ], 2)
+    g_slot.header.ret = sct_ty(0)
+    blood.Column.append(mut g_slot.locals, blood.cfg.CfgLocal { ty: sct_ty(9), binder: .View })
+    let _ = add_local_place(mut g_slot, 0u64, 9u64)
+    blood.Column.append(mut g_slot.closures, blood.cfg.CfgClosure {
+        params: [], captures: [blood.Ordinal.of(0)], capture_modes: [.Mut], ret: sct_ty(1), body: cl_body,
+    })
+    let r_slot = judge_fiber_crossing(g_slot, .None, env, fiber_empty_slot_sigs())?
+    assert has_worker_violation(r_slot, .CaptureNotPortable)
+}
+
+test "fiber_spawn checks Shareable and declared linearity on Binder.View captures" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+    let sigs = fiber_empty_slot_sigs()
+
+    // Accepted: u64 and AtomicCell-backed struct.
+    for ty in [0u64, 4u64] {
+        let g = fiber_capture_cfg(ty, 0u32, [blood.Ordinal.of(0)], [.View], fiber_unit_body())
+        let r = judge_fiber_crossing(g, .None, env, sigs)?
+        assert r.diags.len() == 0 && r.slot_bounds.len() == 0
+    }
+
+    // Rejected: std.Pinned and @interior_mut struct.
+    for ty in [5u64, 6u64] {
+        let g = fiber_capture_cfg(ty, 0u32, [blood.Ordinal.of(0)], [.View], fiber_unit_body())
+        let r = judge_fiber_crossing(g, .None, env, sigs)?
+        assert has_worker_violation(r, .CaptureNotPortable)
+    }
+
+    // Rejected with LinearCapture: declared linear struct.
+    let g_lin = fiber_capture_cfg(7, 0u32, [blood.Ordinal.of(0)], [.View], fiber_unit_body())
+    let r_lin = judge_fiber_crossing(g_lin, .None, env, sigs)?
+    assert has_worker_violation(r_lin, .LinearCapture)
+}
+
+test "fiber_spawn infers generic Shareable and Portable bounds and checks Binder.Move" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+    let sigs = fiber_empty_slot_sigs()
+
+    let g_view_t = fiber_capture_cfg(3, 1u32, [blood.Ordinal.of(0)], [.View], fiber_unit_body())
+    let r_view_t = judge_fiber_crossing(g_view_t, .None, env, sigs)?
+    assert r_view_t.diags.len() == 0
+    assert r_view_t.slot_bounds == [blood.SlotBound { slot: 0u32, kind: .Shareable }]
+
+    let g_move_ok = fiber_capture_cfg(0, 0u32, [blood.Ordinal.of(0)], [.Move], fiber_unit_body())
+    let r_move_ok = judge_fiber_crossing(g_move_ok, .None, env, sigs)?
+    assert r_move_ok.diags.len() == 0 && r_move_ok.slot_bounds.len() == 0
+
+    // CancelToken is Shareable (ScopeBound) but not Portable; Pinned is neither.
+    for ty in [8u64, 5u64] {
+        let g_bad = fiber_capture_cfg(ty, 0u32, [blood.Ordinal.of(0)], [.Move], fiber_unit_body())
+        let r_bad = judge_fiber_crossing(g_bad, .None, env, sigs)?
+        assert has_worker_violation(r_bad, .CaptureNotPortable)
+    }
+
+    let g_move_t = fiber_capture_cfg(3, 1u32, [blood.Ordinal.of(0)], [.Move], fiber_unit_body())
+    let r_move_t = judge_fiber_crossing(g_move_t, .None, env, sigs)?
+    assert r_move_t.diags.len() == 0
+    assert r_move_t.slot_bounds == [blood.SlotBound { slot: 0u32, kind: .Portable }]
+}
+
+test "fiber_spawn rejects non-Portable CellStoreAt and unshared_extern and allows stateless unmarked service" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+
+    // CellStoreAt with std.Pinned payload.
+    let store_body = sct_cfg(fiber_test_types(), [0, 5, 1], [
+        .Pure { dst: blood.Ordinal.of(0), scalar: .Lit { bits: 0 }, args: [], traps: false },
+        .Make { dst: blood.Ordinal.of(1), shape: .Struct, parts: [] },
+        .Intrinsic { dst: blood.Ordinal.of(2), row: .CellStoreAt, args: [sct_temp(0), sct_temp(1)], type_args: [sct_ty(5)] },
+    ], 2)
+    store_body.header.ret = sct_ty(1)
+    let g_store = fiber_capture_cfg(0, 0u32, [], [], store_body)
+    let r_store = judge_fiber_crossing(g_store, .None, env, fiber_empty_slot_sigs())?
+    assert has_worker_violation(r_store, .CaptureNotPortable)
+
+    // Callee with unshared_extern.
+    let ext_body = sct_cfg(fiber_test_types(), [0, 1], [
+        .Call { dst: blood.Ordinal.of(0), callee: .Slot { slot: 10u16 }, args: [], type_args: [], evidence: [], conventions: [] },
+        .Pure { dst: blood.Ordinal.of(1), scalar: .Lit { bits: 0 }, args: [], traps: false },
+    ], 1)
+    ext_body.header.ret = sct_ty(1)
+    let ext_sigs = fiber_empty_slot_sigs()
+    let bad = empty_sig(0u32)
+    bad.unshared_extern = .Some(FIBER_EXT_ORIGIN)
+    bad.hash = sig_hash(bad)
+    ext_sigs[10] = .Some(bad)
+    let g_ext = fiber_capture_cfg(0, 0u32, [], [], ext_body)
+    let r_ext = judge_fiber_crossing(g_ext, .None, env, ext_sigs)?
+    assert has_worker_violation(r_ext, .UnsharedExtern { origin: FIBER_EXT_ORIGIN })
+
+    // Fiber-local provide of a stateless unmarked Blood service (PlainLayer: PlainSvc).
+    let svc_body = sct_cfg(fiber_test_types(), [0, 1], [
+        .Call { dst: blood.Ordinal.of(0), callee: .Op { slot: 11u16, op: 0u32 }, args: [], type_args: [], evidence: [blood.Ordinal.of(0)], conventions: [] },
+        .Pure { dst: blood.Ordinal.of(1), scalar: .Lit { bits: 0 }, args: [], traps: false },
+    ], 1)
+    svc_body.header.ret = sct_ty(1)
+    svc_body.evidence = [sct_wired(12, [])]
+    let g_svc = fiber_capture_cfg(0, 0u32, [], [], svc_body)
+    let r_svc = judge_fiber_crossing(g_svc, .None, env, fiber_empty_slot_sigs())?
+    assert r_svc.diags.len() == 0 && r_svc.slot_bounds.len() == 0
+}
+
+test "fiber_spawn rejects captured root callable formal and Binder.Mut inside a nested closure" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+    let sigs = fiber_empty_slot_sigs()
+
+    // Captured root callable formal must not emit CallbackShareable.
+    let g_cb = fiber_capture_cfg(2, 1u32, [blood.Ordinal.of(0)], [.View], fiber_unit_body())
+    let r_cb = judge_fiber_crossing(g_cb, .None, env, sigs)?
+    assert has_worker_violation(r_cb, .CaptureNotPortable)
+    assert r_cb.slot_bounds.len() == 0
+
+    // Outer closure (0) calls fiber_spawn with inner closure (1) capturing local 0 as Binder.Mut.
+    let inner_body = fiber_unit_body()
+    blood.Column.append(mut inner_body.locals, blood.cfg.CfgLocal { ty: sct_ty(0), binder: .View })
+    let outer_body = sct_cfg(fiber_test_types(), [2, 0, 1], [
+        .Closure { dst: blood.Ordinal.of(0), closure: blood.Ordinal.of(1), captures: [] },
+        .Call { dst: blood.Ordinal.of(1), callee: .Slot { slot: 0u16 }, args: [sct_temp(0)], type_args: [], evidence: [], conventions: [.View] },
+        .Pure { dst: blood.Ordinal.of(2), scalar: .Lit { bits: 0 }, args: [], traps: false },
+    ], 2)
+    outer_body.header.ret = sct_ty(1)
+    blood.Column.append(mut outer_body.locals, blood.cfg.CfgLocal { ty: sct_ty(0), binder: .View })
+
+    let g_nested = sct_cfg(fiber_test_types(), [2, 0], [
+        .Closure { dst: blood.Ordinal.of(0), closure: blood.Ordinal.of(0), captures: [] },
+        .Pure { dst: blood.Ordinal.of(1), scalar: .Lit { bits: 0 }, args: [], traps: false },
+    ], 1)
+    g_nested.header.ret = sct_ty(0)
+    blood.Column.append(mut g_nested.locals, blood.cfg.CfgLocal { ty: sct_ty(0), binder: .View })
+    blood.Column.append(mut g_nested.closures, blood.cfg.CfgClosure {
+        params: [], captures: [blood.Ordinal.of(0)], capture_modes: [.Mut], ret: sct_ty(1), body: outer_body,
+    })
+    blood.Column.append(mut g_nested.closures, blood.cfg.CfgClosure {
+        params: [], captures: [blood.Ordinal.of(0)], capture_modes: [.Mut], ret: sct_ty(1), body: inner_body,
+    })
+    let r_nested = judge_fiber_crossing(g_nested, .None, env, sigs)?
+    assert has_worker_violation(r_nested, .CaptureNotPortable)
+}
+
+test "fiber_spawn allows direct root callable-formal forwarding only in vouched det_fork_id" {
+    let env = fiber_test_env("std.tasks.fiber_spawn")
+    let sigs = fiber_empty_slot_sigs()
+    let g_fwd = fiber_forward_cfg(.Root)
+
+    // self_row == None fails closed even though row 1 shares zero_hash and is named det_fork_id.
+    let r_none = judge_fiber_crossing(g_fwd, .None, env, sigs)?
+    assert has_worker_violation(r_none, .CaptureNotPortable)
+
+    // Another function (row 2) fails closed.
+    let r_other = judge_fiber_crossing(g_fwd, .Some(2u32), env, sigs)?
+    assert has_worker_violation(r_other, .CaptureNotPortable)
+
+    // Lifted closure body fails closed even with self_row == det_fork_id.
+    let g_lifted = fiber_forward_cfg(.Lifted)
+    let r_lifted = judge_fiber_crossing(g_lifted, .Some(1u32), env, sigs)?
+    assert has_worker_violation(r_lifted, .CaptureNotPortable)
+
+    // Vouched det_fork_id at root succeeds and emits no CallbackShareable bound.
+    let r_ok = judge_fiber_crossing(g_fwd, .Some(1u32), env, sigs)?
+    assert r_ok.diags.len() == 0 && r_ok.slot_bounds.len() == 0
+
+    // A closure literal inside det_fork_id is still checked.
+    let g_mut = fiber_capture_cfg(0, 0u32, [blood.Ordinal.of(0)], [.Mut], fiber_unit_body())
+    let r_mut = judge_fiber_crossing(g_mut, .Some(1u32), env, sigs)?
+    assert has_worker_violation(r_mut, .CaptureNotPortable)
+}
+
+test "unnamed Callee.Slot is not restricted by fiber_spawn crossing checks" {
+    let env = fiber_test_env("")
+    let g_mut = fiber_capture_cfg(0, 0u32, [blood.Ordinal.of(0)], [.Mut], fiber_unit_body())
+    let d = build_body_domains(g_mut, env)?
+    let o = build_callee_oracle(g_mut, env, mut d, fiber_empty_slot_sigs(), .None, [])?
+    assert !cx_needs_check(g_mut, env, o)
+    let r = crossing_judge_in(g_mut, g_mut, .None, env, d, o)?
+    assert r.diags.len() == 0 && r.slot_bounds.len() == 0
+}

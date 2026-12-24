@@ -1,0 +1,86 @@
+/// End-to-end K2 `QuerySession.check` pins for `std.tasks.fiber_spawn` capture crossing checks.
+namespace blood.query
+
+test "K2 checks captures on vouched std.tasks.fiber_spawn and allows det_fork_id forwarding" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: true }
+            let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(std_pkg.id, "std")
+            names.insert(app_pkg.id, "app")
+            let cut = std.text.split_once(blood.own.OWN_TASK_STD, "namespace app;\n")?
+            let tasks = cut.before.clone()
+            let fibers = "pub fn fiber_spawn(job: () -> ()) -> u64 { job(); 0u64 }\npub fn fiber_sleep(ns: u64) {}\npub fn fiber_join(id: u64) {}\npriv fn det_fork_id(frame: ScopeFrame, job: () -> ()) -> u64 { fiber_spawn(job) }\npub layer Det: Tasks {\n    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame { ScopeFrame { cancel_cell: 0u64, scope_id: 0u64 } }\n    fn scope_exit(frame: ScopeFrame) {}\n    fn token(frame: ScopeFrame) -> CancelToken { make_cancel_token(0u64, 0u64) }\n    fn fork(frame: ScopeFrame, job: () -> ()) -> Task<(), NoError> {\n        let id = det_fork_id(frame, job)\n        Task<(), NoError> { inner: TaskInner<(), NoError> { cancel_addr: 0u64, task_id: id, cell: 0u64, outcome: std.Option.Some { value: std.Result.Ok { value: () } } } }\n    }\n    fn join(task_id: u64, cell: TaskCell) {}\n    fn join_raw(move task: Task<(), NoError>) { let _ = task_unwrap<(), NoError>(move task) }\n    fn cancel(token: CancelToken) {}\n    fn is_cancelled(token: CancelToken) -> bool { false }\n    fn yield_now(frame: ScopeFrame) -> u64 { 0u64 }\n    fn scope_context(next: std.Option<CancelToken>) -> CancelToken { make_cancel_token(0u64, 0u64) }\n}\nnamespace std\n@derive(Copy)\npub struct Pinned {}\n"
+            let app = "namespace app\npriv linear struct Token { priv id: u64 }\npriv fn take_cb(cb: () -> ()) { cb() }\npriv fn noop() {}\npub fn mut_capture() -> u64 {\n    let x: u64 = 0\n    let id = std.tasks.fiber_spawn({ => std.tasks.fiber_sleep(100); x = 1 })\n    x = 2\n    std.tasks.fiber_join(id)\n    x\n}\npub fn nested_mut_capture() -> u64 {\n    let x: u64 = 0\n    let id = std.tasks.fiber_spawn({ => take_cb({ => x = 1 }) })\n    std.tasks.fiber_join(id)\n    x\n}\npub fn pinned_view() -> u64 {\n    let p = std.Pinned {}\n    let id = std.tasks.fiber_spawn({ => let _ = p })\n    std.tasks.fiber_join(id)\n    0u64\n}\npub fn linear_view() -> u64 {\n    let tok = Token { id: 1u64 }\n    let id = std.tasks.fiber_spawn({ => let _ = tok.id })\n    std.tasks.fiber_join(id)\n    let Token { id: out } = move tok\n    out\n}\npub fn spawn_read<T>(x: T) -> u64 {\n    std.tasks.fiber_spawn({ => let _ = x })\n}\npub fn generic_pinned() -> u64 {\n    spawn_read<std.Pinned>(std.Pinned {})\n}\npub fn generic_u64() -> u64 {\n    spawn_read<u64>(7u64)\n}\npub fn scalar_view() -> u64 {\n    let x: u64 = 9\n    let id = std.tasks.fiber_spawn({ => let _ = x })\n    std.tasks.fiber_join(id)\n    x\n}\npub fn named_fn_arg() -> u64 {\n    let id = std.tasks.fiber_spawn(noop)\n    std.tasks.fiber_join(id)\n    0u64\n}\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [std_pkg.clone(), app_pkg.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/tasks.blood", batch: "std", text: "${blood.own.OWN_STD}${tasks}${fibers}" } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app } }
+                ]
+            }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+            let _ = ingest_k2(mut owner, move edits)?
+            let request = cutoff_request()
+            request.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+            request.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
+            let checked = QuerySession.check(move owner, request)?
+            let mut_bad = false
+            let nested_bad = false
+            let pinned_bad = false
+            let linear_bad = false
+            let generic_bad = false
+            for issue in checked.result.issues {
+                let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+                let is_worker = fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .WorkerViolation
+                let is_trait = fault.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .TraitImpl
+                if fault.item.ends_with("app.mut_capture") && is_worker { mut_bad = true }
+                if fault.item.ends_with("app.nested_mut_capture") && is_worker { nested_bad = true }
+                if fault.item.ends_with("app.pinned_view") && is_worker { pinned_bad = true }
+                if fault.item.ends_with("app.linear_view") && is_worker { linear_bad = true }
+                if fault.item.ends_with("app.generic_pinned") && is_trait { generic_bad = true }
+            }
+            assert mut_bad && nested_bad && pinned_bad && linear_bad && generic_bad && checked.result.issues.len() == 5
+        }
+    }
+}
+
+test "K2 leaves a user-package std.tasks.fiber_spawn unrestricted for mut captures" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let std_pkg = blood.PkgMeta { id: blood.PackageId.of_root("std"), root: "std", entry: "", trust: .Std, allow_ffi: true }
+            let app_pkg = blood.PkgMeta { id: blood.PackageId.of_root("app"), root: "app", entry: "", trust: .User, allow_ffi: false }
+            let names = Map.new<blood.PackageId, str>()
+            names.insert(std_pkg.id, "std")
+            names.insert(app_pkg.id, "app")
+            let app = "namespace std.tasks\npub fn fiber_spawn(job: () -> ()) -> u64 { job(); 0u64 }\nnamespace app\npub fn local_mut() -> u64 {\n    let x: u64 = 0\n    let _ = std.tasks.fiber_spawn({ => x = 1 })\n    x\n}\n"
+            let delta = blood.ingest.IngestDelta {
+                pkgs: [std_pkg.clone(), app_pkg.clone()]
+                ops: [
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "std/base.blood", batch: "std", text: blood.own.OWN_STD } }
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: app } }
+                ]
+            }
+            let registry: Vec<blood.drive.V2Decl> = []
+            let sites = blood.drive.ImportSites {}
+            let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+            let _ = ingest_k2(mut owner, move edits)?
+            let request = cutoff_request()
+            request.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+            request.parameters.insert(pkg_meta_key("app"), blood_core.packed(app_pkg))
+            let checked = QuerySession.check(move owner, request)?
+            assert checked.result.issues.len() == 0
+        }
+    }
+}

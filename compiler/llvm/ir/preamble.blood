@@ -170,7 +170,7 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
         _ => ()
     }
     let pw = target_ptr_width(target)
-    push_c_decls_for(mut set, ccall_rt_c_names(target, sig), pw)
+    push_c_decls_for_target(mut set, ccall_rt_c_names(target, sig), target)
     let needs_b32_trap: bool = false
     for p in sig.params {
         if p is CParam.Argv { set.append_move(argv_helper_rows(pw)) }
@@ -195,7 +195,7 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
         if pw is PtrWidth.B32 && c_b32_needs_trap(raw_ext.params, sig.symbol) { set.push(c_decl("llvm.trap", DECL_TRAP)) }
         let ext = c_b32_abi(raw_ext, sig, pw)
         match runtime_c_sig_for(ext.sym, pw) {
-            Option.Some(rt) if c_sig_compatible(rt, ext) => rt
+            Option.Some(rt) if c_sig_compatible(rt, ext) => c_rt_sig_for_target(move rt, target)
             _ => match objc_block_c_sig(ext.sym) {
                 Option.Some(blk) => blk
                 Option.None => ext

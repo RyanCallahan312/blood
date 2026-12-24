@@ -354,10 +354,62 @@ priv fn base_c_decl_for(sym: str, ptr: PtrWidth) -> str {
     decl
 }
 
+/// Trailing LLVM function attribute disabling lazy PLT binding for Linux ELF C declarations.
+priv const NONLAZYBIND_ATTR: str = " nonlazybind"
+
+/// Whether `t` binds external C declarations directly through the GOT (`nonlazybind`) instead
+/// of through PLT stubs. Linux ELF images link with `-Wl,-z,relro,-z,now` (immediate binding),
+/// so PLT stubs only add an indirect jump; x86-64 linkers relax `R_X86_64_GOTPCRELX` back to
+/// direct calls for non-preemptible same-image symbols, while AArch64 keeps `adrp`/`ldr`/`blr`
+/// for default-visibility same-image calls (and direct `bl` for `hidden` symbols), matching
+/// `clang -fno-plt`.
+/// `RtLibUseGOT` is intentionally omitted because `tools/binsec` stubs LLVM-synthesized
+/// `memcpy`, `memset`, and `memmove` via `.plt`, so synthesized libcalls remain on `.plt`.
+/// Kept off non-Linux targets (Mach-O, COFF, WebAssembly, Android, and bare-metal targets)
+/// and any non-64-bit target so `base_unit_c_decls_for` and C helpers stay in lockstep.
+priv fn target_uses_nonlazybind(t: LlvmTarget) -> bool {
+    let p = target_profile(t)
+    p.os is TargetOsKind.Linux && p.ptr_width is PtrWidth.B64
+}
+
+/// Trailing LLVM `nonlazybind` attribute for a C declaration on `t` (`" nonlazybind"` or `""`).
+priv fn c_nonlazybind_attr(t: LlvmTarget) -> str {
+    if target_uses_nonlazybind(t) { NONLAZYBIND_ATTR } else { "" }
+}
+
+/// Return a target-independent [[C_RT_SIGS]] prototype with `nonlazybind` on Linux targets.
+/// Idempotent if `s.attrs` already ends with `nonlazybind`; reuses static literals for the
+/// standard `C_RT_SIGS` attribute spellings.
+priv fn c_rt_sig_for_target(move s: RtCSig, target: LlvmTarget) -> RtCSig {
+    if !target_uses_nonlazybind(target) || s.attrs.ends_with(NONLAZYBIND_ATTR) { return s }
+    let attrs = if s.attrs == " nounwind" {
+        " nounwind nonlazybind"
+    } else if s.attrs == " nounwind readonly" {
+        " nounwind readonly nonlazybind"
+    } else if s.attrs == " noreturn nounwind" {
+        " noreturn nounwind nonlazybind"
+    } else if s.attrs == " returns_twice nounwind" {
+        " returns_twice nounwind nonlazybind"
+    } else {
+        "${s.attrs}${NONLAZYBIND_ATTR}"
+    }
+    RtCSig { sym: s.sym, ret: s.ret, params: s.params, attrs }
+}
+
 /// Compile-time lookup of `sym`'s canonical declaration line ending in `\n` (its
 /// [[base_c_decl_for]] plus newline).
 priv fn base_c_decl_line(sym: str, ptr: PtrWidth) -> str {
     "${base_c_decl_for(sym, ptr)}\n"
+}
+
+/// Compile-time lookup of `sym`'s Linux `nonlazybind` declaration (without trailing newline).
+priv fn base_c_decl_nonlazy(sym: str, ptr: PtrWidth) -> str {
+    "${base_c_decl_for(sym, ptr)}${NONLAZYBIND_ATTR}"
+}
+
+/// Compile-time lookup of `sym`'s Linux `nonlazybind` declaration line ending in `\n`.
+priv fn base_c_decl_line_nonlazy(sym: str, ptr: PtrWidth) -> str {
+    "${base_c_decl_nonlazy(sym, ptr)}\n"
 }
 
 pub const DECL_ASSUME: str = "declare void @llvm.assume(i1 noundef)"
@@ -552,8 +604,16 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         _ => TargetSetjmpAbi {
             setjmp_sym: "_setjmp",
             longjmp_sym: "_longjmp",
-            setjmp_decl: "declare i32 @_setjmp(ptr) returns_twice nounwind",
-            longjmp_decl: "declare void @_longjmp(ptr, i32) noreturn nounwind",
+            setjmp_decl: if target_uses_nonlazybind(t) {
+                "declare i32 @_setjmp(ptr) returns_twice nounwind nonlazybind"
+            } else {
+                "declare i32 @_setjmp(ptr) returns_twice nounwind"
+            },
+            longjmp_decl: if target_uses_nonlazybind(t) {
+                "declare void @_longjmp(ptr, i32) noreturn nounwind nonlazybind"
+            } else {
+                "declare void @_longjmp(ptr, i32) noreturn nounwind"
+            },
             frame_intrinsic_sym: Option<str>.None,
             frame_intrinsic_decl: Option<str>.None,
             frame_call_ir: Option<str>.None,
@@ -996,13 +1056,28 @@ priv fn runtime_decls_at(mode: RtMode, ptr: PtrWidth, target: LlvmTarget) -> Vec
 }
 
 /// The runtime C declaration of each of `syms` the C runtime table names.
+/// Linux-reachable emitters inside this package should call [[push_c_decls_for_target]] instead.
 pub fn push_c_decls(mut set: Vec<EmitRow>, syms: Vec<str>) {
     push_c_decls_for(mut set, syms, PtrWidth.B64)
 }
 
 /// Target pointer-width variant of [[push_c_decls]].
+/// Linux-reachable emitters inside this package should call [[push_c_decls_for_target]] instead.
 pub fn push_c_decls_for(mut set: Vec<EmitRow>, syms: Vec<str>, ptr: PtrWidth) {
     for sym in syms { if runtime_declaration_for(sym, ptr) is Option.Some(value) { set.push(c_decl(sym, value)) } }
+}
+
+/// Target-aware variant of [[push_c_decls_for]], appending `nonlazybind` when
+/// [[target_uses_nonlazybind]] holds for `target`.
+priv fn push_c_decls_for_target(mut set: Vec<EmitRow>, syms: Vec<str>, target: LlvmTarget) {
+    let ptr = target_ptr_width(target)
+    let nonlazy = target_uses_nonlazybind(target)
+    for sym in syms {
+        if runtime_declaration_for(sym, ptr) is .Some(value) {
+            if nonlazy { value.push(NONLAZYBIND_ATTR) }
+            set.push(c_decl(sym, value))
+        }
+    }
 }
 
 // Typed runtime declaration selection from `RT_SIGS` (`runtime_decls`).

@@ -382,12 +382,22 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
         // Define write before the stderr helper would declare it as an external.
         push_wasi_stdio(mut out)
     } else {
-        push_c_decls_for(mut decls, ["printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free", "dup2", "snprintf", "_longjmp", "getenv", "write", "sigaltstack", "sigaction", "sigprocmask", "raise", target_errno_fn(target)], pw)
+        push_c_decls_for_target(
+            mut decls,
+            [
+                "printf", "dprintf", "fflush", "_exit", "malloc", "posix_memalign", "free",
+                "dup2", "snprintf", "_longjmp", "getenv", "write", "sigaltstack", "sigaction",
+                "sigprocmask", "raise", target_errno_fn(target),
+            ],
+            target,
+        )
         if target_is_darwin(target) {
             push_c_decls_for(mut decls, ["_NSGetEnviron", "mmap"], pw)
             decls.push(external_global_row("@__dso_handle", "@__dso_handle = external hidden constant i8"))
         } else {
-            push_c_decls_for(mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], pw)
+            push_c_decls_for_target(
+                mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], target,
+            )
             decls.push(external_global_row("@environ", "@environ = external global ptr"))
         }
     }

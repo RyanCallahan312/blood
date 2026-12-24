@@ -1274,8 +1274,8 @@ test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18
             if j > 0u64 { assert got[j - 1u64].text < got[j].text }
         }
         rebuilt.clear()
-        push_c_decls_for(mut rebuilt, common_c, ptr)
-        if !win { push_c_decls_for(mut rebuilt, posix_c, ptr) }
+        push_c_decls_for_target(mut rebuilt, common_c, target)
+        if !win { push_c_decls_for_target(mut rebuilt, posix_c, target) }
         rebuilt.push(c_decl("llvm.assume", DECL_ASSUME))
         rebuilt.push(c_decl("llvm.memcpy.p0.p0.i64", DECL_MEMCPY))
         rebuilt.push(c_decl("llvm.memmove.p0.p0.i64", DECL_MEMMOVE))
@@ -1295,14 +1295,26 @@ test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 18
         assert has_emit_row_text(got, "@llvm.uadd.sat.i64", "declare i64 @llvm.uadd.sat.i64(i64, i64) nounwind readnone\n")
         assert has_emit_row_text(got, "@llvm.umin.i64", "declare i64 @llvm.umin.i64(i64, i64) nounwind readnone\n")
         let sz = if ptr is PtrWidth.B32 { "i32" } else { "i64" }
-        assert has_emit_row_text(got, "@memcmp", "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, $sz) nounwind readonly\n")
-        assert has_emit_row_text(got, "@malloc", "declare noalias ptr @malloc($sz) nounwind\n")
+        let prof = target_profile(target)
+        let nlb = if prof.os is TargetOsKind.Linux && prof.ptr_width is PtrWidth.B64 {
+            " nonlazybind"
+        } else {
+            ""
+        }
+        let want_mc = "declare i32 @memcmp(ptr nocapture readonly, "
+        want_mc.push("ptr nocapture readonly, $sz) nounwind readonly${nlb}\n")
+        assert has_emit_row_text(got, "@memcmp", want_mc)
+        let want_ma = "declare noalias ptr @malloc($sz) nounwind${nlb}\n"
+        assert has_emit_row_text(got, "@malloc", want_ma)
         if win {
             assert !has_emit_row(got, "@dprintf")
             assert !has_emit_row(got, "@dup2")
             assert !has_emit_row(got, "@posix_memalign")
         } else {
-            assert has_emit_row_text(got, "@posix_memalign", "declare i32 @posix_memalign(ptr, $sz, $sz) nounwind\n")
+            assert has_emit_row_text(
+                got, "@posix_memalign",
+                "declare i32 @posix_memalign(ptr, $sz, $sz) nounwind${nlb}\n",
+            )
         }
     }
 }

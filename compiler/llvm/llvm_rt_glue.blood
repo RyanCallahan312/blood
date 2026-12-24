@@ -479,7 +479,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                     }
                 }
             } else {
-                push_c_decls(mut fe.traps.sites, ["syscall"])
+                push_c_decls_for_target(mut fe.traps.sites, ["syscall"], c.target)
                 let nr = if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { "98" } else { "202" }
                 match park_op {
                     ParkOp.Wait => {

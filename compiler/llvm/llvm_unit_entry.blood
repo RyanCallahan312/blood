@@ -1177,7 +1177,7 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
     }
     if target_uses_mmap_arena(target) && spec.arena is EntryArena.Used {
         let arena_syms: Vec<str> = if spec.arena_pre_adopt { ["mmap", "munmap"] } else { ["munmap"] }
-        push_c_decls_for(mut decls, arena_syms, target_ptr_width(target))
+        push_c_decls_for_target(mut decls, arena_syms, target)
     }
     let has_test_done = spec.kind is .TestBatch && !target_is_wasm(target)
     if has_test_done {
@@ -1188,10 +1188,10 @@ priv fn emit_entry_ir_direct(spec: EntryIrSpec) -> UnitEmission fails { BodyGap 
                 "SetEnvironmentVariableW", "WriteFile", "_putenv_s",
             ], pw)
         } else {
-            push_c_decls_for(mut decls, [
+            push_c_decls_for_target(mut decls, [
                 "close", "getenv", "getpid", "open", "strlen", "unsetenv", "write",
                 target_errno_fn(target),
-            ], pw)
+            ], target)
         }
     }
     if target is LlvmTarget.Wasm32Wasi {

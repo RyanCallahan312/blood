@@ -43,8 +43,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `md` | Markdown and GFM to HTML or terminal text | pure |
 | `mermaid` | Mermaid diagrams, laid out and exported as SVG | pure |
 | `msgpack` (early) | MessagePack encoding and decoding | pure |
-| `parquet` (early) | Parquet files | pure |
-| `parquet.io` (early) | Parquet files | `Fs` |
+| `parquet` (early) | Parquet | pure |
+| `parquet.io` (early) | Parquet | `Fs` |
+| `parquet.arrow` (early) | Parquet | pure |
 | `pdf` | reads, splits and merges PDFs, and extracts raw text | pure |
 | `proto` | Protobuf encoding, decoding and code generation | pure |
 | `proto.gen` | Protobuf encoding, decoding and code generation | pure |

@@ -1,0 +1,7 @@
+/// `parquet.arrow`: Parquet data as Arrow record batches, and Arrow record batches as Parquet files.
+Package {
+    name: "parquet.arrow"
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "parquet" }, Dep { name: "arrow" }]
+}

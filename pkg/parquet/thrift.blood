@@ -82,6 +82,8 @@ pub enum Error {
     /// Decryption failed: the key or AAD is wrong, or the bytes were altered.
     AuthenticationFailed,
     InvalidVariant { msg: str },
+    /// `parquet.arrow` couldn't build or read an Arrow array or schema.
+    Arrow { msg: str },
 }
 
 /// Exact two's-complement signed 128-bit integer accumulator (`hi * 2^64 + lo`).

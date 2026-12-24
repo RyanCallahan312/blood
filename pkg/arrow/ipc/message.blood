@@ -839,7 +839,7 @@ priv fn charge_type_metadata(
                 charge_metadata_bytes(mut budget, zone.len(), child_copies)?
             }
         }
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => {
             if item.is_empty() { fail .InvalidSchema }
             charge_metadata_copies(mut budget.metadata, std.mem.size_of<Field>(), copies.logical)?
             charge_field_contents(mut budget, item.view(), child_copies, arrays, depth + 1)?
@@ -1523,7 +1523,7 @@ priv fn decode_array_ipc(
             let data: Buffer = materialize_ipc_buffer(body, off, blen, comp, mut scratch, mut budget)?
             Array.FixedSizeBinary(FixedSizeBinaryArray.from_parts(byte_width, move data, move nulls, 0u64, len)?)
         }
-        .List { item } => {
+        .List { item } | .Map { item, .. } => {
             let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
             if !field.nullable && nulls.null_count() > 0u64 { fail Error.NullabilityViolation }
             let (o_off, o_len): (u64, u64) = read_ipc_buffer_desc(buf_bytes, buf_count, mut buf_idx, body.len())?
@@ -1533,7 +1533,8 @@ priv fn decode_array_ipc(
                 item_f, body, node_bytes, node_count, mut node_idx, buf_bytes, buf_count, mut buf_idx,
                 comp, mut scratch, dicts, depth + 1, mut budget,
             )?
-            Array.List(ListArray.from_parts(move item_f, false, move offsets, move child, move nulls, 0u64, len)?)
+            let list = ListArray.from_parts(move item_f, false, move offsets, move child, move nulls, 0u64, len)?
+            Array.List(if field.data_type is .Map { keys_sorted, .. } { ListArray.into_map(move list, keys_sorted)? } else { move list })
         }
         .LargeList { item } => {
             let nulls: NullBuffer = decode_null_buffer_ipc(body, buf_bytes, buf_count, mut buf_idx, len, declared_nulls, comp, mut scratch, mut budget)?
@@ -2251,7 +2252,7 @@ priv fn DataType.with_explicit_dict_value_type<R>(
     if depth > MAX_NESTING_DEPTH { return .None }
     match dt {
         .Struct { fields: cf } => with_explicit_dict_value_type_at<R>(cf.view_of(), target_id, depth + 1u64, visit)
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => {
             item.view().with_explicit_dict_value_type<R>(target_id, depth + 1u64, visit)
         }
         .Dictionary { value_type, .. } => {

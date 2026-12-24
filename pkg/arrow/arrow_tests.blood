@@ -4534,3 +4534,60 @@ test "seeded checked arithmetic and align_up match exact boundary models" (seed:
         assert_u64_result((try budget_align_up(n, align)), ref_align_up(n, align))
     }
 }
+
+priv fn primitive_of(move dt: DataType, len: u64) -> Array fails { Error } {
+    let .Some(width) = dt.primitive_byte_width() else { fail .TypeMismatch }
+    let bytes = std.bytes.Bytes.with_capacity(width * len)
+    for i in 0..width * len { bytes.push_byte((i * 7 & 255).to_u8()) }
+    Array.Primitive(PrimitiveArray.from_parts(move dt, Buffer.from_bytes(move bytes), NullBuffer.none(len), 0, len)?)
+}
+
+test "half floats, wide and narrow decimals, intervals and maps pass through IPC" {
+    let types: Vec<DataType> = [
+        .Float16, .Decimal32 { precision: 9, scale: 2 }, .Decimal64 { precision: 18, scale: -1 }, .Decimal256 { precision: 76, scale: 10 },
+        .Interval { unit: .YearMonth }, .Interval { unit: .DayTime }, .Interval { unit: .MonthDayNano },
+    ]
+    let fields: Vec<Field> = []
+    let columns: Vec<Array> = []
+    for dt in types {
+        fields.push(Field.new("c${fields.len()}", dt.clone(), true))
+        columns.push(primitive_of(dt.clone(), 3)?)
+    }
+    let entry = Field.new("entries", .Struct { fields: [Field.new("key", .Utf8, false), Field.new("value", .Int32, true)] }, false)
+    let keys = Array.from_strs(["a", "b", "c"])?
+    let entries = StructArray.from_parts([Field.new("key", .Utf8, false), Field.new("value", .Int32, true)], [move keys, Array.from_i32s([1, 2, 3])], NullBuffer.none(3), 3)?
+    let offsets = std.bytes.Bytes.new()
+    for x in [0u32, 2, 2, 3] { offsets.push_u32_le(x) }
+    let list = ListArray.from_parts(entry.clone(), false, Buffer.from_bytes(move offsets), .Struct(move entries), NullBuffer.none(3), 0, 3)?
+    let map = Array.List(ListArray.into_map(move list, true)?)
+    assert map.data_type() == .Map { item: Box.new(entry.clone()), keys_sorted: true }
+    fields.push(Field.new("m", map.data_type(), true))
+    columns.push(move map)
+    let schema = Schema.new(move fields)
+    let batch = RecordBatch.new(schema.clone(), move columns)?
+    for file in [write_stream(schema, [batch.slice(0, 3)?])?, write_stream_with(schema, [batch.slice(1, 2)?], IpcWriteOptions { compression: .Zstd })?] {
+        let (read, batches) = read_stream(file)?
+        assert read == schema
+        assert batches.len() == 1
+        for i in 0..types.len() {
+            let .Primitive(got) = batches[0].column(i) else { fail Error.TypeMismatch }
+            let .Primitive(sent) = batch.column(i) else { fail Error.TypeMismatch }
+            let width: u64 = sent.byte_width()
+            assert got.raw_values() == sent.raw_values()[width * (3 - got.len())..width * 3]
+        }
+        let .List(m) = batches[0].column(types.len()) else { fail Error.TypeMismatch }
+        assert m.is_map() && m.values().len() == (if m.len() == 3 { 3u64 } else { 1u64 })
+    }
+    assert Array.new_empty(schema.fields[types.len()].data_type)?.data_type() == schema.fields[types.len()].data_type
+}
+
+test "newer types are validated" {
+    let bad: Vec<DataType> = [
+        .Decimal32 { precision: 10, scale: 0 }, .Decimal64 { precision: 19, scale: 0 }, .Decimal256 { precision: 77, scale: 0 },
+        .Map { item: Box.new(Field.new("entries", .Int32, false)), keys_sorted: false },
+        .Map { item: Box.new(Field.new("entries", .Struct { fields: [Field.new("key", .Utf8, false)] }, false)), keys_sorted: false },
+    ]
+    for dt in bad { assert (try dt.validate()) is .Err(.InvalidSchema) }
+    let list = ListArray.from_parts(Field.new("item", .Int32, true), false, Buffer.zeroed(4), Array.from_i32s([]), NullBuffer.none(0), 0, 0)?
+    assert (try ListArray.into_map(move list, false)) is .Err(.TypeMismatch)
+}

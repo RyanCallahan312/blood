@@ -1,0 +1,234 @@
+/// Regression tests for fast batched pinned reads and targeted `show --callers` (#4057):
+/// zero-AST `DefContent` slot/sidecar scanning, repeated-call sync/frozen parity, lazy-vs-full
+/// caller parity across free functions, companions, traits, services, impls, private dots,
+/// multi-target queries, and superseded-pin refusal on batched `PinnedCheckout` reads.
+namespace blood.drive
+
+priv fn callers_test_form(
+    kinds: Vec<blood.query.SlotKind>,
+) -> Vec<u8> fails { blood.query.QueryFault, blood_core.Conflict } {
+    let slots = Vec.filled(kinds.len(), blood.SlotUse { iface: false, body: false, calls: true })
+    let sf = blood.ingest.SlotForm {
+        stem: blood.zero_hash(),
+        iface_stem: blood.zero_hash(),
+        canon: [],
+        uses: [],
+        slots,
+    }
+    let side = blood.query.FormSidecar { owner: .Ordinary, kinds: kinds.clone() }
+    let encoded = blood.query.encode_form(.Public, .User, .Ordinary, sf, side)?
+    blood.store_v2.indexed_form(move encoded, [])?
+}
+
+priv fn callers_frozen_inv(
+    db: str, names: Vec<str>, scope: CallersScope, kind: CallersKind,
+    fmt: blood.diag.RenderFormat,
+) -> CliInvocation {
+    CliInvocation {
+        db: db.clone(), branch: "main", format: fmt, frozen: true,
+        cmd: .Show { names: names.clone(), mode: .Callers, all: scope is .All, kind },
+    }
+}
+
+priv fn callers_check_clean(
+    db: str, root: str, id: blood.emit.BinaryIdentity,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+  fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let prof = blood.drive_core.RunProfile.off()
+    let inv = k2r_inv(db.clone(), .Check { names: [] })
+    let res = qv2_run(inv, root, mut QueryStd {}, id, mut prof)?
+    assert res.code == 0
+}
+
+test "packed_def_content_refs_any matches Follow, Pinned sidecar, and rejects corrupt blobs" {
+    let id_a = blood_core.DefId { hi: 11, lo: 22 }
+    let id_b = blood_core.DefId { hi: 33, lo: 44 }
+    let id_c = blood_core.DefId { hi: 55, lo: 66 }
+    let stem_p = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
+    let stem_q = blood.Hash { a: 9, b: 8, c: 7, d: 6 }
+
+    let form_follow = callers_test_form([.Follow, .Follow])?
+    let raw_follow = blood_core.packed(blood_core.DefContent {
+        form: form_follow, slots: [id_a, id_b],
+    })
+    assert blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_b], [])?
+    assert !blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_c], [])?
+    assert !blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_c], [stem_p])?
+
+    let form_pin = callers_test_form([.Follow, .Pinned(stem_p)])?
+    let raw_pin = blood_core.packed(blood_core.DefContent { form: form_pin, slots: [id_a] })
+    assert blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_a], [])?
+    assert !blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [])?
+    assert blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [stem_p])?
+    assert !blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [stem_q])?
+
+    // Mismatched `Follow` count when `n_kinds > n_follow` must fail with `Malformed`.
+    let raw_mismatch = blood_core.packed(blood_core.DefContent {
+        form: callers_test_form([.Follow, .Follow])?, slots: [id_a],
+    })
+    let mis_res = try blood.query.packed_def_content_refs_any(
+        raw_mismatch.view_of(), [id_c], [stem_p],
+    )
+    assert mis_res.is_err()
+
+    // Truncated blob and corrupt `FORM_VERSION` must fail with `Malformed`.
+    let trunc = raw_follow[0..raw_follow.len() - 1].to_vec()
+    assert (try blood.query.packed_def_content_refs_any(trunc.view_of(), [id_a], [])).is_err()
+    let bad_side = callers_test_form([.Follow])?
+    let (end, _) = blood.store_v2.form_buckets(bad_side.view_of())?
+    let side_sz = std.bytes.load_u32_le(bad_side.view_of(), end - 4).to_u64()
+    bad_side[end - 4 - side_sz] = 0xffu8
+    let raw_bad = blood_core.packed(blood_core.DefContent { form: bad_side, slots: [id_a] })
+    let bad_res = try blood.query.packed_def_content_refs_any(raw_bad.view_of(), [id_c], [stem_p])
+    assert bad_res.is_err()
+}
+
+test "frozen show --callers tracks repeated-call removal, stays lazy, and refuses stale pins" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-callers-fast")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all(root)?
+        k2r_put("$root/package.blood", "Package { name: \"example\", entry: \"example.main\" }\n")?
+        k2r_put("$root/extra.blood", "namespace example\npub fn unrelated() -> u64 { 42 }\n")?
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+
+        let src2 = "namespace example\npriv fn make() -> u64 { 21 }\npub fn main() -> u64 {\n"
+        src2.push("    let x = make()\n    let y = make()\n    x + y\n}\n")
+        k2r_put("$root/main.blood", src2)?
+        callers_check_clean(db, root, id)?
+
+        let inv2 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r2 = qv2_read_run(inv2, root, mut QueryStd {}, id, mut prof)
+        assert r2.code == 0
+        assert r2.text.contains("\"count\":1")
+        assert r2.text.contains("\"example.main\"")
+
+        // Verify lazy open leaves `example.unrelated` unloaded on a direct non-dot query.
+        let lib = QueryStd {}
+        let inv_tty = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Tty)
+        let .Ok(prep) = k2_read_prepare(inv_tty, root, mut lib, id, mut prof) else {
+            assert false
+            return
+        }
+        let K2ReadPrep { prep: qp, ids, std_text } = move prep
+        let read = k2_read_open_with(move qp, move ids, k2_open_for(inv_tty.cmd), std_text)?
+        let res = k2_exec_show_callers(mut read, ["example.make"], false, .Calls, .Tty)
+        assert res.code == 0
+        assert res.text.contains("1 direct")
+        let unrel_loaded = for d in read.defs {
+            if d.display == "example.unrelated" { break d.loaded }
+        } else { true }
+        assert !unrel_loaded
+
+        // Missing target must refuse without hydrating unrelated rows.
+        let lib_m = QueryStd {}
+        let .Ok(prep_m) = k2_read_prepare(inv_tty, root, mut lib_m, id, mut prof) else {
+            assert false
+            return
+        }
+        let K2ReadPrep { prep: qp_m, ids: ids_m, std_text: st_m } = move prep_m
+        let read_m = k2_read_open_with(move qp_m, move ids_m, .Lazy, st_m)?
+        let res_m = k2_exec_show_callers(mut read_m, ["example.no_such"], false, .Calls, .Tty)
+        assert res_m.code == 2
+        let any_loaded = for d in read_m.defs { if d.loaded { break true } } else { false }
+        assert !any_loaded
+
+        // Remove one call: still 1 caller; the stale pin opened earlier must report Superseded.
+        let src1 = "namespace example\npriv fn make() -> u64 { 21 }\n"
+        src1.push("pub fn main() -> u64 { make() }\n")
+        k2r_put("$root/main.blood", src1)?
+        callers_check_clean(db, root, id)?
+        let stale_scan = try read.pin.scan_form_refs([], [], [])
+        assert stale_scan is .Err(blood.query.QueryFault.Source(.Superseded))
+        let stale_mem = try read.pin.members_named([])
+        assert stale_mem is .Err(blood.query.QueryFault.Source(.Superseded))
+
+        let inv1 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r1 = qv2_read_run(inv1, root, mut QueryStd {}, id, mut prof)
+        assert r1.code == 0
+        assert r1.text.contains("\"count\":1")
+        assert r1.text.contains("\"example.main\"")
+
+        // Remove both calls: 0 callers.
+        let src0 = "namespace example\npriv fn make() -> u64 { 21 }\npub fn main() -> u64 { 0 }\n"
+        k2r_put("$root/main.blood", src0)?
+        callers_check_clean(db, root, id)?
+        let inv0 = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Json)
+        let r0 = qv2_read_run(inv0, root, mut QueryStd {}, id, mut prof)
+        assert r0.code == 0
+        assert r0.text.contains("\"count\":0")
+    }
+}
+
+test "fast callers matches full graph across kinds, services, impls, multi-target, and >64 defs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-callers-parity")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        std.sys.Fs.make_dir_all(root)?
+        k2r_put("$root/package.blood", "Package { name: \"app\" }\n")?
+        let src = "namespace app\n"
+        src.push("pub trait Greet { fn hi(x: Self) -> u64; }\n")
+        src.push("pub service Clock { fn now() -> u64; }\n")
+        src.push("pub struct Boxed { pub v: u64 }\n")
+        src.push("pub fn Boxed.get(b: Boxed) -> u64 { b.v }\n")
+        src.push("impl Greet for Boxed { fn hi(x: Boxed) -> u64 { x.v } }\n")
+        src.push("priv struct Local { v: u64 }\n")
+        src.push("priv fn Local.step(x: Local) -> u64 { x.v + 1 }\n")
+        src.push("pub fn free_a() -> u64 { 1 }\n")
+        src.push("pub fn free_b() -> u64 { free_a() }\n")
+        src.push("pub fn use_all(b: Boxed) -> u64 needs { Clock } {\n")
+        src.push("    b.get() + b.hi() + Local { v: 1 }.step() + Clock.now() + free_b()\n}\n")
+        for i in 0..72 { src.push("pub fn pad_$i() -> u64 { $i }\n") }
+        k2r_put("$root/lib.blood", src)?
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+        callers_check_clean(db, root, id)?
+
+        let full_inv = callers_frozen_inv(db, ["app.free_a"], .Direct, .All, .Json)
+        let full = k2r_full(full_inv, root, id)?
+        k2_ensure_all_dots(mut full)
+        let fg = k2_use_graph(full)
+        let frev = k2_reverse(fg)
+        let kinds = [
+            CallersKind.All, CallersKind.Calls, CallersKind.Types,
+            CallersKind.Traits, CallersKind.Impls,
+        ]
+        let syms = [
+            "app.free_a", "app.free_b", "app.Boxed.get", "app.Greet",
+            "app.Clock", "app.Local.step",
+        ]
+        for sym in syms {
+            let .Hit { idx } = k2_show_target(full, sym, .Json) else { assert false; return }
+            let disp = full.defs[idx].display.clone()
+            for scope in [CallersScope.Direct, CallersScope.All] {
+                for kind in kinds {
+                    let lib = QueryStd {}
+                    let inv = callers_frozen_inv(db, [sym.clone()], scope, kind, .Json)
+                    let got = qv2_read_run(inv, root, mut lib, id, mut prof)
+                    assert got.code == 0
+                    let hits = k2_caller_hits_with(full, frev, idx, scope, kind)
+                    let rep = CallersReport {
+                        target: disp.clone(), binding: disp.clone(), scope, kind, callers: hits,
+                    }
+                    let want = render_callers(rep, .Json)
+                    assert got.text == want.text
+                }
+            }
+        }
+        // Multi-target query where `free_b` calls `free_a`.
+        let m_inv = callers_frozen_inv(db, ["app.free_a", "app.free_b"], .Direct, .Calls, .Json)
+        let m_got = qv2_read_run(m_inv, root, mut QueryStd {}, id, mut prof)
+        let m_want = k2_exec_show_callers(
+            mut full, ["app.free_a", "app.free_b"], false, .Calls, .Json,
+        )
+        assert m_got.code == 0
+        assert m_got.text == m_want.text
+    }
+}

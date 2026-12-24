@@ -680,31 +680,47 @@ priv fn apply_element_attrs(
     if inherited_none { st.display_none = true }
 }
 
-priv fn parse_grad_coord(data: [u8], raw: Span, units: GradUnits, ref_len: f64, fallback: f64) -> f64 {
+@derive(Copy, Eq)
+priv enum GradCoordUnit {
+    User,
+    Percent,
+}
+
+@derive(Copy)
+priv struct GradCoord {
+    priv value: f64,
+    priv unit: GradCoordUnit,
+}
+
+/// Parses a gradient coordinate, keeping percentages as unitless fractions (`v * 0.01`) so they
+/// resolve against the painted element's viewport under `userSpaceOnUse`.
+priv fn parse_grad_coord(data: [u8], raw: Span) -> Option<GradCoord> {
     let s = trim_span(data, raw)
-    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
-    let v = pair.0
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return .None }
     if pair.1 < s.end && data[pair.1] == '%' {
-        if pair.1 + 1 != s.end { return fallback }
-        let res = match units {
-            .ObjectBoundingBox => v * 0.01
-            .UserSpaceOnUse => v * 0.01 * ref_len
-        }
-        if res.is_finite() { res } else { fallback }
+        if pair.1 + 1 != s.end { return .None }
+        let res = pair.0 * 0.01
+        if res.is_finite() { .Some(GradCoord { value: res, unit: .Percent }) } else { .None }
     } else {
-        parse_length(data, s, ref_len, fallback)
+        let rest = trim_span(data, Span { start: pair.1, end: s.end })
+        if !rest.is_empty() && data[rest.start] == '%' { return .None }
+        let v = parse_length(data, s, 1.0, std.f64.NAN)
+        if v.is_finite() { .Some(GradCoord { value: v, unit: .User }) } else { .None }
     }
 }
 
-priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport, mut entity_buf: std.bytes.Bytes) -> LinearGradient {
+priv fn parse_grad_elem(
+    data: [u8], attrs: [XmlAttr], mut entity_buf: std.bytes.Bytes,
+) -> LinearGradient {
     let id = find_attr(data, attrs, "id") ?? span_empty()
     let g = linear_gradient_new(id)
-    g.ref_w = vp.ref_w
-    g.ref_h = vp.ref_h
     if find_attr(data, attrs, "gradientUnits") is .Some(us) {
         let tu = trim_span(data, us)
         if span_eq(data, tu, "userSpaceOnUse") { g.units = .UserSpaceOnUse; g.has_units = true }
-        else if span_eq(data, tu, "objectBoundingBox") { g.units = .ObjectBoundingBox; g.has_units = true }
+        else if span_eq(data, tu, "objectBoundingBox") {
+            g.units = .ObjectBoundingBox
+            g.has_units = true
+        }
     }
     if find_attr(data, attrs, "spreadMethod") is .Some(ss) {
         let ts = trim_span(data, ss)
@@ -713,24 +729,32 @@ priv fn parse_grad_elem(data: [u8], attrs: [XmlAttr], vp: Viewport, mut entity_b
         else if span_eq(data, ts, "repeat") { g.spread = .Repeat; g.has_spread = true }
     }
     if find_attr(data, attrs, "x1") is .Some(s) {
-        let st_s = trim_span(data, s)
-        let v = parse_grad_coord(data, s, g.units, vp.ref_w, std.f64.NAN)
-        if v.is_finite() { g.x1 = v; g.has_x1 = true; if !g.has_units && st_s.end > st_s.start && data[st_s.end - 1u64] == '%' { g.pct_mask |= 1u8 } }
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.x1 = c.value
+            g.has_x1 = true
+            if c.unit is .Percent { g.pct_mask |= 1 }
+        }
     }
     if find_attr(data, attrs, "y1") is .Some(s) {
-        let st_s = trim_span(data, s)
-        let v = parse_grad_coord(data, s, g.units, vp.ref_h, std.f64.NAN)
-        if v.is_finite() { g.y1 = v; g.has_y1 = true; if !g.has_units && st_s.end > st_s.start && data[st_s.end - 1u64] == '%' { g.pct_mask |= 2u8 } }
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.y1 = c.value
+            g.has_y1 = true
+            if c.unit is .Percent { g.pct_mask |= 2 }
+        }
     }
     if find_attr(data, attrs, "x2") is .Some(s) {
-        let st_s = trim_span(data, s)
-        let v = parse_grad_coord(data, s, g.units, vp.ref_w, std.f64.NAN)
-        if v.is_finite() { g.x2 = v; g.has_x2 = true; if !g.has_units && st_s.end > st_s.start && data[st_s.end - 1u64] == '%' { g.pct_mask |= 4u8 } }
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.x2 = c.value
+            g.has_x2 = true
+            if c.unit is .Percent { g.pct_mask |= 4 }
+        }
     }
     if find_attr(data, attrs, "y2") is .Some(s) {
-        let st_s = trim_span(data, s)
-        let v = parse_grad_coord(data, s, g.units, vp.ref_h, std.f64.NAN)
-        if v.is_finite() { g.y2 = v; g.has_y2 = true; if !g.has_units && st_s.end > st_s.start && data[st_s.end - 1u64] == '%' { g.pct_mask |= 8u8 } }
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.y2 = c.value
+            g.has_y2 = true
+            if c.unit is .Percent { g.pct_mask |= 8 }
+        }
     }
     if find_attr(data, attrs, "gradientTransform") is .Some(s) {
         g.transform = parse_transform_attr_into(data, s, mut entity_buf); g.has_transform = true
@@ -856,7 +880,9 @@ priv fn parse_grad_stop(
     GradStop { offset: off, color: col, opacity: op }
 }
 
-priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport, mut ctx: Context) {
+priv fn index_definitions(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr], mut ctx: Context,
+) {
     ctx.gradients.clear()
     ctx.ids.clear()
     let track_color = has_ascii_needle(data, "Gradient")
@@ -884,7 +910,7 @@ priv fn index_definitions(data: [u8], events: [XmlEvent], event_attrs: [XmlAttr]
                     }
                 }
                 if span_eq(data, ln, "linearGradient") {
-                    let g = parse_grad_elem(data, attrs, vp, mut ctx.entity_buf)
+                    let g = parse_grad_elem(data, attrs, mut ctx.entity_buf)
                     ctx.gradients.push(move g)
                     if !self_close {
                         active_grad = .Some(ctx.gradients.len() - 1)
@@ -1050,20 +1076,31 @@ priv fn resolve_gradient_hrefs(data: [u8], mut grads: Vec<LinearGradient>, grad_
                 if !grads[c].has_units && grads[ti].has_units {
                     grads[c].units = grads[ti].units
                     grads[c].has_units = true
-                    if grads[c].units is .UserSpaceOnUse && grads[c].pct_mask != 0u8 {
-                        let pm = grads[c].pct_mask
-                        if (pm & 1u8) != 0u8 { grads[c].x1 *= grads[c].ref_w }
-                        if (pm & 2u8) != 0u8 { grads[c].y1 *= grads[c].ref_h }
-                        if (pm & 4u8) != 0u8 { grads[c].x2 *= grads[c].ref_w }
-                        if (pm & 8u8) != 0u8 { grads[c].y2 *= grads[c].ref_h }
-                        grads[c].pct_mask = 0u8
-                    }
                 }
-                if !grads[c].has_spread && grads[ti].has_spread { grads[c].spread = grads[ti].spread; grads[c].has_spread = true }
-                if !grads[c].has_x1 && grads[ti].has_x1 { grads[c].x1 = grads[ti].x1; grads[c].has_x1 = true }
-                if !grads[c].has_y1 && grads[ti].has_y1 { grads[c].y1 = grads[ti].y1; grads[c].has_y1 = true }
-                if !grads[c].has_x2 && grads[ti].has_x2 { grads[c].x2 = grads[ti].x2; grads[c].has_x2 = true }
-                if !grads[c].has_y2 && grads[ti].has_y2 { grads[c].y2 = grads[ti].y2; grads[c].has_y2 = true }
+                if !grads[c].has_spread && grads[ti].has_spread {
+                    grads[c].spread = grads[ti].spread
+                    grads[c].has_spread = true
+                }
+                if !grads[c].has_x1 && grads[ti].has_x1 {
+                    grads[c].x1 = grads[ti].x1
+                    grads[c].has_x1 = true
+                    if (grads[ti].pct_mask & 1) != 0 { grads[c].pct_mask |= 1 }
+                }
+                if !grads[c].has_y1 && grads[ti].has_y1 {
+                    grads[c].y1 = grads[ti].y1
+                    grads[c].has_y1 = true
+                    if (grads[ti].pct_mask & 2) != 0 { grads[c].pct_mask |= 2 }
+                }
+                if !grads[c].has_x2 && grads[ti].has_x2 {
+                    grads[c].x2 = grads[ti].x2
+                    grads[c].has_x2 = true
+                    if (grads[ti].pct_mask & 4) != 0 { grads[c].pct_mask |= 4 }
+                }
+                if !grads[c].has_y2 && grads[ti].has_y2 {
+                    grads[c].y2 = grads[ti].y2
+                    grads[c].has_y2 = true
+                    if (grads[ti].pct_mask & 8) != 0 { grads[c].pct_mask |= 8 }
+                }
                 if !grads[c].has_transform && grads[ti].has_transform {
                     grads[c].transform = grads[ti].transform; grads[c].has_transform = true
                 }
@@ -1116,8 +1153,9 @@ priv fn paint_path(
     mut ctx: Context,
     is_fill: bool,
     elem_opacity: f64,
-    clip: ClipRect,
+    frame: ViewportFrame,
 ) {
+    let clip = frame.clip
     let paint = if is_fill { st.fill } else { st.stroke }
     let op = (if is_fill { st.fill_opacity } else { st.stroke_opacity }) * elem_opacity
     if op <= 1e-6 { return }
@@ -1142,7 +1180,8 @@ priv fn paint_path(
                 bbox_empty()
             }
             if prepare_linear_gradient_for(
-                mut ctx.gradients[gi], st.transform, bbox, op, mut ctx.shader,
+                mut ctx.gradients[gi], st.transform, bbox,
+                frame.ref_w, frame.ref_h, op, mut ctx.shader,
             ) {
                 let lut = ctx.gradients[gi].lut.view_of()
                 let ao = ctx.gradients[gi].lut_all_opaque
@@ -1654,12 +1693,11 @@ priv fn render_subtree(
                             let isolate = has_fill && draw_stroke && elem_op < 0.9999 && elem_op > 1e-6
                             let shape_layered = if isolate { push_opacity_layer(elem_op, mut st, mut canvas, mut ctx) } else { false }
                             let draw_op = if isolate { 1.0 } else { elem_op }
-                            let clip = cur_frame.clip
                             if has_fill {
-                                paint_path(data, mut canvas, st, mut ctx, true, draw_op, clip)
+                                paint_path(data, mut canvas, st, mut ctx, true, draw_op, cur_frame)
                             }
                             if draw_stroke {
-                                paint_path(data, mut canvas, st, mut ctx, false, draw_op, clip)
+                                paint_path(data, mut canvas, st, mut ctx, false, draw_op, cur_frame)
                             }
                             st.fill_opacity = saved_fo
                             st.stroke_opacity = saved_so
@@ -1827,7 +1865,7 @@ pub fn render_svg_into(
         Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => false
     }
     if tokenized && (has_ascii_needle(data, "Gradient") || has_ascii_needle(data, "<use") || has_ascii_needle(data, ":use")) {
-        index_definitions(data, events.view_of(), event_attrs.view_of(), vp, mut ctx)
+        index_definitions(data, events.view_of(), event_attrs.view_of(), mut ctx)
     } else {
         ctx.gradients.clear()
         ctx.grad_index.clear()

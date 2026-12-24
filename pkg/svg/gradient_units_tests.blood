@@ -1,0 +1,93 @@
+/// Regression tests for `userSpaceOnUse` default `x2` and percentage resolution in viewports.
+namespace svg
+
+priv fn gu_nested_doc(x2_attr: str) -> std.bytes.Bytes {
+    let doc = std.bytes.Bytes.with_capacity(320)
+    doc.push_str("<svg width='100' height='100'><defs>")
+    doc.push_str("<linearGradient id='g' gradientUnits='userSpaceOnUse'")
+    doc.push_str(x2_attr)
+    doc.push_str("><stop stop-color='black'/><stop offset='1' stop-color='white'/>")
+    doc.push_str("</linearGradient></defs>")
+    doc.push_str("<svg x='20' y='20' width='40' height='40' viewBox='0 0 10 10'>")
+    doc.push_str("<rect width='10' height='10' fill='url(#g)'/></svg></svg>")
+    doc
+}
+
+priv fn gu_red(data: [u8], x: u64, y: u64) -> u8 fails { Error } {
+    let s = render(data, 0, 0)?
+    s.pixels[(y * s.width + x) * 4]
+}
+
+test "svg gradient: userSpaceOnUse defaults omitted x2 to 100 percent of viewport" {
+    let doc = std.bytes.Bytes.with_capacity(256)
+    doc.push_str("<svg width='100' height='100'>")
+    doc.push_str("<linearGradient id='g' gradientUnits='userSpaceOnUse'>")
+    doc.push_str("<stop stop-color='red'/><stop offset='1' stop-color='blue'/>")
+    doc.push_str("</linearGradient><rect width='100' height='100' fill='url(#g)'/></svg>")
+    let s = render(doc.view_of(), 0, 0)?
+    let off = (50 * s.width + 50) * 4
+    assert s.pixels[off] >= 122
+    assert s.pixels[off] <= 130
+    assert s.pixels[off + 2] >= 125
+    assert s.pixels[off + 2] <= 133
+
+    // Inheriting a percentage coordinate from a parent gradient preserves percentage semantics.
+    let href_doc = std.bytes.Bytes.with_capacity(320)
+    href_doc.push_str("<svg width='100' height='10'><defs>")
+    href_doc.push_str("<linearGradient id='p' x1='0%' x2='100%'>")
+    href_doc.push_str("<stop stop-color='red'/><stop offset='1' stop-color='blue'/>")
+    href_doc.push_str("</linearGradient>")
+    href_doc.push_str("<linearGradient id='c' href='#p' gradientUnits='userSpaceOnUse'/>")
+    href_doc.push_str("</defs><rect width='100' height='10' fill='url(#c)'/></svg>")
+    let hr = gu_red(href_doc.view_of(), 50, 5)?
+    assert hr >= 122
+    assert hr <= 130
+}
+
+test "svg gradient: userSpaceOnUse percentages resolve against painted nested viewport" {
+    let d_omit = gu_nested_doc("")
+    let d_pct = gu_nested_doc(" x2='100%'")
+    let d_num = gu_nested_doc(" x2='10'")
+    let r_omit = gu_red(d_omit.view_of(), 40, 40)?
+    let r_pct = gu_red(d_pct.view_of(), 40, 40)?
+    let r_num = gu_red(d_num.view_of(), 40, 40)?
+    assert r_omit >= 127
+    assert r_omit <= 135
+    assert r_pct >= 127
+    assert r_pct <= 135
+    assert r_num >= 127
+    assert r_num <= 135
+
+    // Shared gradient evaluated in both root (width 100) and nested (viewBox width 10).
+    let shared = std.bytes.Bytes.with_capacity(320)
+    shared.push_str("<svg width='100' height='100'><defs>")
+    shared.push_str("<linearGradient id='g' gradientUnits='userSpaceOnUse' x2='100%'>")
+    shared.push_str("<stop stop-color='black'/><stop offset='1' stop-color='white'/>")
+    shared.push_str("</linearGradient></defs>")
+    shared.push_str("<rect width='100' height='10' fill='url(#g)'/>")
+    shared.push_str("<svg x='0' y='20' width='40' height='40' viewBox='0 0 10 10'>")
+    shared.push_str("<rect width='10' height='10' fill='url(#g)'/></svg></svg>")
+    let ss = render(shared.view_of(), 0, 0)?
+    let root_r = ss.pixels[(5 * ss.width + 50) * 4]
+    let nest_r = ss.pixels[(40 * ss.width + 20) * 4]
+    assert root_r >= 124
+    assert root_r <= 134
+    assert nest_r >= 127
+    assert nest_r <= 135
+
+    // Vertical percentage coordinates (y1/y2) resolve against the nested viewport height.
+    let vert = std.bytes.Bytes.with_capacity(320)
+    vert.push_str("<svg width='100' height='100'><defs>")
+    vert.push_str("<linearGradient id='g' gradientUnits='userSpaceOnUse' ")
+    vert.push_str("x1='0%' y1='25%' x2='0%' y2='75%'>")
+    vert.push_str("<stop stop-color='black'/><stop offset='1' stop-color='white'/>")
+    vert.push_str("</linearGradient></defs>")
+    vert.push_str("<svg x='0' y='10' width='40' height='80' viewBox='0 0 10 20'>")
+    vert.push_str("<rect width='10' height='20' fill='url(#g)'/></svg></svg>")
+    let sv = render(vert.view_of(), 0, 0)?
+    // y in [10, 90]: 25% is y = 30, 50% is y = 50, 75% is y = 70.
+    assert sv.pixels[(25 * sv.width + 20) * 4] == 0
+    assert sv.pixels[(50 * sv.width + 20) * 4] >= 124
+    assert sv.pixels[(50 * sv.width + 20) * 4] <= 138
+    assert sv.pixels[(75 * sv.width + 20) * 4] == 255
+}

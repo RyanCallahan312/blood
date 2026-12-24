@@ -51,6 +51,13 @@ Return `surface.requests` after every event. Use `blood_android_snapshot` to
 save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
+BloodView asks Android for the highest refresh rate at the current resolution
+during touch, fling and continuous animation. It clears the request after
+250 ms of rest. Android still applies battery saver and display preferences.
+When only a spinner or other decorative animation is running, call
+`view.setBoostAnimations(false)` on the UI thread. Touch and fling still
+request high refresh. Set it back to `true` for other animations.
+
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.
 
@@ -58,6 +65,20 @@ Pass `dirty = true` to `surface.requests` when restorable state changes.
 The worker caches a snapshot on that request. During Activity save the View
 allows the worker up to 16 ms for a newer snapshot, then uses the last
 completed one. Close runs asynchronously on the worker after detach.
+
+### Blend like Android Views
+
+`new BloodView(context)` keeps linear-light blending. Choose
+`new BloodView(context, BloodView.Blending.SRGB)` at startup for encoded sRGB
+blending. Use the same colors and alpha as ordinary Android Views; remove any
+manual alpha compensation. Blood still accepts linear premultiplied scene colors
+and straight-alpha sRGB images.
+
+Both modes default to an opaque surface in normal order with black uncovered pixels.
+Use `new BloodView(context, blending, BloodView.SurfaceMode.TRANSLUCENT)` for a
+media overlay that shows video through uncovered pixels. A native blendable UNORM swapchain
+is required for encoded blending; otherwise the renderer uses its usual linear
+target. Rebuild the Java and native parts together.
 
 ### Callbacks from other threads
 
@@ -98,6 +119,14 @@ height directly, including reversals. Keep using `EV_EDGES` for initial
 layout and changes outside animations.
 
 ## Touch gestures
+
+On `EV_SCROLL`, read `let (vx, vy) = ui.android.scroll_velocity(text)` before
+routing. Direct Ended and momentum Began/Changed carry two little-endian
+f32 speeds in physical pixels per second. As with `ui.Input.Wheel`, positive
+means viewport right/down. Other samples return zero. Use the display scale
+to convert to dp. OR `ui.android.REQ_STOP_FLING` into the scroll reply to
+prevent a fling on release or end active momentum after absorbing its speed.
+You can still request frames for the spring. The bit means capture only on DOWN.
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
 with the reply to `EV_DOWN` on the handle. Every move, including vertical
@@ -238,6 +267,10 @@ blood test pkg/ui/android/
 
 ## Native text fields
 
+Before handling a shortcut in the Activity, check `view.isComposingText()`
+on the UI thread. If true, let the keyboard finish the current word first.
+This reads the live Android editor without waiting for Blood.
+
 Keep a `ui.android.Editor` per editable value in the model. Set its keyboard
 (Text, Message, Password, Link or Number), action (Done, Send, Next or Newline)
 and style. On `ui.android.EV_TEXT_SCALE`, convert each base size and
@@ -258,9 +291,17 @@ Pass the field name to `declare`. For a different empty-field example, set
 `"Password"` as the label. Android exposes the name even when the example
 is visible. An empty placeholder uses the label as before.
 
-In the event callback, pass the field id, event and payload to
-`model.entry.receive(id, ev, text)` before normal routing. Invalidate the
-scene on true. On `EV_SUBMIT`, check the id and revision in the first two
+Before normal routing, call `model.entry.receive_checked(id, ev, text)`.
+Invalidate the scene on `.Applied`. A `.Conflict { revision, value, selection }`
+is a whole keyboard snapshot based on an older app revision of this field.
+The app's current value stays intact. Compare with the saved base revision
+before deciding what to keep. Use `entry.set` for a resolved value and
+invalidate the scene. Android restarts composition on the new revision.
+Selection changes can repeat the same text, so never append the snapshot
+blindly. The boolean `receive` helper returns true only for `.Applied`
+and discards conflicts.
+
+On `EV_SUBMIT`, check the id and revision in the first two
 little-endian u64s of the payload, then use the model's current value.
 `ev.a` is 0 for Done, 1 for Next, 2 for Send or 3 for Ctrl+Enter on a
 newline field. Next also sends Tab. Call `entry.set(move value, anchor, caret)`

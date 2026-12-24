@@ -7,11 +7,12 @@ pub const STD_ARCHIVE_FORMAT_VERSION: u8 = 1u8
 pub const STD_ARCHIVE_SUBDIR: str = "std-archive"
 pub const STD_ARCHIVE_INDEX_NAME: str = "index.pack"
 
-/// Key domain bumped to v2 when `prepare_std_archive_ir` enabled intra-archive cross-bucket
-/// `available_externally` leaf mirroring, constant mirrors, and cross-bucket `clean` buffer facts.
-priv const STD_ARCHIVE_KEY_DOMAIN: str = "b2.emit.std-archive-key.v2"
+/// Key domain bumped to v3 when `prepare_std_archive_ir` preserved `elide_heap_deadline` and
+/// `std_archive_unit_stamp_with_sources` normalized export-cone bits for non-`@export` units
+/// (v2 enabled intra-archive cross-bucket leaf/const mirroring and `clean` buffer facts).
+priv const STD_ARCHIVE_KEY_DOMAIN: str = "b2.emit.std-archive-key.v3"
 priv const STD_ARCHIVE_INDEX_DOMAIN: str = "b2.emit.std-archive.v1"
-priv const STD_ARCHIVE_STAMP_DOMAIN: str = "b2.emit.std-archive-stamp.v2"
+priv const STD_ARCHIVE_STAMP_DOMAIN: str = "b2.emit.std-archive-stamp.v3"
 priv const STD_ARCHIVE_SOURCE_STAMP_DOMAIN: str = "b2.emit.std-archive-source-stamp.v1"
 priv const STD_ARCHIVE_FILE_PREFIX: str = "libblood_std-"
 priv const STD_ARCHIVE_FILE_SUFFIX: str = ".a"
@@ -69,7 +70,7 @@ pub struct StdArchiveIndex {
 /// Caller-supplied pointer to a mounted K2 sysroot (`sysroot`), `row_key`, and private `0700`
 /// `stage_dir` for the sealed `std-archive` tree at `<sysroot>/k2-std/<row_key>/std-archive`.
 /// Consumption never reopens a pre-validated sub-path string or passes the sysroot path to a
-/// linker: `std_archive_try_apply` walks `k2-std`, `<row_key>`, `std-archive`, `<target>`, and
+/// linker: `std_archive_try_apply_with_sources` walks `k2-std`, `<row_key>`, `std-archive`, `<target>`, and
 /// `<key>` via `open_dir_at_nofollow` in one pinned descriptor chain, checks that the archive
 /// index skips at least one unit, and resolves `libblood_std-<digest>.a` before filtering the
 /// emit plan. When the sealed source is aged, not group/other-writable, and `BLOOD_VERIFY` is inactive, a cache hit returns
@@ -156,21 +157,13 @@ pub fn std_archive_file_name(digest: blood.Hash) -> str {
     "$STD_ARCHIVE_FILE_PREFIX${digest.hex()}$STD_ARCHIVE_FILE_SUFFIX"
 }
 
-/// Canonical `<sysroot>/k2-std/<row_key_hex>/std-archive` path beneath `sysroot`.
-priv fn std_archive_root_dir(sysroot: str, row_key: blood_core.ContentDigest) -> str {
-    let clean = emit_trim_slash(sysroot)
-    let prefix = if clean == "/" { "" } else { clean }
-    let row_hex = std.text.to_hex(blood_core.packed(row_key))
-    "$prefix/k2-std/$row_hex/$STD_ARCHIVE_SUBDIR"
-}
-
 /// Entry directory `<root>/<target>/<key_hex>` beneath a `std-archive` root.
 pub fn std_archive_entry_dir(root: str, target: str, key: blood.Hash) -> str {
     let clean = emit_trim_slash(root)
     "$clean/$target/${key.hex()}"
 }
 
-/// Deterministic `std` archive key (`b2.emit.std-archive-key.v2`) over
+/// Deterministic `std` archive key (`b2.emit.std-archive-key.v3`) over
 /// `(format_version: 1u8, row_key, emitter, archive_spec, rt_mode: 0u8, apple_objc: false)`.
 pub fn std_archive_key(
     row_key: blood_core.ContentDigest,
@@ -1312,28 +1305,17 @@ priv fn std_archive_stage_verified_at_in(
 }
 
 /// Walk `<target>/<key_hex>` strictly beneath a pinned `std-archive` descriptor `sa_fd` via
-/// `open_dir_at_nofollow` and verify the entry through the resulting pinned descriptor.
+/// `open_dir_at_nofollow` and verify the entry through the resulting pinned descriptor. Returns
+/// `.None` if the decoded `index.key` or `index.target` does not match `key` and `target`.
 pub fn load_verified_std_archive_at(
     sa_fd: std.os.DirFd,
     target: str,
     key: blood.Hash,
     sa_label: str,
 ) -> Option<VerifiedStdArchive> needs { std.os.Libc } {
-    let key_fd: std.os.DirFd = std_archive_open_entry_at(sa_fd, target, key) ?? return Option.None
+    let key_fd = std_archive_open_entry_at(sa_fd, target, key) ?? return .None
     defer std.os.DirFd.close_quiet(move key_fd)
-    std_archive_verify_dir(key_fd, std_archive_entry_dir(sa_label, target, key))
-}
-
-/// Open and verify a standalone `std` static archive entry directory strictly through pinned
-/// `O_NOFOLLOW | O_NONBLOCK` descriptors and regular-file `fstat` checks, capping `index.pack`
-/// reads at 4 MiB and streaming BLAKE3 over `libblood_std-<digest>.a`. Returns `.None` on any
-/// missing, symlinked, truncated, malformed, or digest-mismatched entry. Callers traversing a
-/// multi-component archive tree should use `open_std_archive_root_at_sysroot` and
-/// `load_verified_std_archive_at` so intermediate symlinks are rejected too.
-priv fn load_verified_std_archive(dir: str) -> Option<VerifiedStdArchive> needs { std.os.Libc } {
-    if dir == "" { return Option.None }
-    let clean = emit_trim_slash(dir)
-    let dfd: std.os.DirFd = (try std.os.DirFd.open_dir_nofollow(clean)).ok() ?? return Option.None
-    defer std.os.DirFd.close_quiet(move dfd)
-    std_archive_verify_dir(dfd, clean)
+    let verified = std_archive_verify_dir(key_fd, std_archive_entry_dir(sa_label, target, key))?
+    if verified.index.key != key || verified.index.target != target { return .None }
+    .Some(verified)
 }

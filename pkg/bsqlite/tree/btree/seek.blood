@@ -733,7 +733,6 @@ priv fn leaf_local_span(page: [u8], sl: SeekLayout, target: i64) -> u64 {
 /// `root` during a no-eviction batch (`depth == 0` means empty). `lo..=hi` is
 /// the ancestor divider interval that routes directly to `slot`, and `slot`
 /// already has `.Branch` heat.
-@derive(Copy)
 priv struct SeekBranchHint {
     priv slot: u32 = 0,
     priv depth: u32 = 0,
@@ -744,7 +743,6 @@ priv struct SeekBranchHint {
 
 /// Landing leaf metadata written by `seek_resident_rowid_from_root` on a
 /// nonzero return, replacing six separate out-parameters.
-@derive(Copy)
 priv struct SeekLeafHit {
     priv slot: u32 = 0,
     priv pgno: u32 = 0,

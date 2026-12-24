@@ -957,7 +957,7 @@ priv fn drain_index_batch(mut db: Database, mut st: Statement, plan: SelectPlan,
         seek_undo(mut db.session.pager, root_mark)
         return DRAIN_FALLBACK_KEEP
     }
-    // Refund the one-time batch probe; each descending rowid charges count_request.
+    // Refund the one-time batch probe; each descending rowid charges try_count_requests.
     seek_undo(mut db.session.pager, root_mark)
     let lm = index_leaf_cache_init(db.session.pager, gen, fast.root)
     let branch = SeekBranchHint {}

@@ -1,0 +1,224 @@
+/// LZO1X blocks, following the stream description in the Linux kernel's `lzo.rst`.
+namespace lzo
+
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864u64
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated,
+    /// A match reaches back before the start of the block.
+    InvalidDistance,
+    OutputTooLarge,
+    /// Bytes follow the end marker.
+    TrailingGarbage,
+}
+
+/// Decode one block.
+pub fn decompress_block(src: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let _ = decompress_block_into(src, max_out, mut out)?
+    out
+}
+
+/// Decode one block onto the end of `out`, returning the bytes added. After an error `out` has its old
+/// contents.
+pub fn decompress_block_into(src: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    match try decode(src, max_out, mut out) {
+        .Ok(n) => n,
+        .Err(e) => {
+            out.truncate(base)
+            fail e
+        },
+    }
+}
+
+/// Read a length that continues through zero bytes, each worth 255.
+priv fn read_length(src: [u8], mut ip: u64, base: u64) -> u64 fails { Error } {
+    let n: u64 = base
+    loop {
+        if ip >= src.len() { fail .Truncated }
+        let b: u64 = src[ip].to_u64()
+        ip += 1
+        if b != 0 { return n + b }
+        n += 255
+    }
+}
+
+priv fn copy_literals(src: [u8], mut ip: u64, n: u64, limit: u64, mut out: Vec<u8>) fails { Error } {
+    if n > src.len() - ip { fail .Truncated }
+    if n > limit - out.len() { fail .OutputTooLarge }
+    out.push_bytes(src[ip..ip + n])
+    ip += n
+}
+
+priv fn copy_match(base: u64, distance: u64, n: u64, limit: u64, mut out: Vec<u8>) fails { Error } {
+    let end: u64 = out.len()
+    if distance > end - base { fail .InvalidDistance }
+    if n > limit - end { fail .OutputTooLarge }
+    out.reserve_u8(n)
+    let from: u64 = end - distance
+    for k in 0..n { out.push_byte(out[from + k]) }
+}
+
+priv fn decode(src: [u8], max_out: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let base: u64 = out.len()
+    let limit: u64 = if max_out > std.u64.MAX - base { std.u64.MAX } else { base + max_out }
+    if src.len() < 3 { fail .Truncated }
+    let ip: u64 = 0
+    // Literals copied after the last instruction: 0 to 3 from its low bits, or 4 for a longer run.
+    let state: u64 = 0
+    if src[0] > 17 {
+        let n: u64 = src[0].to_u64() - 17
+        ip = 1
+        copy_literals(src, mut ip, n, limit, mut out)?
+        state = std.num.min(n, 4)
+    }
+    loop {
+        if ip >= src.len() { fail .Truncated }
+        let t: u64 = src[ip].to_u64()
+        ip += 1
+        if t < 16 && state == 0 {
+            let n: u64 = 3 + (if t == 0 { read_length(src, mut ip, 15)? } else { t })
+            copy_literals(src, mut ip, n, limit, mut out)?
+            state = 4
+            continue
+        }
+        let length: u64 = 0
+        let distance: u64 = 0
+        if t < 16 || t >= 64 {
+            if ip >= src.len() { fail .Truncated }
+            let high: u64 = src[ip].to_u64()
+            let after_run: bool = state == 4
+            ip += 1
+            state = t & 3
+            if t >= 64 {
+                length = (t >> 5) + 1
+                distance = 1 + ((t >> 2) & 7) + (high << 3)
+            } else {
+                // After a longer run of literals this is a 3-byte match past 2 KiB, otherwise 2 bytes.
+                length = if after_run { 3 } else { 2 }
+                distance = (if after_run { 2049u64 } else { 1u64 }) + (t >> 2) + (high << 2)
+            }
+        } else {
+            let mask: u64 = if t >= 32 { 31 } else { 7 }
+            let short: u64 = t & mask
+            length = 2 + (if short == 0 { read_length(src, mut ip, mask)? } else { short })
+            if src.len() - ip < 2 { fail .Truncated }
+            let word: u64 = std.bytes.load_u16_le(src, ip).to_u64()
+            ip += 2
+            state = word & 3
+            distance = word >> 2
+            if t >= 32 {
+                distance += 1
+            } else {
+                distance += (t & 8) << 11
+                if distance == 0 {
+                    if ip != src.len() { fail .TrailingGarbage }
+                    return out.len() - base
+                }
+                distance += 16384
+            }
+        }
+        copy_match(base, distance, length, limit, mut out)?
+        copy_literals(src, mut ip, state, limit, mut out)?
+    }
+}
+
+/// Table reused between calls to `compress_block_into`.
+pub struct CompressScratch {
+    /// Position plus one of the last place each hash was seen.
+    priv table: Vec<u32>,
+}
+
+pub fn CompressScratch.new() -> CompressScratch {
+    CompressScratch { table: Vec.filled(16384, 0) }
+}
+
+/// Encode one block.
+pub fn compress_block(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let scratch = CompressScratch.new()
+    let _ = compress_block_into(src, mut scratch, mut out)
+    out
+}
+
+priv fn push_length(mut out: Vec<u8>, extra: u64) {
+    let left: u64 = extra
+    while left > 255 {
+        out.push_byte(0)
+        left -= 255
+    }
+    out.push_byte(left.to_u8())
+}
+
+/// Append the literals between two matches. `first` says that nothing was written before them.
+priv fn push_literals(literals: [u8], first: bool, mut out: Vec<u8>) {
+    let n: u64 = literals.len()
+    if n == 0 { return }
+    if first && n <= 238 {
+        out.push_byte((n + 17).to_u8())
+    } else if n <= 3 {
+        // The match before keeps these in the low bits of its second to last byte.
+        let at: u64 = out.len() - 2
+        out[at] |= n.to_u8()
+    } else if n <= 18 {
+        out.push_byte((n - 3).to_u8())
+    } else {
+        out.push_byte(0)
+        push_length(mut out, n - 18)
+    }
+    out.push_bytes(literals)
+}
+
+priv fn push_match(length: u64, distance: u64, mut out: Vec<u8>) {
+    if length <= 8 && distance <= 2048 {
+        let d: u64 = distance - 1
+        out.push_byte((((length - 1) << 5) | ((d & 7) << 2)).to_u8())
+        out.push_byte((d >> 3).to_u8())
+        return
+    }
+    let far: bool = distance > 16384
+    let d: u64 = if far { distance - 16384 } else { distance - 1 }
+    let kind: u64 = if far { 16 | ((d >> 11) & 8) } else { 32 }
+    let most: u64 = if far { 9 } else { 33 }
+    if length <= most {
+        out.push_byte((kind | (length - 2)).to_u8())
+    } else {
+        out.push_byte(kind.to_u8())
+        push_length(mut out, length - most)
+    }
+    out.push_u16_le(((d << 2) & 0xffff).to_u16())
+}
+
+/// Encode one block onto the end of `out`, returning the bytes added.
+@overflow(wrap)
+pub fn compress_block_into(src: [u8], mut scratch: CompressScratch, mut out: Vec<u8>) -> u64 {
+    let base: u64 = out.len()
+    let n: u64 = src.len()
+    for slot in mut scratch.table { slot = 0 }
+    let literal_from: u64 = 0
+    let ip: u64 = 0
+    while ip + 4 <= n {
+        let word: u32 = std.bytes.load_u32_le(src, ip)
+        let slot: u64 = ((word * 2654435761) >> 18).to_u64()
+        let seen: u64 = scratch.table[slot].to_u64()
+        scratch.table[slot] = (ip + 1).to_u32()
+        // Distances over 48 KiB can't be stored.
+        if seen == 0 || ip + 1 - seen > 49151 || std.bytes.load_u32_le(src, seen - 1) != word {
+            // Skip faster through data that doesn't compress.
+            ip += 1 + ((ip - literal_from) >> 5)
+            continue
+        }
+        let from: u64 = seen - 1
+        let length: u64 = 4
+        while ip + length < n && src[from + length] == src[ip + length] { length += 1 }
+        push_literals(src[literal_from..ip], out.len() == base, mut out)
+        push_match(length, ip - from, mut out)
+        ip += length
+        literal_from = ip
+    }
+    push_literals(src[literal_from..n], out.len() == base, mut out)
+    out.push_bytes([17u8, 0, 0])
+    out.len() - base
+}

@@ -1,0 +1,6 @@
+/// `lzo`: LZO1X block compression and decompression in pure Blood, with no capabilities and no FFI.
+Package {
+    name: "lzo"
+    src: "."
+    caps: []
+}

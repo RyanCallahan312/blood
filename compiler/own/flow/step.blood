@@ -256,7 +256,7 @@ priv enum CopyLossMode { Never, IfUnlanded, Always }
 @derive(Copy)
 priv enum TaintTarget { Loss, Direct { into: OwnPathId }, Backing { into: OwnPathId } }
 /// Call-site inputs shared across every non-transient argument in `flow_call_taint_and_lose`.
-priv struct FlowCallTaintCtx {
+priv struct FlowCallTaintContext {
     priv g: view blood.cfg.Cfg
     priv d: view BodyDomains
     priv loans: view LoanTable
@@ -302,7 +302,7 @@ priv fn flow_path_has_writable_handle(d: BodyDomains, root: OwnPathId) -> bool {
 /// Populates `cached` lazily on the first actual sink or loss site so `cur.parent_reads` is not
 /// disturbed when a call has no copy-holding output and `loss` is `.Never`.
 priv fn flow_call_taint_add(
-    ctx: FlowCallTaintCtx,
+    ctx: FlowCallTaintContext,
     mut cur: StateCursor,
     path: OwnPathId,
     extra_loan: Option<blood.cfg.LoanId>,
@@ -325,7 +325,7 @@ priv fn flow_call_taint_add(
 /// copy-holding outputs (result, failure exits, `mut` arguments, and writable `move` slice/`mut`
 /// arguments, including nested handles), and loses it under `loss`.
 priv fn flow_call_taint_and_lose(
-    ctx: FlowCallTaintCtx,
+    ctx: FlowCallTaintContext,
     mut cur: StateCursor,
     ai: u64,
     path: OwnPathId,
@@ -493,7 +493,7 @@ priv fn flow_call(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, loans: Loa
         // summarized closure literal, taint only the captures its body may keep.
         let opaque = flow_call_reaches_callable(g, id, args)
         let lose_if_unlanded = g.ops.rows[oi] is .Intrinsic { .. } && !sig.deterministic
-        let taint_ctx = FlowCallTaintCtx {
+        let taint_ctx = FlowCallTaintContext {
             g, d, loans, oracle, id, args, changes: sig.changes, result, errors,
         }
         for ai in 0..args.len() {

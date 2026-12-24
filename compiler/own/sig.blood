@@ -48,7 +48,7 @@ pub struct SccMemberInput {
 
 /// Hashes every summary field (origins, escapes, `copy_lost`, worker-safety, `unshared_extern`,
 /// `host_reach`, `op_host_reach`, `may_interrupt`, `op_may_interrupt`, `may_lose_copy`,
-/// `op_may_lose_copy`).
+/// `op_may_lose_copy`, `unverified_bound_copy`).
 pub fn sig_hash(s: blood.FactsSig) -> blood.Hash {
     let bytes = std.buf.new<u8>()
     bind.Pack.pack(blood.zero_hash(), mut bytes)
@@ -71,6 +71,7 @@ pub fn sig_hash(s: blood.FactsSig) -> blood.Hash {
     bind.Pack.pack(s.op_may_interrupt, mut bytes)
     bind.Pack.pack(s.may_lose_copy, mut bytes)
     bind.Pack.pack(s.op_may_lose_copy, mut bytes)
+    bind.Pack.pack(s.unverified_bound_copy, mut bytes)
     blood.digest(blood.FACTS_SIG_DOMAIN, bytes.view_of())
 }
 

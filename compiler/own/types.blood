@@ -489,7 +489,7 @@ priv fn crossed_target_of(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs,
     if tm_is_or(grants, g.types, env, mut m, TypeQ.Linear, mut empty_stack, key.home, key.ty, 1, true) { CrossedTarget.Linear } else { CrossedTarget.Discard }
 }
 
-/// Cached per-`TyId` result of `sg_ty_has_param(..., false)` over a body's `g.types.nodes`.
+/// Cached per-`TyId` result of `sg_ty_has_param(..., false)` over a body's type table.
 priv enum TypeParamMap { Unbuilt, None, Ready { bits: Vec<bool> } }
 
 pub struct BodyDomains {

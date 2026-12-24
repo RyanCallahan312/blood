@@ -171,6 +171,7 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
     let unshared_extern: Option<blood.NominalOrigin> = Option.None
     let host_reach: u32 = sg_spliced_host_reach(g, env, oracle.slot_sigs, g.ops.rows.len().to_u32(), oracle.target_os_mask)?
     let may_interrupt: bool = sg_spliced_may_interrupt(g, env, oracle.slot_sigs, g.ops.rows.len().to_u32())?
+    let unverified_bound_copy = false
     if may_interrupt { deterministic = false }
     let cl_seen: Vec<u8> = []
     let cl_memo: Vec<Option<blood.NominalOrigin>> = []
@@ -212,6 +213,11 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
                 blood.cfg.Op.Call { callee, evidence, .. } => {
                     if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { total = false }
                     sg_fold(oracle, oi, mut total, mut deterministic, mut worker_sync, mut unshared_extern, mut host_reach, mut may_interrupt)
+                    let si_b = oracle_sig_idx(oracle, oi)
+                    if si_b != std.u32.MAX && oracle.summaries[si_b.to_u64()].unverified_bound_copy
+                    {
+                        unverified_bound_copy = true
+                    }
                     for ev in evidence {
                         unshared_extern = unshared_join(unshared_extern, sg_evidence_unshared(g.evidence, env, oracle.slot_sigs, oi.to_u32(), ev, 0)?)
                     }
@@ -364,6 +370,7 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
         hash: blood.zero_hash(), reads, changes, origins, total, deterministic, worker_sync,
         transient, lent_only, copy_lost, slot_bounds: sorted_slot_bounds(slot_bounds),
         result_origins: results, escapes, unshared_extern, host_reach, may_interrupt,
+        unverified_bound_copy,
     }
     out.hash = sig_hash(out)
     out

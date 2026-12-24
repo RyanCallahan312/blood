@@ -52,6 +52,7 @@ priv fn body_loan<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
     let row = FrontReads.loan(mut ctx, id)?
     match move row {
         .Ready(facts) => facts
+        .Absent => .None
         .Refused => {
             // A callee this run refused lends no ceiling: this member's answer is run-only, and the
             // callee's own refusal stays the one issue the driver reports for that definition.
@@ -59,16 +60,22 @@ priv fn body_loan<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.D
             .None
         }
         .Unsettled => {
-            // A demanded Access provider always publishes a loan facet. Only an
-            // unresolved peer in the current SCC starts with no observed lenders.
-            let .Fn { params, fails: exits, .. } = sig.node else { return .None }
-            let initial = blood.own.empty_sig(params.len().to_u32())
-            for _ in exits {
-                initial.origins.push([])
-                initial.result_origins.push([])
+            // Only an unresolved peer in the current SCC starts with no observed lenders.
+            match sig.node {
+                .Fn { params, fails: exits, .. } => {
+                    let initial = blood.own.empty_sig(params.len().to_u32())
+                    for _ in exits {
+                        initial.origins.push([])
+                        initial.result_origins.push([])
+                    }
+                    initial.hash = blood.own.sig_hash(initial)
+                    .Some(initial)
+                }
+                // Mutually recursive impl SCCs seed copy-loss at bottom (false) while keeping
+                // deterministic = false and all other fields identical to an absent row.
+                .Impl { .. } => .Some(body_impl_self_copy_sig([], false, .None)),
+                _ => .None
             }
-            initial.hash = blood.own.sig_hash(initial)
-            .Some(initial)
         }
     }
 }

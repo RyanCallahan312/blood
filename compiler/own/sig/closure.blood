@@ -265,9 +265,10 @@ priv fn sg_capture_facts_in(
     let local_order: Vec<blood.LocalId> = if has_own { [] } else { order }
     let type_memo = type_memo_new()
     let d = build_body_domains_with_memo(body, env, slot_sigs, [], mut type_memo)?
+    let policy: BoundCopyPolicy = if mode is .WithTransient { .Strict } else { .Legacy }
     let co = build_callee_oracle_rec_for_target(
         body, owner, next_tbl, self_row, env, mut d, slot_sigs, self_sig, group_sigs, cap_formal,
-        mut seen, mut type_memo, true, 255, local_order,
+        mut seen, mut type_memo, true, 255, local_order, policy,
     )?
     let m = build_mode_with(body, env, d, co)?
     let f = solve_flow(body, env, d, m, co)?
@@ -326,13 +327,14 @@ priv fn closure_sig_with_tbl(
     target_os_mask: u8,
     spliced_captures: u32,
     local_order: Vec<blood.LocalId> = [],
+    bound_policy: BoundCopyPolicy = .Legacy,
 ) -> blood.FactsSig fails { blood.Unsupported } {
     let type_memo = type_memo_new()
     let d = build_body_domains_with_memo(body, env, slot_sigs, [], mut type_memo)?
     let cl_seen: Vec<u8> = []
     let co = build_callee_oracle_rec_for_target(
         body, owner, cl_tbl, self_row, env, mut d, slot_sigs, self_sig, group_sigs, cap_formal,
-        mut cl_seen, mut type_memo, true, target_os_mask, local_order,
+        mut cl_seen, mut type_memo, true, target_os_mask, local_order, bound_policy,
     )?
     let m = build_mode_with(body, env, d, co)?
     let f = solve_flow_spliced(body, env, d, m, co, spliced_captures)?

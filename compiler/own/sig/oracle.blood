@@ -104,10 +104,11 @@ priv fn build_callee_oracle_rec_for_target(
     slot_sigs_seeded: bool,
     target_os_mask: u8,
     local_order: Vec<blood.LocalId> = [],
+    bound_policy: BoundCopyPolicy = .Legacy,
 ) -> CalleeOracle fails { blood.Unsupported } {
     let (oracle, keep_slots, keep_env) = build_callee_oracle_core(
         g, owner, cl_tbl, self_row, env, mut domains, slot_sigs, self_sig, group_sigs, cap_formal,
-        mut seen, mut memo, slot_sigs_seeded, target_os_mask, local_order,
+        mut seen, mut memo, slot_sigs_seeded, target_os_mask, local_order, bound_policy,
     )?
     if keep_slots { oracle.slot_sigs = slot_sigs.clone() }
     if keep_env { oracle.self_sig = self_sig.clone(); oracle.group_sigs = group_sigs.clone() }
@@ -124,6 +125,47 @@ priv fn build_callee_oracle_owned(g: blood.cfg.Cfg, self_row: Option<u32>, env: 
 
 /// The oracle with empty `slot_sigs`/`self_sig`/`group_sigs`, plus whether the caller must keep
 /// `slot_sigs` and whether it must keep `self_sig`/`group_sigs` in it.
+/// Resolves a callee summary's deferred `unverified_bound_copy` flag against this call's
+/// `evidence`: `.Clean` clears it, `.Dirty` (or `.Unknown` under `.Strict`) moves copy-holding
+/// args out of `transient`/`lent_only` into `copy_lost`, and `.Unknown` under `.Legacy` keeps it.
+priv fn sg_apply_bound_copy_policy(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    domains: BodyDomains,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    oi: u32,
+    args: Vec<blood.cfg.Arg>,
+    evidence: Vec<blood.EvidenceId>,
+    bound_policy: BoundCopyPolicy,
+    sidx: u32,
+    mut summaries: Vec<blood.FactsSig>,
+) -> u32 fails { blood.Unsupported } {
+    let st = sg_call_evidence_copy_state(g.evidence, env, slot_sigs, oi, evidence)?
+    if st is .Unknown && bound_policy is .Legacy { return sidx }
+    let s = summaries[sidx.to_u64()].clone()
+    s.unverified_bound_copy = false
+    if !(st is .Clean) {
+        let kept_t: Vec<u32> = []
+        let added_lost: Vec<u32> = []
+        for ai in 0..args.len() {
+            let au = ai.to_u32()
+            if sg_ty_may_hold_copy(g, domains, sg_arg_ty(g, args[ai])) {
+                added_lost.push(au)
+            } else if s.transient.contains(au) {
+                kept_t.push(au)
+            }
+        }
+        s.transient = move kept_t
+        if added_lost.len() != 0 {
+            s.lent_only = [i for i in s.lent_only if !added_lost.contains(i)]
+            s.copy_lost = sg_union_u32(s.copy_lost, added_lost)
+        }
+    }
+    let out = summaries.len().to_u32()
+    summaries.push(s)
+    out
+}
+
 priv fn build_callee_oracle_tables(
     g: blood.cfg.Cfg,
     owner: blood.cfg.Cfg,
@@ -138,6 +180,7 @@ priv fn build_callee_oracle_tables(
     mut seen: Vec<u8>,
     target_os_mask: u8,
     local_order: Vec<blood.LocalId> = [],
+    bound_policy: BoundCopyPolicy = .Legacy,
 ) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
     let nops = g.ops.rows.len()
     let op_sig_idx: Vec<u32> = Vec.filled(nops, std.u32.MAX)
@@ -162,7 +205,7 @@ priv fn build_callee_oracle_tables(
     for oi: u64 in 0..nops {
         let op: blood.cfg.OpId = blood.Ordinal.of(oi)
         match g.ops.rows[oi] {
-            blood.cfg.Op.Call { callee, args, .. } => {
+            blood.cfg.Op.Call { callee, args, evidence, .. } => {
                 let sidx: u32 = match callee {
                     blood.Callee.Slot { slot } => sg_intern_opt(slot_sigs, slot.to_u64(), mut slot_cache, mut summaries)
                     blood.Callee.SelfRef => { let (res, ni) = sg_intern_self(self_sig, self_idx, mut summaries); self_idx = ni; res }
@@ -186,7 +229,7 @@ priv fn build_callee_oracle_tables(
                             let next_order: Vec<blood.LocalId> = if has_own { [] } else { order }
                             closure_sig_with_tbl(
                                 cbody, owner, next_tbl, self_row, env, slot_sigs, self_sig,
-                                group_sigs, next_caps, target_os_mask, 0, next_order,
+                                group_sigs, next_caps, target_os_mask, 0, next_order, bound_policy,
                             )?
                         }
                         let out = summaries.len().to_u32()
@@ -194,7 +237,10 @@ priv fn build_callee_oracle_tables(
                         out
                     }
                     blood.Callee.Op { .. } => {
-                        let s = bodiless_sig_for_target(g, env, domains, op, callee, slot_sigs, target_os_mask, false)?
+                        let s = bodiless_sig_for_target(
+                            g, env, domains, op, callee, slot_sigs, target_os_mask, false,
+                            bound_policy,
+                        )?
                         let out = summaries.len().to_u32()
                         summaries.push(s)
                         out
@@ -210,6 +256,14 @@ priv fn build_callee_oracle_tables(
                 }
                 if sidx == std.u32.MAX {
                     fail sg_gap(oi.to_u32(), blood.Feature.Construct { what: blood.Construct.CalleeFacts })
+                }
+                if callee is .Slot { .. } | .SelfRef | .Member { .. }
+                    && summaries[sidx.to_u64()].unverified_bound_copy
+                {
+                    sidx = sg_apply_bound_copy_policy(
+                        g, env, domains, slot_sigs, oi.to_u32(), args, evidence, bound_policy,
+                        sidx, mut summaries,
+                    )?
                 }
                 op_sig_idx[oi] = sidx
                 op_joins_task[oi] = sg_is_task_join(env, callee)
@@ -333,10 +387,11 @@ priv fn build_callee_oracle_core(
     slot_sigs_seeded: bool,
     target_os_mask: u8,
     local_order: Vec<blood.LocalId> = [],
+    bound_policy: BoundCopyPolicy = .Legacy,
 ) -> (CalleeOracle, bool, bool) fails { blood.Unsupported } {
     let (oracle, keep_slots, keep_env) = build_callee_oracle_tables(
         g, owner, cl_tbl, self_row, env, domains, slot_sigs, self_sig, group_sigs, cap_formal,
-        mut seen, target_os_mask, local_order,
+        mut seen, target_os_mask, local_order, bound_policy,
     )?
     domains.seed_oracle(g, env, oracle, mut memo, slot_sigs_seeded)
     (oracle, keep_slots, keep_env)

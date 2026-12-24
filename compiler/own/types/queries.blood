@@ -444,17 +444,19 @@ priv fn type_has_scope_frame(d: BodyDomains, ty: blood.TyId) -> bool {
     ti < d.type_own.len() && d.type_own[ti].is_scope_frame
 }
 
-/// Whether `ty` in `g.types` syntactically reaches a `Param`, `Infer`, or out-of-bounds child
-/// `TyId` (including behind `View`, `Mut`, `Slice`, `Buf`, `Named.args`, `Fn`, and `Closure`),
-/// reading `d.type_param_map` in O(1) when built.
+/// Whether `ty` in the body's type table (`d.types` when extended past `g.types`, else `g.types`)
+/// syntactically reaches a `Param`, `Infer`, or out-of-bounds child `TyId`, reading
+/// `d.type_param_map` in O(1) when built. Fails closed (`true`) on out-of-bounds indices.
 @inline
 priv fn own_ty_has_param(g: blood.cfg.Cfg, d: BodyDomains, ty: blood.TyId) -> bool {
     let ti = blood.Ordinal.index(ty)
-    if ti >= g.types.nodes.len() { return true }
+    let use_d = d.types.nodes.len() > g.types.nodes.len()
+    let n = if use_d { d.types.nodes.len() } else { g.types.nodes.len() }
+    if ti >= n { return true }
     match d.type_param_map {
         .None => false
         .Ready { bits } => ti >= bits.len() || bits[ti]
-        .Unbuilt => sg_ty_has_param(g.types, ty, false)
+        .Unbuilt => sg_ty_has_param(if use_d { d.types } else { g.types }, ty, false)
     }
 }
 
@@ -600,65 +602,78 @@ priv fn param_has_scope_frame(g: blood.cfg.Cfg, d: BodyDomains, param: u64) -> b
     type_has_scope_frame(d, g.locals.rows[param].ty)
 }
 
-/// Pushes direct child `TyId`s of `node` into `work`, returning `true` when `node` directly
-/// introduces a `Param`, `Infer`, trait `Self` (empty-slot `Named`), or out-of-bounds child `TyId`.
-priv fn sg_ty_node_has_param_or_oob(
+/// Outcome of scanning a `TyId` for syntactic type parameters: distinguishes well-formed
+/// `Param` / trait `Self` (`HasParam`) from `Infer` or out-of-bounds `TyId` (`Malformed`) so
+/// callers with either polarity can fail closed (`Malformed` dominates `HasParam`).
+@derive(Copy)
+priv enum ParamReach { None, HasParam, Malformed }
+
+/// Pushes direct child `TyId`s of `node` into `work`, returning `Malformed` on `Infer` or an
+/// out-of-bounds child `TyId`, `HasParam` on `Param` or trait `Self` (empty-slot `Named`), and
+/// `None` otherwise.
+priv fn sg_ty_node_param_reach(
     node: blood.TyNode,
     n: u64,
     is_trait: bool,
     mut work: Vec<u64>,
-) -> bool {
+) -> ParamReach {
     match node {
-        .Param { .. } | .Infer { .. } => true
+        .Param { .. } => .HasParam
+        .Infer { .. } => .Malformed
         .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem }
             | .Simd { lane: elem, .. } =>
         {
             let k = blood.Ordinal.index(elem)
-            if k >= n { true } else { work.push(k); false }
+            if k >= n { .Malformed } else { work.push(k); .None }
         }
         .Named { slot, args } => {
-            if is_trait && slot.slots.len() == 0 { return true }
+            let hit = is_trait && slot.slots.len() == 0
             for a in args {
                 let k = blood.Ordinal.index(a)
-                if k >= n { return true }
+                if k >= n { return .Malformed }
                 work.push(k)
             }
-            false
+            if hit { .HasParam } else { .None }
         }
         .Tuple { items } => {
             for it in items {
                 let k = blood.Ordinal.index(it)
-                if k >= n { return true }
+                if k >= n { return .Malformed }
                 work.push(k)
             }
-            false
+            .None
         }
         .Fn { params, ret } | .Closure { params, ret, .. } => {
             for fp in params {
                 let k = blood.Ordinal.index(fp.ty)
-                if k >= n { return true }
+                if k >= n { return .Malformed }
                 work.push(k)
             }
             let rk = blood.Ordinal.index(ret)
-            if rk >= n { true } else { work.push(rk); false }
+            if rk >= n { .Malformed } else { work.push(rk); .None }
         }
-        .Unit | .Never | .Bool | .Int | .Float | .Str | .Variant { .. } => false
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Variant { .. } => .None
     }
 }
 
-/// Whether `root` in `types` syntactically reaches any `Param`, `Infer`, trait `Self` (when
-/// `is_trait`), or out-of-bounds `TyId`. Fails closed (`true`) on out-of-range indices.
-priv fn sg_ty_has_param(types: blood.Types, root: blood.TyId, is_trait: bool) -> bool {
+/// Scans `root` in `types` for syntactic `Param`, trait `Self` (when `is_trait`), `Infer`, or
+/// out-of-bounds `TyId`s. Returns `.Malformed` if any reachable node is `Infer` or OOB.
+priv fn sg_ty_param_reach(types: blood.Types, root: blood.TyId, is_trait: bool) -> ParamReach {
     let n = types.nodes.len()
     let start = blood.Ordinal.index(root)
-    if start >= n { return true }
+    if start >= n { return .Malformed }
     let seen = Vec.filled(n, false)
     let work: Vec<u64> = [start]
     seen[start] = true
+    let found_param = false
     while work.len() != 0 {
         let k = work.pop() ?? break
         let before = work.len()
-        if sg_ty_node_has_param_or_oob(types.nodes[k], n, is_trait, mut work) { return true }
+        match sg_ty_node_param_reach(types.nodes[k], n, is_trait, mut work) {
+            .Malformed => return .Malformed
+            .HasParam => found_param = true
+            .None => ()
+        }
         let write = before
         for j in before..work.len() {
             let child = work[j]
@@ -670,18 +685,24 @@ priv fn sg_ty_has_param(types: blood.Types, root: blood.TyId, is_trait: bool) ->
         }
         work.truncate(write)
     }
-    false
+    if found_param { .HasParam } else { .None }
+}
+
+/// Whether `root` in `types` syntactically reaches any `Param`, `Infer`, trait `Self` (when
+/// `is_trait`), or out-of-bounds `TyId`. Fails closed (`true`) on `Infer` and OOB indices.
+priv fn sg_ty_has_param(types: blood.Types, root: blood.TyId, is_trait: bool) -> bool {
+    !(sg_ty_param_reach(types, root, is_trait) is .None)
 }
 
 /// Precomputes `sg_ty_has_param(types, i, false)` for every `i < types.nodes.len()` in one
-/// linear-space pass, returning `.None` without allocating when no node names a param, infer var,
-/// or out-of-bounds child `TyId`.
+/// linear-space pass, returning `.None` without allocating `bits` or reverse-edge buckets when no
+/// node names a param, infer var, or out-of-bounds child `TyId`.
 priv fn build_type_param_map(types: blood.Types) -> TypeParamMap {
     let n = types.nodes.len()
     let scratch: Vec<u64> = []
     let any_hit = for i in 0..n {
         scratch.truncate(0)
-        if sg_ty_node_has_param_or_oob(types.nodes[i], n, false, mut scratch) { break true }
+        if !(sg_ty_node_param_reach(types.nodes[i], n, false, mut scratch) is .None) { break true }
     } else { false }
     if !any_hit { return .None }
     let bits = Vec.filled(n, false)
@@ -689,7 +710,7 @@ priv fn build_type_param_map(types: blood.Types) -> TypeParamMap {
     let work: Vec<u64> = []
     for i in 0..n {
         scratch.truncate(0)
-        if sg_ty_node_has_param_or_oob(types.nodes[i], n, false, mut scratch) {
+        if !(sg_ty_node_param_reach(types.nodes[i], n, false, mut scratch) is .None) {
             bits[i] = true
             work.push(i)
         } else {

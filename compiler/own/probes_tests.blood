@@ -178,36 +178,28 @@ priv fn compile_probe_slots(src: str, want: str, slots: ProbeSlots, home: ProbeH
             for row in env.slot { callees.push(probe_callee(summaries, row)) }
             let summary = Option<blood.FactsSig>.None
             let main = checked.cfg.blocks.rows.len() != 0
-            let body: Option<blood.cfg.Cfg> = if main {
-                .Some(checked.cfg.clone())
-            } else if checked.ops.len() != 0 {
-                .Some(checked.ops[0].clone())
-            } else {
-                .None
-            }
             if main {
-                if body is .Some(cfg) {
-                    let body_diags: Vec<blood.Diag> = []
-                    let body_v = try {
-                        let facts = check_body_full(cfg.clone(), env, callees, .None)?.facts.sig
-                        summary = .Some(facts)
-                        "accepted"
-                    } catch {
-                        blood.Rejected { diags } => {
-                            let code = blood.code_name(diags[0].code)
-                            body_diags = diags
-                            code
-                        }
-                        blood.Unsupported { feature, .. } => {
-                            "unsupported:${blood.feature_name(feature)}"
-                        }
+                let cfg = checked.cfg
+                let body_diags: Vec<blood.Diag> = []
+                let body_v = try {
+                    let facts = check_body_full(cfg.clone(), env, callees, .None)?.facts.sig
+                    summary = .Some(facts)
+                    "accepted"
+                } catch {
+                    blood.Rejected { diags } => {
+                        let code = blood.code_name(diags[0].code)
+                        body_diags = diags
+                        code
                     }
-                    if name.ends_with(want) {
-                        found = .Some(ProbeBody {
-                            name: name.clone(), cfg: cfg.clone(), env: env.clone(),
-                            callees: callees.clone(), verdict: body_v.clone(), diags: body_diags,
-                        })
+                    blood.Unsupported { feature, .. } => {
+                        "unsupported:${blood.feature_name(feature)}"
                     }
+                }
+                if name.ends_with(want) {
+                    found = .Some(ProbeBody {
+                        name: name.clone(), cfg: cfg.clone(), env: env.clone(),
+                        callees: callees.clone(), verdict: body_v.clone(), diags: body_diags,
+                    })
                 }
             } else if checked.ops.len() != 0 {
                 let det = true
@@ -283,7 +275,7 @@ priv fn compile_probe_slots(src: str, want: str, slots: ProbeSlots, home: ProbeH
             if home is ProbeHome.Named { deps.names.push(name.clone()) } else { row_names.push(name.clone()) }
             deps.sigs.push(sig)
             deps.edges.push([if row == std.u32.MAX { Option<u32>.None } else { Option<u32>.Some(row) } for row in env.slot])
-            if body is Option.None && want != "" && name.ends_with(want) {
+            if !main && checked.ops.len() == 0 && want != "" && name.ends_with(want) {
                 if check_header_op_from(deps, (deps.sigs.len() - 1).to_u32()) is .Some(diag) {
                     found = .Some(probe_refused(name, deps, blood.code_name(diag.code), [diag]))
                 }
@@ -2861,9 +2853,10 @@ priv fn bad_put(h: Holder, mut out: str) { let l = mk(); PutU.put(h, l[1..], mut
     assert wp_sig.copy_lost.contains(1) && !wp_sig.transient.contains(1)
     assert probe_actual(compile_probe_closed(put_src, ".bad_put")?) == "view_escapes"
 
-    // `Show.show`-shaped plain `mut out: str` trait: under open `Evidence.Bound` (`.Unknown`), the
-    // `view` receiver stays transient while the unchecked `mut out: str` sink stays out of
-    // `transient` and enters `copy_lost`; a dirty/missing concrete impl is never overridden.
+    // `Show.show`-shaped plain `mut out: str` trait: under open `Evidence.Bound` (`.Unknown`), both
+    // the `view` receiver and plain `mut out: str` sink stay transient (so generic `Option`/`Vec`
+    // `Show` impls stay copy-clean), while `impl_op_kept_transient` rejects any impl whose
+    // `mut out: str` sink enters `copy_lost`, and a dirty concrete impl is never overridden.
     let show_src = """
 ${CAPTURE_PRE}
 priv trait MyShow { fn show(x: Self, mut out: str) }
@@ -2877,12 +2870,110 @@ priv fn dirty_show(x: DirtyShow, mut out: str) { MyShow.show(x, mut out) }
     let bs = compile_probe_closed(show_src, ".bound_show")?
     assert "bs: ${bs.verdict}" == "bs: accepted"
     let bs_sig = probe_summary(bs)?
-    assert bs_sig.transient.contains(0) && !bs_sig.transient.contains(1)
-    assert bs_sig.copy_lost.contains(1)
+    assert bs_sig.transient.contains(0) && bs_sig.copy_lost.len() == 0
     let ds = compile_probe_closed(show_src, ".dirty_show")?
     assert "ds: ${ds.verdict}" == "ds: accepted"
     let ds_sig = probe_summary(ds)?
     assert !ds_sig.transient.contains(1) && ds_sig.copy_lost.contains(1)
+    let show_op = blood.SigOp {
+        name: "show",
+        params: [
+            blood.SigParam { binder: .View, ty: blood.Ordinal.of(0) },
+            blood.SigParam { binder: .Mut, ty: blood.Ordinal.of(0) },
+        ],
+        ret: blood.Ordinal.of(1),
+        fails: [],
+        symbol: .None,
+    }
+    let show_trait = blood.Sig {
+        hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [.Str, .Unit] },
+        node: .Trait { origin: blood.NominalOrigin { a: 902, b: 1 }, ops: [show_op.clone()] },
+    }
+    let ok_show_sig = empty_sig(2)
+    ok_show_sig.transient = [0, 1]
+    assert impl_op_kept_transient(show_trait, show_op, ok_show_sig) is .None
+    let bad_show_sig = empty_sig(2)
+    bad_show_sig.transient = [0]
+    bad_show_sig.copy_lost = [1]
+    assert impl_op_kept_transient(show_trait, show_op, bad_show_sig) == .Some(1)
+
+    // Nested generic wrapper over a `Show.show`-shaped trait stays copy-clean under
+    // `Evidence.Bound` so an enclosing concrete `OuterShow` keeps its receiver transient.
+    let wrap_show_src = """
+${CAPTURE_PRE}
+priv trait MyShow2 { fn show(x: Self, mut out: str) }
+impl MyShow2 for str { fn show(x: str, mut out: str) { let _ = x.len(); out = "ok" } }
+priv struct BoxS<T> { pub v: T }
+impl<T: MyShow2> MyShow2 for BoxS<T> {
+    fn show(x: BoxS<T>, mut out: str) { MyShow2.show(x.v, mut out) }
+}
+priv struct OuterS { pub b: BoxS<str> }
+priv fn outer_show(o: OuterS, mut out: str) { MyShow2.show(o.b, mut out) }
+"""
+    let os = compile_probe_closed(wrap_show_src, ".outer_show")?
+    assert "os: ${os.verdict}" == "os: accepted"
+    let os_sig = probe_summary(os)?
+    assert os_sig.transient.contains(0) && os_sig.copy_lost.len() == 0
+
+    // Unverified open `Evidence.Bound` scalar-returning trait cannot authorize closure-capture
+    // pruning (neither directly nor through a generic wrapper), while `std.Eq` does.
+    let sink_bound_src = """
+namespace std
+pub trait Eq { fn eq(a: Self, b: Self) -> bool }
+${CAPTURE_PRE}
+priv trait Sink { fn put(x: Self, key: str) -> u64 }
+priv fn wrap_sink<S: Sink>(x: S, key: str) -> u64 { Sink.put(x, key) }
+priv fn closed_sink<S: Sink>(x: S, key: str) -> bool { apply(1) { n => Sink.put(x, key) > n } }
+priv fn closed_wrap_sink<S: Sink>(x: S, key: str) -> bool {
+    apply(1) { n => wrap_sink(x, key) > n }
+}
+priv struct DirtySink { pub f: fn(str) -> u64 }
+impl Sink for DirtySink { fn put(x: DirtySink, key: str) -> u64 { let g = x.f; g(key) } }
+impl Sink for u64 { fn put(x: u64, key: str) -> u64 { x + key.len() } }
+priv fn call_dirty_wrap(h: DirtySink, key: str) -> u64 { wrap_sink(h, key) }
+priv fn call_clean_wrap(u: u64, key: str) -> u64 { wrap_sink(u, key) }
+impl std.Eq for str { fn eq(a: str, b: str) -> bool { a.len() == b.len() } }
+priv struct BoxE<T> { pub v: T }
+impl<T: std.Eq> std.Eq for BoxE<T> { fn eq(a: BoxE<T>, b: BoxE<T>) -> bool { std.Eq.eq(a.v, b.v) } }
+priv fn direct_eq<T: std.Eq>(a: T, b: T) -> bool { std.Eq.eq(a, b) }
+priv fn closed_eq_box(a: BoxE<str>, key: BoxE<str>) -> bool {
+    apply(1) { n => std.Eq.eq(a, key) && n > 0 }
+}
+"""
+    let cs = compile_probe_closed(sink_bound_src, ".closed_sink")?
+    assert "cs: ${cs.verdict}" == "cs: accepted"
+    assert !probe_summary(cs)?.transient.contains(1)
+    let cws = compile_probe_closed(sink_bound_src, ".closed_wrap_sink")?
+    assert "cws: ${cws.verdict}" == "cws: accepted"
+    assert !probe_summary(cws)?.transient.contains(1)
+    let cdw = compile_probe_closed(sink_bound_src, ".call_dirty_wrap")?
+    assert "cdw: ${cdw.verdict}" == "cdw: accepted"
+    assert !probe_summary(cdw)?.transient.contains(1)
+    let ccw = compile_probe_closed(sink_bound_src, ".call_clean_wrap")?
+    assert "ccw: ${ccw.verdict}" == "ccw: accepted"
+    assert probe_summary(ccw)?.transient.contains(1)
+    let deq = compile_probe_closed(sink_bound_src, ".direct_eq")?
+    assert "deq: ${deq.verdict}" == "deq: accepted"
+    assert probe_summary(deq)?.transient.contains(1)
+    let ceq = compile_probe_closed(sink_bound_src, ".closed_eq_box")?
+    assert "ceq: ${ceq.verdict}" == "ceq: accepted"
+    assert probe_summary(ceq)?.transient.contains(1)
+
+    // `sg_ty_param_reach` distinguishes `Malformed` (`Infer`/OOB) from `HasParam`, with
+    // `Malformed` dominating so inverted-polarity callers (`sg_from_path`) fail closed.
+    let mal_types = blood.Types {
+        nodes: [
+            .Infer { var: blood.Ordinal.of(0) },
+            .Param { index: 0 },
+            .Tuple { items: [blood.Ordinal.of(1), blood.Ordinal.of(0)] },
+            .Tuple { items: [blood.Ordinal.of(99)] },
+        ],
+    }
+    assert sg_ty_param_reach(mal_types, blood.Ordinal.of(0), false) is .Malformed
+    assert sg_ty_param_reach(mal_types, blood.Ordinal.of(1), false) is .HasParam
+    assert sg_ty_param_reach(mal_types, blood.Ordinal.of(2), false) is .Malformed
+    assert sg_ty_param_reach(mal_types, blood.Ordinal.of(3), false) is .Malformed
+    assert sg_ty_param_reach(mal_types, blood.Ordinal.of(99), false) is .Malformed
 
     // A clean trait op taking a writable `move out: [str]` or a moved aggregate holding a nested
     // writable handle (`WrapSl { s: [str] }`) marks `sink = true` and propagates copy taint to the
@@ -3011,7 +3102,7 @@ priv fn bad(gt: str -> str) -> bool { let l = mk(); add(l[1..], gt) }
 """
     assert probe_actual(compile_probe(cb_wrap, ".bad")?) == "view_escapes"
 
-    // Open service, wrapped service, and foreign extern service ops all retain `copy_lost`.
+    // Open and wrapped service ops retain `copy_lost`; foreign extern service ops leave it empty.
     let svc_src = """
 ${CAPTURE_PRE}
 priv service Store { fn intern(s: str) -> str }

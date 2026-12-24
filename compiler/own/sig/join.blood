@@ -435,6 +435,7 @@ priv fn sg_join_in(g: blood.cfg.Cfg, env: blood.Sigs, prev: blood.FactsSig, next
     s.may_interrupt = prev.may_interrupt || next.may_interrupt
     s.copy_lost = sg_union_u32(prev.copy_lost, next.copy_lost)
     s.may_lose_copy = prev.may_lose_copy || next.may_lose_copy
+    s.unverified_bound_copy = prev.unverified_bound_copy || next.unverified_bound_copy
     if descend {
         s.total = prev.total && next.total
         s.deterministic = prev.deterministic && next.deterministic

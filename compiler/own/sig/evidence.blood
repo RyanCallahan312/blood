@@ -286,6 +286,12 @@ priv fn sg_slot_sig_deterministic(env: blood.Sigs, slot_sigs: Vec<Option<blood.F
 @derive(Copy)
 priv enum EvidenceCopyState { Clean, Unknown, Dirty }
 
+/// How an unverified open `Evidence.Bound` trait op (outside `impl_op_kept_transient`) is treated:
+/// `Legacy` preserves existing `transient` for non-closure calls while setting
+/// `FactsSig.unverified_bound_copy`; `Strict` (used when pruning closure captures) fails closed.
+@derive(Copy)
+priv enum BoundCopyPolicy { Legacy, Strict }
+
 /// Whether `slot` (resolved to `row`) has a published shareable summary whose selected op (or all
 /// ops when `role` is `.Any` or `op_may_lose_copy` is absent/mismatched) has no hidden copy loss.
 /// Missing `slot_sigs` rows fail closed (`false`). Neither `Layer` nor `Impl` requires
@@ -677,6 +683,27 @@ priv fn sg_evidence_deterministic(
     role: EvidenceRole,
 ) -> bool fails { blood.Unsupported } {
     sg_evidence_valid_state(ev_table, env, slot_sigs, n, ev, depth, role, .Require)? is .Clean
+}
+
+/// Combined `EvidenceCopyState` across every evidence row of a `Callee.Slot`/`SelfRef`/`Member`
+/// call under `EvidenceRole.Any`. Empty `evidence` fails closed (`.Dirty`).
+priv fn sg_call_evidence_copy_state(
+    ev_table: Vec<blood.Evidence>,
+    env: blood.Sigs,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    n: u32,
+    evidence: Vec<blood.EvidenceId>,
+) -> EvidenceCopyState fails { blood.Unsupported } {
+    if evidence.len() == 0 { return .Dirty }
+    let state = EvidenceCopyState.Clean
+    for ev in evidence {
+        match sg_evidence_valid_state(ev_table, env, slot_sigs, n, ev, 0, .Any, .CopyClean)? {
+            .Dirty => return .Dirty
+            .Unknown => state = .Unknown
+            .Clean => ()
+        }
+    }
+    state
 }
 
 /// Combined `EvidenceCopyState` across every evidence row of a non-foreign service or trait op.

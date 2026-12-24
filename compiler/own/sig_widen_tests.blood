@@ -2841,12 +2841,14 @@ test "sg_join_in: descend=true trusted_hashes fast path and non-equal intersecti
     next.lent_only = [0u32, 2u32]
     next.copy_lost = [1, 2]
     next.may_lose_copy = true
+    next.unverified_bound_copy = true
     next.hash = sig_hash(next)
     assert !prev.hash.eq(next.hash)
     let ws_asc = sg_widen_state(g)
     let memo_asc: Option<TypeMemo> = .None
     let asc = sg_join_in(g, env, prev, next, false, false, true, mut ws_asc, mut memo_asc)
-    assert asc.copy_lost == [0, 1, 2] && asc.may_lose_copy && asc.transient == [0, 1]
+    assert asc.copy_lost == [0, 1, 2] && asc.may_lose_copy && asc.unverified_bound_copy
+    assert asc.transient == [0, 1]
     let ws_ref = sg_widen_state(g)
     let ref = sg_join(g, env, prev, next, true, false, mut ws_ref)
     let ws = sg_widen_state(g)

@@ -224,7 +224,17 @@ priv fn bodiless_sig_with(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomain
     bodiless_sig_for_target(g, env, domains, op, callee, slot_sigs, 255u8, true)?
 }
 
-priv fn bodiless_sig_for_target(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, op: blood.cfg.OpId, callee: blood.Callee, slot_sigs: Vec<Option<blood.FactsSig>>, target_os_mask: u8, seal_hash: bool) -> blood.FactsSig fails { blood.Unsupported } {
+priv fn bodiless_sig_for_target(
+    g: blood.cfg.Cfg,
+    env: blood.Sigs,
+    domains: BodyDomains,
+    op: blood.cfg.OpId,
+    callee: blood.Callee,
+    slot_sigs: Vec<Option<blood.FactsSig>>,
+    target_os_mask: u8,
+    seal_hash: bool,
+    bound_policy: BoundCopyPolicy = .Legacy,
+) -> blood.FactsSig fails { blood.Unsupported } {
     let n = blood.Ordinal.index(op).to_u32()
     let args: Vec<blood.cfg.Arg> = match g.op(op) { blood.cfg.Op.Call { args, .. } => args.clone(), _ => fail sg_malformed(n) }
     match callee {
@@ -236,7 +246,7 @@ priv fn bodiless_sig_for_target(g: blood.cfg.Cfg, env: blood.Sigs, domains: Body
                 blood.SigNode.Service { .. } | blood.SigNode.Trait { .. } => {
                     sg_trait_op(
                         g, env, domains, op, slot, row, which, args, slot_sigs,
-                        target_os_mask, seal_hash,
+                        target_os_mask, seal_hash, bound_policy,
                     )?
                 }
                 _ => fail sg_malformed(n)

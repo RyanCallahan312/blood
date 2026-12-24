@@ -2,7 +2,7 @@
 ///
 /// Shapes styled left-to-right paragraphs through `shape.Shaper` into exact signed `1/256`-point
 /// `Unit` coordinates, breaks lines purely with zero warm heap allocations (`break_into`), resolves
-/// `shape.Glyph.Flag.UnsafeToBreak` boundaries through a bounded reshape-and-refit loop
+/// `shape.Glyph.Flag.UnsafeToBreak` boundaries through exact, bounded line-by-line edge reshaping
 /// (`layout_into`), and answers self-contained caret, hit-test, selection, and paint-slice queries.
 /// Full Unicode line breaking (UAX #14), bidirectional reordering, right-to-left layout, vertical
 /// layout, and tab-stop synthesis are out of scope.
@@ -16,7 +16,8 @@ pub const MAX_STYLES: u32 = 65_536
 pub const MAX_SPANS: u32 = 1_048_576
 /// Maximum entries accepted in `Input.inline_boxes`.
 pub const MAX_INLINE_BOXES: u32 = 65_536
-/// Maximum reshape-and-refit passes executed by `layout_into` before failing `Error.LimitExceeded`.
+/// Maximum per-line `UnsafeToBreak` backoff retries in `layout_into` before failing
+/// `Error.LimitExceeded`, and maximum exact-reshape `Balanced` target-width probes per segment.
 pub const MAX_RESHAPE_PASSES: u32 = 8
 /// Maximum paragraphs accepted by `Galley.from_text_lines`.
 pub const MAX_PARAGRAPHS: u32 = 1_048_576
@@ -24,10 +25,6 @@ pub const MAX_PARAGRAPHS: u32 = 1_048_576
 priv const UTF8_CONTINUATION_MASK: u8 = 0xC0
 priv const UTF8_CONTINUATION_PREFIX: u8 = 0x80
 priv const OBJECT_REPLACEMENT_LEN: u64 = 3
-priv const I64_MIN_F64: f64 = -9223372036854775808.0
-priv const I64_MAX_EXCLUSIVE_F64: f64 = 9223372036854775808.0
-priv const UNITS_PER_POINT_F64: f64 = 256.0
-priv const UNITS_PER_POINT_F32: f32 = 256.0
 
 /// Exact signed layout coordinate in `1/256` of a logical point.
 @derive(Copy, Eq, Ord, Hash, Show)
@@ -61,9 +58,10 @@ pub fn Unit.points(points: i32) -> Unit {
 /// `[-9223372036854775808.0, 9223372036854775808.0)` (`[-2^63, 2^63)`).
 pub fn Unit.from_points_f32(points: f32) -> Unit fails { std.Overflow } {
     if !std.f32.is_finite(points) { fail std.Overflow {} }
-    let scaled = points.to_f64() * UNITS_PER_POINT_F64
+    let scaled = points.to_f64() * Unit.PER_POINT.to_f64()
     let rounded = std.f64.round(scaled)
-    if rounded < I64_MIN_F64 || rounded >= I64_MAX_EXCLUSIVE_F64 {
+    let min_raw = std.i64.MIN.to_f64()
+    if rounded < min_raw || rounded >= -min_raw {
         fail std.Overflow {}
     }
     Unit { raw: rounded.to_i64() }
@@ -72,7 +70,7 @@ pub fn Unit.from_points_f32(points: f32) -> Unit fails { std.Overflow } {
 /// Converts `unit` to logical points as `f32` with a single IEEE-754 rounding.
 @inline
 pub fn Unit.to_points_f32(unit: Unit) -> f32 {
-    unit.raw.to_f32() / UNITS_PER_POINT_F32
+    unit.raw.to_f32() / Unit.PER_POINT.to_f32()
 }
 
 /// Adds `left` and `right`, failing with `std.Overflow` if the result does not fit in `i64`.
@@ -170,7 +168,10 @@ pub fn Range.is_empty(range: Range) -> bool { range.start >= range.end }
 pub enum BreakPolicy {
     /// Fills each line with as much content as fits before breaking.
     Greedy,
-    /// Finds the smallest target width `<= max_width` that keeps the greedy line count.
+    /// Searches for the smallest target width `<= max_width` that keeps the exact greedy line count
+    /// without increasing overflow count or maximum overflow against the original `max_width` and
+    /// `bands`. Segments containing any negative-advance atom fall back to `Greedy`, and the target
+    /// width is chosen over the whole hard-break segment even when `max_lines` truncates it.
     Balanced,
     /// Breaks only at explicit hard breaks; lines may exceed `max_width`.
     NoWrap,
@@ -184,10 +185,10 @@ pub enum Align {
     End,
 }
 
-/// Horizontal overflow hint recorded on a `Layout` for renderers.
+/// Renderer-only horizontal overflow hint recorded on a `Layout`.
 ///
-/// Negative `FadeEnd` widths are clamped to `Unit.ZERO` when stored by `break_into` and
-/// `layout_into`.
+/// `pkg/typeset` does not clip or drop glyphs; it only stores this hint on `Layout` with negative
+/// `FadeEnd` widths clamped to `Unit.ZERO` in `break_into` and `layout_into`.
 @derive(Copy, Eq, Hash, Show)
 pub enum Overflow {
     Clip,
@@ -332,16 +333,17 @@ pub struct Cursor {
 
 /// Result of `Layout.hit_test` or `Galley.hit_test`.
 ///
-/// `tag` is `0` when the point lies outside any span's horizontal bounds on the line (for example
-/// on an empty paragraph, an empty line, or the margin past the first or last cluster).
-/// `inline_box` holds the hit `InlineBox.id` only when `x` falls inside the box's own content
-/// interval (excluding surrounding `inline_padding`).
+/// `tag` is `.None` when the point lies outside any span's horizontal bounds on the line (for
+/// example on an empty paragraph, an empty line, or the margin past the first or last cluster), and
+/// `.Some(span.tag)` when inside a span (including its `inline_padding`, and on an `InlineBox` hit,
+/// which reports the enclosing span's `tag`). `inline_box` holds the hit `InlineBox.id` only when
+/// `x` falls inside the box's own content interval (excluding surrounding `inline_padding`).
 @derive(Copy, Eq, Show)
 pub struct Hit {
     pub cursor: Cursor,
     pub line: u32,
     pub inline_box: Option<u32>,
-    pub tag: u32,
+    pub tag: Option<u32>,
 }
 
 /// Axis-aligned rectangle in paragraph-relative `Unit` coordinates (`y` positive downward).
@@ -535,6 +537,7 @@ priv struct Atom {
     priv keep: Keep,
     priv edge: SpanEdge,
     priv unsafe_to_break: bool,
+    priv starts_grapheme: bool,
 }
 
 @derive(Copy)
@@ -542,6 +545,7 @@ priv enum ShapedPiece {
     Text {
         start: u32,
         end: u32,
+        first_grapheme: u32,
         span_index: u32,
         style: StyleId,
         tag: u32,
@@ -578,6 +582,7 @@ priv struct HardSegment {
 priv struct RunSpec {
     priv start: u32,
     priv end: u32,
+    priv first_grapheme: u32,
     priv span_index: u32,
     priv style: StyleId,
     priv tag: u32,
@@ -602,6 +607,7 @@ priv struct LineSpan {
     priv content_end: u32,
     priv cluster_start: u32,
     priv cluster_end: u32,
+    priv is_monotone: bool,
 }
 
 @derive(Copy)
@@ -615,26 +621,22 @@ priv struct BreakSpan {
     priv is_hard_break: bool,
 }
 
-@derive(Copy, Eq)
-priv struct UnsafeBreak {
-    priv line_index: u32,
-    priv line_start: u32,
-    priv break_byte: u32,
-}
-
-priv struct ReshapedParagraph {
+priv struct AtomBuffer {
     priv glyphs: Vec<ShapedGlyph>,
     priv atoms: Vec<Atom>,
-    priv segments: Vec<HardSegment>,
+}
+
+priv struct SegmentPlan {
+    priv buffer: AtomBuffer,
+    priv spans: Vec<BreakSpan>,
 }
 
 priv struct ReshapeState {
-    priv splits: Vec<u32>,
-    priv next_splits: Vec<u32>,
-    priv current_unsafe: Vec<UnsafeBreak>,
-    priv next_unsafe: Vec<UnsafeBreak>,
-    priv forbidden: Vec<UnsafeBreak>,
-    priv rejected_bytes: Vec<u32>,
+    priv committed: SegmentPlan,
+    priv baseline: SegmentPlan,
+    priv candidate: SegmentPlan,
+    priv tail: AtomBuffer,
+    priv trial_left: AtomBuffer,
 }
 
 /// Owned, shaped paragraph independent of line width, ready for repeated `break_into` or
@@ -700,7 +702,6 @@ pub struct Layout {
     priv height: Unit,
     priv is_truncated: bool,
     priv dropped_lines: bool,
-    priv has_negative_advance: bool,
 }
 
 /// Creates an empty `Layout` with status `.Complete` and zero heap allocations.
@@ -717,7 +718,6 @@ pub fn Layout.new() -> Layout {
         height: Unit.ZERO,
         is_truncated: false,
         dropped_lines: false,
-        has_negative_advance: false,
     }
 }
 
@@ -734,15 +734,14 @@ pub fn Layout.clear(mut layout: Layout) {
     layout.height = Unit.ZERO
     layout.is_truncated = false
     layout.dropped_lines = false
-    layout.has_negative_advance = false
 }
 
 /// Returns whether all `UnsafeToBreak` line breaks are resolved.
 @inline
 pub fn Layout.status(layout: Layout) -> Layout.Status { layout.status }
 
-/// Returns the recorded `Overflow` policy (with any negative `FadeEnd` width clamped to
-/// `Unit.ZERO`).
+/// Returns the recorded renderer-only `Overflow` hint (with any negative `FadeEnd` width clamped to
+/// `Unit.ZERO`); `pkg/typeset` does not clip or drop glyphs.
 @inline
 pub fn Layout.overflow(layout: Layout) -> Overflow { layout.overflow }
 
@@ -792,65 +791,64 @@ pub struct Scratch {
     priv shape_buffer: shape.Buffer,
     priv staged_shaped: ShapedParagraph,
     priv staged_layout: Layout,
-    priv reshaped: ReshapedParagraph,
     priv reshape_state: ReshapeState,
     priv break_spans: Vec<BreakSpan>,
 }
 
 /// Creates empty `Scratch` storage without allocating on the heap.
-pub fn Scratch.new() -> Scratch { empty_scratch() }
-
-/// Clears all scratch buffers while retaining allocated capacities.
-pub fn Scratch.clear(mut scratch: Scratch) { clear_scratch(mut scratch) }
-
-priv fn empty_reshaped_paragraph() -> ReshapedParagraph {
-    ReshapedParagraph { glyphs: Vec.new(), atoms: Vec.new(), segments: Vec.new() }
-}
-
-priv fn clear_reshaped_paragraph(mut reshaped: ReshapedParagraph) {
-    reshaped.glyphs.clear()
-    reshaped.atoms.clear()
-    reshaped.segments.clear()
-}
-
-priv fn empty_reshape_state() -> ReshapeState {
-    ReshapeState {
-        splits: Vec.new(),
-        next_splits: Vec.new(),
-        current_unsafe: Vec.new(),
-        next_unsafe: Vec.new(),
-        forbidden: Vec.new(),
-        rejected_bytes: Vec.new(),
-    }
-}
-
-priv fn clear_reshape_state(mut state: ReshapeState) {
-    state.splits.clear()
-    state.next_splits.clear()
-    state.current_unsafe.clear()
-    state.next_unsafe.clear()
-    state.forbidden.clear()
-    state.rejected_bytes.clear()
-}
-
-priv fn empty_scratch() -> Scratch {
+pub fn Scratch.new() -> Scratch {
     Scratch {
         shape_buffer: shape.Buffer.new(),
         staged_shaped: ShapedParagraph.new(),
         staged_layout: Layout.new(),
-        reshaped: empty_reshaped_paragraph(),
         reshape_state: empty_reshape_state(),
         break_spans: Vec.new(),
     }
 }
 
-priv fn clear_scratch(mut scratch: Scratch) {
+/// Clears all scratch buffers while retaining allocated capacities.
+pub fn Scratch.clear(mut scratch: Scratch) {
     scratch.shape_buffer.clear()
     scratch.staged_shaped.clear()
     scratch.staged_layout.clear()
-    clear_reshaped_paragraph(mut scratch.reshaped)
     clear_reshape_state(mut scratch.reshape_state)
     scratch.break_spans.clear()
+}
+
+priv fn empty_atom_buffer() -> AtomBuffer {
+    AtomBuffer { glyphs: Vec.new(), atoms: Vec.new() }
+}
+
+priv fn clear_atom_buffer(mut buffer: AtomBuffer) {
+    buffer.glyphs.clear()
+    buffer.atoms.clear()
+}
+
+priv fn empty_segment_plan() -> SegmentPlan {
+    SegmentPlan { buffer: empty_atom_buffer(), spans: Vec.new() }
+}
+
+priv fn clear_segment_plan(mut plan: SegmentPlan) {
+    clear_atom_buffer(mut plan.buffer)
+    plan.spans.clear()
+}
+
+priv fn empty_reshape_state() -> ReshapeState {
+    ReshapeState {
+        committed: empty_segment_plan(),
+        baseline: empty_segment_plan(),
+        candidate: empty_segment_plan(),
+        tail: empty_atom_buffer(),
+        trial_left: empty_atom_buffer(),
+    }
+}
+
+priv fn clear_reshape_state(mut state: ReshapeState) {
+    clear_segment_plan(mut state.committed)
+    clear_segment_plan(mut state.baseline)
+    clear_segment_plan(mut state.candidate)
+    clear_atom_buffer(mut state.tail)
+    clear_atom_buffer(mut state.trial_left)
 }
 
 @inline
@@ -858,18 +856,12 @@ priv fn is_utf8_continuation(byte: u8) -> bool {
     (byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION_PREFIX
 }
 
-/// Validates `bytes` as UTF-8 using the SIMD fast path, falling back to `utf8_step` for exact `at`.
+/// Validates `bytes` as UTF-8, mapping the first invalid byte offset to `Error.InvalidUtf8`.
 priv fn validate_utf8_bytes(bytes: [u8]) fails { Error } {
-    if std.bytes.is_valid_utf8(bytes) { return }
-    let total = bytes.len()
-    let position: u64 = 0
-    while position < total {
-        let step = try {
-            std.bytes.utf8_step(bytes, position)?
-        } catch {
-            std.Malformed { at } => fail .InvalidUtf8 { at },
-        }
-        position += step
+    try {
+        std.bytes.validate_utf8(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8(at),
     }
 }
 
@@ -934,9 +926,11 @@ priv fn edge_with_end(edge: SpanEdge) -> SpanEdge {
 @inline
 priv fn piece_with_end(piece: ShapedPiece) -> ShapedPiece {
     match piece {
-        .Text { start, end, span_index, style, tag, atom_start, atom_end, keep, edge } =>
+        .Text {
+            start, end, first_grapheme, span_index, style, tag, atom_start, atom_end, keep, edge,
+        } =>
             .Text {
-                start, end, span_index, style, tag, atom_start, atom_end, keep,
+                start, end, first_grapheme, span_index, style, tag, atom_start, atom_end, keep,
                 edge: edge_with_end(edge),
             },
         .Box { box_index, span_index, style, tag, atom_index, keep, edge } =>
@@ -1021,8 +1015,6 @@ priv fn validate_styles(input: Input) -> (u64, u64) fails { Error } {
     let max_coordinate_end: u64 = 0
     for style in input.styles {
         if style.size.raw() <= 0 { fail .InvalidSize }
-        let size_points = style.size.to_points_f32()
-        if !std.f32.is_finite(size_points) || size_points < 0.0 { fail .InvalidSize }
         if style.line_height is .Some(line_height) {
             if line_height.raw() < 0 { fail .InvalidSize }
         }
@@ -1059,10 +1051,10 @@ priv fn validate_spans(text: [u8], style_count: u64, spans: [Span]) fails { Erro
             fail .InvalidRange { start: span.start, end: span.end, len: text_len }
         }
         if start < text_len && is_utf8_continuation(text[start]) {
-            fail .InvalidUtf8 { at: start }
+            fail .InvalidUtf8(start)
         }
         if end < text_len && is_utf8_continuation(text[end]) {
-            fail .InvalidUtf8 { at: end }
+            fail .InvalidUtf8(end)
         }
         if span.start == span.end || span.start != expected_start {
             fail .InvalidSpan
@@ -1085,11 +1077,11 @@ priv fn validate_inline_boxes(
     let span_count = spans.len()
     for inline_box in inline_boxes {
         if previous_at is .Some(previous) {
-            if inline_box.at <= previous { fail .InvalidInlineBox { at: inline_box.at } }
+            if inline_box.at <= previous { fail .InvalidInlineBox(inline_box.at) }
         }
         let at = inline_box.at.to_u64()
         if !is_object_replacement(text, at) {
-            fail .InvalidInlineBox { at: inline_box.at }
+            fail .InvalidInlineBox(inline_box.at)
         }
         while span_index < span_count && spans[span_index].end.to_u64() <= at {
             span_index += 1
@@ -1098,7 +1090,7 @@ priv fn validate_inline_boxes(
             || spans[span_index].start.to_u64() > at
             || at + OBJECT_REPLACEMENT_LEN > spans[span_index].end.to_u64()
         {
-            fail .InvalidInlineBox { at: inline_box.at }
+            fail .InvalidInlineBox(inline_box.at)
         }
         if inline_box.width.raw() < 0 || inline_box.height.raw() < 0 {
             fail .InvalidSize
@@ -1281,6 +1273,7 @@ priv fn build_pieces_and_segments(
         pieces.push(.Text {
             start: position.to_u32(),
             end: scan.to_u32(),
+            first_grapheme: 0,
             span_index: span_index.to_u32(),
             style: span.style,
             tag: span.tag,
@@ -1322,8 +1315,20 @@ priv fn apply_run_edge(mut atoms: Vec<Atom>, first_index: u64, edge: SpanEdge) {
     }
 }
 
+/// Advances a paragraph-level extended grapheme boundary until it is `>= target` (`<= text.len()`).
+@inline
+priv fn advance_grapheme_boundary(text: [u8], boundary: u64, target: u64) -> u64 {
+    let cursor = boundary
+    while cursor < target {
+        cursor = std.text.next_grapheme_bytes(text, cursor)
+    }
+    cursor
+}
+
 /// Shapes one contiguous non-empty text sub-slice (free of hard breaks and inline boxes) and
-/// appends its scaled glyphs and grapheme-aligned cluster atoms.
+/// appends its scaled glyphs and paragraph-level grapheme-aligned cluster atoms.
+///
+/// `spec.first_grapheme` must be the smallest paragraph-level grapheme boundary `>= spec.start`.
 priv fn shape_run_slice_into(
     text: [u8],
     style: ResolvedStyle,
@@ -1358,6 +1363,7 @@ priv fn shape_run_slice_into(
     if glyph_count > max_u32 - out_glyphs.len() { fail .LimitExceeded }
     let run_start = spec.start.to_u64()
     let run_end = spec.end.to_u64()
+    let grapheme_boundary = spec.first_grapheme.to_u64()
     if glyph_count == 0 {
         if out_atoms.len() >= max_u32 { fail .LimitExceeded }
         let kind = classify_cluster(text, run_start, run_end)
@@ -1376,16 +1382,15 @@ priv fn shape_run_slice_into(
             keep: spec.keep,
             edge: spec.edge,
             unsafe_to_break: false,
+            starts_grapheme: grapheme_boundary == run_start,
         })
         return
     }
-    let run_bytes = text[run_start..run_end]
     let first_atom_index = out_atoms.len()
     let glyph_index: u64 = 0
     let cluster_start = run_start
     while glyph_index < glyph_count {
-        let grapheme_end =
-            run_start + std.text.next_grapheme_bytes(run_bytes, cluster_start - run_start)
+        let starts_grapheme = grapheme_boundary == cluster_start
         let group_start = glyph_index
         glyph_index += 1
         let next_cluster_start = run_end
@@ -1395,11 +1400,8 @@ priv fn shape_run_slice_into(
                 && raw_cluster < run_end
                 && !is_utf8_continuation(text[raw_cluster])
             {
-                while grapheme_end < raw_cluster {
-                    let relative = grapheme_end - run_start
-                    grapheme_end = run_start + std.text.next_grapheme_bytes(run_bytes, relative)
-                }
-                if raw_cluster == grapheme_end {
+                grapheme_boundary = advance_grapheme_boundary(text, grapheme_boundary, raw_cluster)
+                if raw_cluster == grapheme_boundary {
                     next_cluster_start = raw_cluster
                     break
                 }
@@ -1454,6 +1456,7 @@ priv fn shape_run_slice_into(
             keep: spec.keep,
             edge: .Interior,
             unsafe_to_break: cluster_start > run_start && has_unsafe,
+            starts_grapheme,
         })
         cluster_start = next_cluster_start
     }
@@ -1471,6 +1474,7 @@ priv fn shape_pieces_into(
 ) needs { shape.Shaper } fails { Error } {
     let max_u32 = std.u32.MAX.to_u64()
     let segment_count = segments.len()
+    let grapheme_cursor: u64 = 0
     for segment_index in 0..segment_count {
         let segment = segments[segment_index]
         let segment_atom_start = out_atoms.len().to_u32()
@@ -1478,8 +1482,13 @@ priv fn shape_pieces_into(
             let piece = pieces[piece_index]
             match piece {
                 .Text { start, end, span_index, style, tag, keep, edge, .. } => {
+                    grapheme_cursor =
+                        advance_grapheme_boundary(input.text, grapheme_cursor, start.to_u64())
+                    let first_grapheme = grapheme_cursor.to_u32()
                     let atom_start = out_atoms.len().to_u32()
-                    let spec = RunSpec { start, end, span_index, style, tag, keep, edge }
+                    let spec = RunSpec {
+                        start, end, first_grapheme, span_index, style, tag, keep, edge,
+                    }
                     shape_run_slice_into(
                         input.text,
                         styles[style.to_u32().to_u64()],
@@ -1492,12 +1501,15 @@ priv fn shape_pieces_into(
                     )?
                     let atom_end = out_atoms.len().to_u32()
                     pieces[piece_index] = .Text {
-                        start, end, span_index, style, tag, atom_start, atom_end, keep, edge,
+                        start, end, first_grapheme, span_index, style, tag,
+                        atom_start, atom_end, keep, edge,
                     }
                 }
                 .Box { box_index, span_index, style, tag, keep, edge, .. } => {
                     if out_atoms.len() >= max_u32 { fail .LimitExceeded }
                     let inline_box = input.inline_boxes[box_index.to_u64()]
+                    let box_at = inline_box.at.to_u64()
+                    grapheme_cursor = advance_grapheme_boundary(input.text, grapheme_cursor, box_at)
                     let atom_index = out_atoms.len().to_u32()
                     let glyph_mark = out_glyphs.len().to_u32()
                     out_atoms.push(Atom {
@@ -1513,6 +1525,7 @@ priv fn shape_pieces_into(
                         keep,
                         edge,
                         unsafe_to_break: false,
+                        starts_grapheme: grapheme_cursor == box_at,
                     })
                     pieces[piece_index] = .Box {
                         box_index, span_index, style, tag, atom_index, keep, edge,
@@ -1552,11 +1565,11 @@ priv fn populate_staged_shaped(
 ) needs { shape.Shaper } fails { Error } {
     let (max_feature_end, max_coordinate_end) = validate_input(input)?
     staged.clear()
-    let styles = std.mem.replace<Vec<ResolvedStyle>>(mut staged.styles, Vec.new())
-    let pieces = std.mem.replace<Vec<ShapedPiece>>(mut staged.pieces, Vec.new())
-    let segments = std.mem.replace<Vec<HardSegment>>(mut staged.segments, Vec.new())
-    let glyphs = std.mem.replace<Vec<ShapedGlyph>>(mut staged.glyphs, Vec.new())
-    let atoms = std.mem.replace<Vec<Atom>>(mut staged.atoms, Vec.new())
+    let styles = std.mem.take(mut staged.styles)
+    let pieces = std.mem.take(mut staged.pieces)
+    let segments = std.mem.take(mut staged.segments)
+    let glyphs = std.mem.take(mut staged.glyphs)
+    let atoms = std.mem.take(mut staged.atoms)
     let outcome = try shape_staged_parts(
         input, mut styles, mut pieces, mut segments, mut shape_buffer, mut glyphs, mut atoms,
     )
@@ -1592,15 +1605,12 @@ pub fn shape_into(
     mut scratch: Scratch,
     mut out: ShapedParagraph,
 ) needs { shape.Shaper } fails { Error } {
-    let shape_buffer = std.mem.replace<shape.Buffer>(mut scratch.shape_buffer, shape.Buffer.new())
-    let staged = std.mem.replace<ShapedParagraph>(
-        mut scratch.staged_shaped,
-        ShapedParagraph.new(),
-    )
+    let shape_buffer = std.mem.replace(mut scratch.shape_buffer, shape.Buffer.new())
+    let staged = std.mem.replace(mut scratch.staged_shaped, ShapedParagraph.new())
     let outcome = try populate_staged_shaped(input, mut shape_buffer, mut staged)
     match outcome {
         .Ok => {
-            std.mem.swap<ShapedParagraph>(mut out, mut staged)
+            std.mem.swap(mut out, mut staged)
             staged.clear()
             scratch.staged_shaped = move staged
             scratch.shape_buffer = move shape_buffer

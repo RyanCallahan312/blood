@@ -74,6 +74,38 @@ priv fn win_peel_round_trip(cand: str, mode: WinResolveMode) -> (str, Option<str
     }
 }
 
+test "win_split_resolve_parent preserves literal verbatim dots, slashes, and backslashes" {
+    let v = WinResolveMode.Verbatim
+    for sample in [
+        "\\\\?\\C:\\d\\sub\\..\\f.txt",
+        "\\\\?\\C:\\d\\.\\f.txt",
+        "\\\\?\\C:\\d\\\\f.txt",
+        "\\\\?\\C:\\d\\sub\\\\",
+        "\\\\?\\C:\\d\\missing\\",
+        "\\\\?\\C:\\\\",
+        "\\\\?\\C:\\\\no\\f",
+        "\\\\?\\C:\\no\\f\\\\",
+        "\\\\?\\C:\\d\\f.txt/",
+        "\\\\?\\C:\\missing",
+    ] {
+        let (root, _tail, joined) = win_peel_round_trip(sample, v)
+        assert root == "\\\\?\\C:\\"
+        assert joined == sample
+    }
+    let (unc_root, _ut, unc_joined) = win_peel_round_trip("\\\\?\\UNC\\srv\\sh\\a\\..\\b", v)
+    assert unc_root == "\\\\?\\UNC\\srv\\sh\\"
+    assert unc_joined == "\\\\?\\UNC\\srv\\sh\\a\\..\\b"
+    assert win_split_resolve_parent("\\\\?\\C:\\", v) is .None
+    assert win_split_resolve_parent("\\\\?\\C:", v) is .None
+    assert win_split_resolve_parent("\\\\?\\", v) is .None
+    assert win_split_resolve_parent("\\\\?\\UNC\\srv\\sh\\", v) is .None
+
+    let (n_root, _nt, n_joined) = win_peel_round_trip("C:\\a\\b\\c", WinResolveMode.Normal)
+    assert n_root == "C:\\"
+    assert n_joined == "C:\\a\\b\\c"
+    assert win_split_resolve_parent("C:\\", WinResolveMode.Normal) is .None
+}
+
 test "win_format_final_path strips safe verbatim prefixes and keeps unsafe or verbatim ones" {
     assert win_format_final_path("\\\\?\\C:\\dir\\file.txt", .Normal) == "C:\\dir\\file.txt"
     assert win_format_final_path("\\\\?\\C:\\", .Normal) == "C:\\"
@@ -246,6 +278,7 @@ test "Windows Fs.resolve folds dot-dot before junctions, matching Fs.read" {
             assert std.r#test.try_make_file_link(fsym, "note.txt")?
             defer { let _ = try std.sys.Fs.remove(fsym) }
             assert std.sys.Fs.resolve(rel_sym)? == "$root\\gone_rel"
+            assert std.sys.Fs.resolve("\\\\?\\$rel_sym")? == "\\\\?\\$root\\gone_rel"
             assert std.sys.Fs.resolve(fsym)? == "$links_dir\\note.txt"
             assert win_resolve_err_is("$fsym\\", .NotDir)
             assert win_resolve_err_is("$fsym\\.", .NotDir)
@@ -327,6 +360,76 @@ test "Windows Fs.resolve expands 8.3 short names, letter case, and combined junc
         std.sys.write_text(deep_file, "deep")?
         assert deep_file.len() > 260
         assert std.sys.Fs.resolve("$deep\\sub\\..\\LEAF.TXT")? == deep_file
+        assert std.sys.Fs.resolve("\\\\?\\$deep\\sub\\..\\leaf.txt")?
+            == "\\\\?\\$deep\\sub\\..\\leaf.txt"
     }
 }
 
+test "Windows Fs.resolve keeps dot segments and prefix literal in verbatim paths" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("win_resolve_verb")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let dir = "$root\\d"
+        let sub = "$dir\\sub"
+        let file = "$dir\\f.txt"
+        let junc = "$dir\\j"
+        let dang = "$dir\\dang"
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(file, "df")?
+        std.r#test.make_dir_link(junc, "$root\\real_target")?
+        std.r#test.make_dir_link(dang, "$root\\gone")?
+        std.sys.Fs.create_dir("$root\\real_target")?
+        defer {
+            let _ = try std.sys.Fs.remove(junc)
+            let _ = try std.sys.Fs.remove(dang)
+        }
+
+        let v_dir = "\\\\?\\$dir"
+        assert std.sys.Fs.resolve("$v_dir\\f.txt")? == "$v_dir\\f.txt"
+        assert std.sys.Fs.resolve("$v_dir\\F.TXT")? == "$v_dir\\f.txt"
+        assert std.sys.Fs.resolve("$v_dir\\sub\\")? == "$v_dir\\sub"
+        if root.len() >= 3 && root.byte(1) == ':' && root.byte(0) >= 'A' && root.byte(0) <= 'Z' {
+            let lo = std.text.lower(root[0..1])
+            let hi = root[0..1]
+            assert std.sys.Fs.resolve("\\\\?\\$lo:\\")? == "\\\\?\\$hi:\\"
+            assert std.sys.Fs.resolve("\\\\?\\$hi:")? == "\\\\?\\$hi:"
+        }
+
+        // `.`, `..`, repeated `\`, and literal `/` must not be folded or rewritten.
+        for raw in [
+            "$v_dir\\sub\\..\\f.txt",
+            "$v_dir\\.\\f.txt",
+            "$v_dir\\sub\\..",
+            "$v_dir\\.",
+            "$v_dir\\\\f.txt",
+            "$v_dir\\sub\\\\",
+            "$v_dir\\f.txt/",
+            "$v_dir\\f.txt.",
+        ] {
+            assert !std.sys.Fs.exists(raw)?
+            let res = std.sys.Fs.resolve(raw)?
+            assert res == raw
+            assert !std.sys.Fs.exists(res)?
+        }
+
+        // Junction and dangling-junction prefixes before literal `..` keep `..` literal.
+        assert std.sys.Fs.resolve("$v_dir\\j\\..\\f.txt")?
+            == "\\\\?\\$root\\real_target\\..\\f.txt"
+        assert std.sys.Fs.resolve("$v_dir\\dang\\..\\f.txt")?
+            == "\\\\?\\$root\\gone\\..\\f.txt"
+
+        // Non-directory parent in a verbatim path fails NotDir.
+        assert win_resolve_err_is("$v_dir\\f.txt\\", .NotDir)
+        assert win_resolve_err_is("$v_dir\\f.txt\\.", .NotDir)
+        assert win_resolve_err_is("$v_dir\\f.txt\\child", .NotDir)
+
+        // Device paths without a Win32 filesystem path stay unchanged; `\\.\NUL\` fails NotDir.
+        assert std.sys.Fs.resolve("\\\\.\\NUL")? == "\\\\.\\NUL"
+        assert win_resolve_err_is("\\\\.\\NUL\\", .NotDir)
+        assert std.sys.Fs.resolve("NUL")? == "\\\\.\\NUL"
+    }
+}

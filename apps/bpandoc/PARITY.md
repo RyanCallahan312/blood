@@ -3,18 +3,20 @@
 Coverage inventory for the native Blood converter `bpandoc` against Pandoc 3.15's CLI,
 format lists, extension list and typed AST. This is an inventory, **not a parity score**:
 `verified` means covered by tests or selected differential probes for the documented path,
-not complete Pandoc behavior. Latest verified release gate at `196692421e`: compat 88/88,
-CLI 157/166 (9 mismatches: `inventory-help` + 8 `--list-extensions` cases), original upstream
-1,821/1,824 eligible (3 mismatches: `completion.md#1/#2/#3` only; `1279.md#1` fixed in
-`8a3185a123`; 225 excluded; `non_exact_pass=0`), controlled 1,982/1,985 eligible (same 3
-mismatches; 64 excluded; `non_exact_pass=0`), include-compat 19/19, include-cli 12/12,
-cli-self 166/166, and `--all-reaching` tests 2,264/2,264 (lint 0 errors, 0 warnings, 73 advice;
-release binary 19,574,764 bytes; `tools/kaizen-check --strict` exit 0, 0 hard with existing
-`std` 50-file breadth warning). `--list-input-formats`/`--list-output-formats` are byte-identical
+not complete Pandoc behavior. Latest verified release gate (Blood `v0.0.22`, base `0029a15`
+through the port and fidelity commits): compat 88/88, CLI 157/166 (9 mismatches:
+`inventory-help` + 8 `--list-extensions` cases), original upstream 1,821/1,824 eligible (3
+mismatches: `completion.md#1/#2/#3` only; 225 excluded; `non_exact_pass=0`), controlled
+1,982/1,985 eligible (same 3 mismatches; 64 excluded; `non_exact_pass=0`), include-compat
+19/19, include-cli 12/12, cli-self 166/166, and `--all-reaching` tests 2,274/2,274 (lint 0
+errors, 0 warnings, 77 advice; release binary `bpandoc-release` 19,723,404 bytes, SHA-256
+`79ec733a2fc54c8b37bc07ef2399c6d05ea026d4c4d4e75dde7758157cf5d4fd`; `tools/kaizen-check --strict`
+exit 0, 0 hard with existing `std` 52-file breadth warning; skill-drift tests 23/23).
+`--list-input-formats`/`--list-output-formats` are byte-identical
 to Pandoc 3.15 (52/52 input 360 B, 77/77 output 628 B; sort fixes from `f64dd153fd` verified in
 the final gate); none is a full-parity claim.
 
-## Quiet-host benchmark (`196692421e`)
+## Quiet-host benchmark (`196692421e`, Blood `v0.0.20`)
 
 On an Apple M5 Max (18 cores, 64 GiB RAM, macOS 27.2.1), 15 ABBA rounds (30 samples/tool,
 3 warmups) compare `bpandoc-release` (`196692421e`, 19.57 MB) with Pandoc 3.15 (204.99 MB):
@@ -24,17 +26,25 @@ versus Pandoc's **121.94–157.27 MiB**, and emits byte-deterministic outputs (i
 DOCX/EPUB3/PDF). Against offline Rust crates, `md2docx 0.1.0` is essentially tied on 51 KB
 MD→DOCX (`7.519 ms` vs `7.598 ms`, 1.01×), while CommonMark-only `pulldown-cmark 0.13.5`
 (no Pandoc extensions/heading IDs/highlighting) is 1.36×–5.81× faster (`2.33–4.20 ms` vs
-`3.18–24.42 ms`). Synthetic fidelity gaps remain: 5/19 text/Lua workloads exact plus EPUB3
-plain readback identical; differences include Python f-string/`__init__` highlighting,
-standalone HTML `lang`/`xml:lang`, LaTeX `longtable` preamble, ConTeXt heading wrap,
-HTML→MD fenced div around `sourceCode`, LaTeX→native inline-code NBSP, citeproc
-source-vs-sorted order, and minimal DOCX reference package. `fseventsd` at ~100% of one core
-is disclosed host noise.
+`3.18–24.42 ms`). These timings are from the prior `196692421e` `v0.0.20` quiet-host
+benchmark (no new timings were measured for the `v0.0.22` release binary). The seven previously
+observed text/HTML/LaTeX/ConTeXt/citeproc differences — Python f-string/`__init__` highlighting,
+standalone HTML `lang`/`xml:lang`, LaTeX `longtable` preamble, ConTeXt heading wrap, HTML→MD
+fenced div around `sourceCode`, LaTeX→native inline-code NBSP, and citeproc source-vs-sorted
+order — are fixed and verified exact on the `v0.0.22` release binary (8/8 synthetic checks,
+including a combined rich-Markdown document and multi-citation BibTeX); the minimal DOCX
+reference package difference remains. `fseventsd` at ~100% of one core is disclosed host noise.
 
 ## Baseline and verification inputs
 
-- **Measured build:** `bpandoc 0.1.0` built with the Blood `v0.0.20` release
-  toolchain; latest verified release binary (`196692421e`, 19,574,764 bytes) SHA-256
+- **Current verified build (`v0.0.22`):** Blood `v0.0.22` release binary
+  `bpandoc-release` (19,723,404 bytes), SHA-256
+  `79ec733a2fc54c8b37bc07ef2399c6d05ea026d4c4d4e75dde7758157cf5d4fd`; check ok, lint 0 errors,
+  0 warnings (77 advice), `--all-reaching` tests 2,274/2,274, skill-drift tests 23/23,
+  `tools/kaizen-check --strict` exit 0, 0 hard; suite counts at top and 8/8 synthetic checks
+  for the seven fixed fidelity diffs.
+- **Prior measured build (timings below):** `bpandoc 0.1.0` built with the Blood `v0.0.20` release
+  toolchain; prior quiet-host release binary (`196692421e`, 19,574,764 bytes) SHA-256
   `44effeafb43ac5efdeb4310a28d30bd52505ced7f799665ab6e506c4df12450d` (full final gate results
   below; includes all 52 Pandoc 3.15 input and 77 output format names, the typed ConTeXt
   writer, `--indented-code-classes`, chunkedhtml `--split-level`/`--chunk-template`, six EPUB CLI options, bounded custom

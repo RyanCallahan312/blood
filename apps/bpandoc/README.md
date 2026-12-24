@@ -1763,28 +1763,31 @@ are fixed from `f64dd153fd` and pass). Separate 12-case include CLI differential
 `BPANDOC_UPSTREAM_COMMAND_DIR` plus the explicit binary/report env vars; see
 `test/README.md`). The `-t native` output group is additionally opt-in via
 `BPANDOC_UPSTREAM_ENABLE_NATIVE=1` (off by default; native input format remains excluded).
-Latest recorded gate at release binary `44effeafb43ac5efdeb4310a28d30bd52505ced7f799665ab6e506c4df12450d` (Blood v0.0.20,
-commit `196692421e`, 19,574,764 bytes): load/check clean, lint 0 errors, 0 warnings (73 advice),
-`tools/kaizen-check --strict` exit 0 (0 hard; existing `std` 50-file breadth warning), targeted
-app/package `--all-reaching` tests **2,264/2,264**. Embedded 88-case compat harness: **88/88**
-at `196692421e` (0 mismatches; format lists byte-identical to Pandoc 3.15); separate 19-case
-include compat differential **19/19**. Original upstream set (native+extended on): **2049 parsed
-blocks, 1824 eligible, 225 excluded, 1821 passed / 3 mismatched** (baseline 512 = 512/0, native
-512 = 512/0, extended 800 = 797/3; mismatches `completion.md#1/#2/#3` only; `1279.md#1` fixed
-in `8a3185a123`; `non_exact_pass=0`). Extended summary at `196692421e`: all 800/800 rows
-`known=supported` (797 pass / 3 mismatch; `reader=0`, `writer=0`, `option=0`, `reader+writer=0`).
-Controlled group on (native+extended+controlled): **2049 parsed blocks, 1985 eligible, 64
-excluded, 1982 passed / 3 mismatched** (same three mismatch IDs; original 1824 rows unchanged
-1821/3, 161 controlled cases all pass 161/161; `non_exact_pass=0`). Staging remains bounded to
-<=16 resources/16 path segments, <=1,000,000 bytes/file, <=4,000,000 bytes total, non-symlink
-regular files under `command/` and no traversal/unsafe includes; harness-only for the trusted
-pinned corpus; oracle receives Pandoc's `--sandbox` flag (tool-level sandboxing, not OS
-isolation). Exclusions are neither passes nor failures; safe runner policy excludes shell
-syntax, filters, citeproc/bibliography, file options/arguments and include directives; see
-`PARITY.md`. (Detailed item-by-item historical
-proof snapshots follow below for earlier release binaries.)
+Latest recorded gate at release binary `79ec733a2fc54c8b37bc07ef2399c6d05ea026d4c4d4e75dde7758157cf5d4fd` (Blood v0.0.22,
+19,723,404 bytes): load/check clean, lint 0 errors, 0 warnings (77 advice),
+`tools/kaizen-check --strict` exit 0 (0 hard; existing `std` 52-file breadth warning), targeted
+app/package `--all-reaching` tests **2,274/2,274**, skill-drift tests **23/23**, and 8/8 synthetic
+checks on the release binary verifying all seven previously observed
+text/HTML/LaTeX/ConTeXt/citeproc fidelity diffs (combined rich Markdown and multi-citation BibTeX
+fixtures). Embedded 88-case compat harness: **88/88** at the gate (0 mismatches; format lists
+byte-identical to Pandoc 3.15); separate 19-case include compat differential **19/19**. Original
+upstream set (native+extended on): **2049 parsed blocks, 1824 eligible, 225 excluded, 1821
+passed / 3 mismatched** (baseline 512 = 512/0, native 512 = 512/0, extended 800 = 797/3;
+mismatches `completion.md#1/#2/#3` only; `non_exact_pass=0`). Extended summary: all 800/800
+rows `known=supported` (797 pass / 3 mismatch; `reader=0`, `writer=0`, `option=0`,
+`reader+writer=0`). Controlled group on (native+extended+controlled): **2049 parsed blocks, 1985
+eligible, 64 excluded, 1982 passed / 3 mismatched** (same three mismatch IDs; original 1824 rows
+unchanged 1821/3, 161 controlled cases all pass 161/161; `non_exact_pass=0`). Supplemental CLI
+differential: **157/166** (9 mismatches: `inventory-help` + 8 `--list-extensions` cases;
+include CLI **12/12**, cli-self **166/166**). Staging remains bounded to <=16 resources/16 path
+segments, <=1,000,000 bytes/file, <=4,000,000 bytes total, non-symlink regular files under
+`command/` and no traversal/unsafe includes; harness-only for the trusted pinned corpus; oracle
+receives Pandoc's `--sandbox` flag (tool-level sandboxing, not OS isolation). Exclusions are
+neither passes nor failures; safe runner policy excludes shell syntax, filters,
+citeproc/bibliography, file options/arguments and include directives; see `PARITY.md`.
+(Detailed item-by-item historical proof snapshots follow below for earlier release binaries.)
 
-### Quiet-host benchmark (`196692421e`)
+### Quiet-host benchmark (`196692421e`, Blood `v0.0.20`)
 
 On an Apple M5 Max (18 cores, 64 GiB RAM, macOS 27.2.1), 15 ABBA rounds (30 samples/tool,
 3 warmups), `bpandoc-release` (`196692421e`, 19.57 MB) vs Pandoc 3.15 (204.99 MB):
@@ -1793,11 +1796,13 @@ where Pandoc exits 47 without `pdflatex`), **10.53–27.20 MiB** peak RSS vs Pan
 **121.94–157.27 MiB**, byte-deterministic outputs (including DOCX/EPUB3/PDF). Offline Rust
 crates: `md2docx 0.1.0` essentially tied on 51 KB MD→DOCX (`7.519 ms` vs `7.598 ms`, 1.01×);
 `pulldown-cmark 0.13.5` (CommonMark-only, no Pandoc extensions/heading IDs/highlighting)
-1.36×–5.81× faster (`2.33–4.20 ms` vs `3.18–24.42 ms`). Synthetic fidelity gaps: 5/19
-text/Lua exact plus EPUB3 plain readback identical; differences include Python
-f-string/`__init__` highlighting, standalone HTML `lang`/`xml:lang`, LaTeX `longtable`
+1.36×–5.81× faster (`2.33–4.20 ms` vs `3.18–24.42 ms`). These timings are from the prior
+`196692421e` `v0.0.20` quiet-host benchmark (no new timings were measured for the `v0.0.22`
+release binary). The seven previously observed text/HTML/LaTeX/ConTeXt/citeproc differences:
+Python f-string/`__init__` highlighting, standalone HTML `lang`/`xml:lang`, LaTeX `longtable`
 preamble, ConTeXt heading wrap, HTML→MD fenced div around `sourceCode`, LaTeX→native
-inline-code NBSP, citeproc source-vs-sorted order, and minimal DOCX reference package.
+inline-code NBSP, and citeproc source-vs-sorted order are fixed and verified exact on the
+`v0.0.22` release binary; the minimal DOCX reference package difference remains.
 `fseventsd` ~100% of one core was disclosed host noise.
 
 ### Metadata-file support proof

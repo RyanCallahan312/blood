@@ -346,8 +346,8 @@ Admission rules:
 
 ### Recorded canonical report (v0.0.18 release binary SHA-256 `4f0151087e81e6cc327db63511973fdd67bb774d912035c9be6bb46b53e433dc`, tag `3.15`; report files in session temp `q9-markdown-writer-options-proof/`)
 
-Historical snapshot for the v0.0.18 release binary; the current gate through v0.0.20 at
-`196692421e` is recorded in the controlled-group integrated proof below.
+Historical snapshot for the v0.0.18 release binary; the current v0.0.22 gate is recorded in
+the controlled-group integrated proof below.
 
 Targeted app/package suite (`q9-markdown-writer-options-proof/tests.log`, `--all-reaching` over `apps/bpandoc`,
 `pkg/html`, `pkg/bibtex`, `pkg/docx`, `pkg/epub`, `pkg/pdf`): **1491/1491 passed**. Check and lint
@@ -477,21 +477,22 @@ content rejection; it is not a general untrusted-resource feature. The oracle re
 Pandoc's `--sandbox` flag and each side gets a fresh `HOME`/`TMPDIR`/cwd, but that is a
 tool-level sandbox flag plus harness allowlist, not OS-level isolation.
 
-Current gate at release binary `44effeafb43ac5efdeb4310a28d30bd52505ced7f799665ab6e506c4df12450d`
-(`196692421e`, 19,574,764 bytes): load/check clean, lint 0 errors, 0 warnings (73 advice),
-`tools/kaizen-check --strict` exit 0 (0 hard; existing `std` 50-file breadth warning),
-`--all-reaching` tests **2,264/2,264**; embedded 88-case compat **88/88** (0 mismatches;
-format lists byte-identical to Pandoc 3.15), 19-case include compat **19/19**, 12-case
-include CLI **12/12**, supplemental CLI differential **157/166** (9 mismatches:
-`inventory-help` plus 8 `--list-extensions` cases; format-list cases pass), cli-self
-**166/166**. Original upstream set (native+extended on): **2049 parsed blocks, 1824 eligible,
-225 excluded, 1821 passed / 3 mismatched** (`completion.md#1/#2/#3` only; `1279.md#1` fixed in
-`8a3185a123`; baseline 512 = 512/0, native 512 = 512/0, extended 800 = 797/3;
-`non_exact_pass=0`). Controlled group on: **2049 parsed blocks, 1985 eligible, 64 excluded,
-1982 passed / 3 mismatched** (same three mismatch IDs; original 1824 rows unchanged 1821/3,
-161 controlled cases all pass 161/161; `non_exact_pass=0`). All 800/800 extended rows are
-`known=supported` (`reader=0`, `writer=0`, `option=0`, `reader+writer=0`; classifier labels
-refreshed in item 165). Residual excluded categories (64): 27
+Current gate at release binary `79ec733a2fc54c8b37bc07ef2399c6d05ea026d4c4d4e75dde7758157cf5d4fd`
+(Blood `v0.0.22`, 19,723,404 bytes): load/check clean, lint 0 errors, 0 warnings (77 advice),
+`tools/kaizen-check --strict` exit 0 (0 hard; existing `std` 52-file breadth warning),
+`--all-reaching` tests **2,274/2,274**, skill-drift tests **23/23**, and 8/8 synthetic checks
+on the release binary verifying the seven fixed text/HTML/LaTeX/ConTeXt/citeproc fidelity diffs;
+embedded 88-case compat **88/88** (0 mismatches; format lists byte-identical to Pandoc 3.15),
+19-case include compat **19/19**, 12-case include CLI **12/12**, supplemental CLI differential
+**157/166** (9 mismatches: `inventory-help` plus 8 `--list-extensions` cases; format-list
+cases pass), cli-self **166/166**. Original upstream set (native+extended on): **2049 parsed
+blocks, 1824 eligible, 225 excluded, 1821 passed / 3 mismatched** (`completion.md#1/#2/#3`
+only; baseline 512 = 512/0, native 512 = 512/0, extended 800 = 797/3; `non_exact_pass=0`).
+Controlled group on: **2049 parsed blocks, 1985 eligible, 64 excluded, 1982 passed / 3
+mismatched** (same three mismatch IDs; original 1824 rows unchanged 1821/3, 161 controlled
+cases all pass 161/161; `non_exact_pass=0`). All 800/800 extended rows are `known=supported`
+(`reader=0`, `writer=0`, `option=0`, `reader+writer=0`; classifier labels refreshed in item
+165). Timings above remain from the prior `196692421e` `v0.0.20` quiet-host benchmark. Residual excluded categories (64): 27
 shell-operator, 15 file-include-directive, 9 defaults/data-dir, 8 embed-resources, 1 missing
 metadata-file, 1 `-H`+defaults, 1 missing file argument, and 2 unsafe `../` resource-content
 cases (`3752.md#2/#3`). URLs in citeproc/markdown fixtures are data and never fetched.

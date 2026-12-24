@@ -69,8 +69,14 @@ test "bash really completes a subcommand's own flags after its word" {
 test "bash value hints complete words, directories and files" {
     let sh: str = cli.complete(demo(), cli.Shell.Bash)
     assert sh.contains("'--depth'|'-d')\n            COMPREPLY=()\n            for cand in '1' '2' 'all'; do\n")
-    assert sh.contains("'--out'|'-o')\n            while IFS= read -r cand; do COMPREPLY+=( \"$$cand\" ); done < <(compgen -d -- \"$$cur\")\n            return 0\n            ;;\n")
-    assert sh.contains("'--name')\n            while IFS= read -r cand; do COMPREPLY+=( \"$$cand\" ); done < <(compgen -f -- \"$$cur\")\n            return 0\n            ;;\n")
+    let want_out = "'--out'|'-o')\n            while IFS= read -r cand; do "
+    want_out.push("COMPREPLY+=( \"$$cand\" ); done < <(compgen -d -- \"$$cur\")\n")
+    want_out.push("            opt_done=1\n            ;;\n")
+    assert sh.contains(want_out)
+    let want_name = "'--name')\n            while IFS= read -r cand; do "
+    want_name.push("COMPREPLY+=( \"$$cand\" ); done < <(compgen -f -- \"$$cur\")\n")
+    want_name.push("            opt_done=1\n            ;;\n")
+    assert sh.contains(want_name)
     assert !sh.contains("compgen -W")
 }
 
@@ -84,8 +90,8 @@ test "bash completion never needs mapfile, which macOS bash 3.2 lacks" {
 }
 
 test "a complete: none option keeps bash's file fallback off the program" {
-    // `--out=<TAB>` never reaches the option's own `case "$prev"` arm, so `-o default` would
-    // complete the value with file names the spec explicitly ruled out.
+    // Bash's `-o default` falls back to file names whenever the function leaves `COMPREPLY`
+    // empty (including `--out <TAB>` and `--out=<TAB>`), so a `none` hint disables it.
     let s: cli.Spec = cli.root("app", "")
     let _ = cli.arg(
         mut s,
@@ -95,7 +101,8 @@ test "a complete: none option keeps bash's file fallback off the program" {
         cli.Attrs { role: cli.ArgRole.Option { long: "out" }, help: "Where.", complete: "none" },
     )
     let sh: str = cli.complete(s, cli.Shell.Bash)
-    assert sh.contains("'--out')\n            COMPREPLY=()\n            return 0\n            ;;\n")
+    let want = "'--out')\n            COMPREPLY=()\n            opt_done=1\n            ;;\n"
+    assert sh.contains(want)
     assert sh.contains("complete -F _app_complete 'app'\n")
     assert !sh.contains("-o default")
 }
@@ -892,7 +899,8 @@ test "partially shadowed parent option drops shadowed spelling in bash skip and 
     let _ = cli.sub(mut s, sub, "leaf", "Leaf.")
     let b: str = cli.complete(s, cli.Shell.Bash)
     // Root still skips both `--depth` and `-d`, while `sub` skips only unshadowed `-d`.
-    assert b.contains("'--depth'|'-d') skip=1;")
+    assert b.contains("'--depth') skip=1;")
+    assert b.contains("'-d') skip=1;")
     assert b.contains("'sub')\n                case \"$$w\" in\n                '-d') skip=1;")
     if std.os.target_os() != 2u8 {
         assert have("bash")
@@ -1307,4 +1315,173 @@ test "default_child negatable flags emit owned --no- forms and respect parent op
         assert bash_reply(b, ["app", "--no-"]).contains("--no-breakdown")
         assert bash_reply(b, ["app", "--no-details", ""]).contains("keep")
     }
+}
+
+/// Like `bash_reply`, also setting `COMP_LINE` and `COMP_POINT` (as interactive bash does).
+priv fn bash_reply_line(script: str, words: Vec<str>, comp_line: str) -> str {
+    let driver = script.clone()
+    driver.push("COMP_WORDS=(")
+    for i in 0..words.len() {
+        if i > 0 { driver.push(" ") }
+        driver.push(sq(words[i].clone()))
+    }
+    driver.push(")\n")
+    driver.push("COMP_CWORD=$$(( $${#COMP_WORDS[@]} - 1 ))\n")
+    driver.push("COMP_LINE=${sq(comp_line)}\n")
+    driver.push("COMP_POINT=$${#COMP_LINE}\n")
+    driver.push("line=$$(complete -p app)\n")
+    driver.push("fn=$${line#*-F }\n")
+    driver.push("fn=$${fn%% *}\n")
+    driver.push("\"$$fn\"\n")
+    driver.push("printf '%s\\n' \"$${COMPREPLY[@]}\"\n")
+    match run_file(driver, "bash", "run.sh") {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn inline_eq_spec() -> cli.Spec {
+    let s = cli.root("app", "")
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "mode", .One, cli.Attrs {
+        role: .Option { short: "m", long: "mode", aliases: ["format", "--exact"] },
+        choices: ["fast", "serve", "slow"],
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "verify", .One, cli.Attrs {
+        role: .Option { long: "verify" },
+        opts: cli.ArgOptions { default_missing: "all" },
+        choices: ["all", "fast", "none"],
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "pair", .One, cli.Attrs {
+        role: .Option { long: "pair", arity: 2 },
+        choices: ["one", "two"],
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "target", .One, cli.Attrs {
+        role: .Positional { value_name: "TARGET" },
+        choices: ["alpha", "beta"],
+    })
+    let _ = cli.arg(mut s, cli.ROOT_CMD, "zone", .One, cli.Attrs {
+        role: .Positional { value_name: "ZONE" },
+        choices: ["east", "west"],
+    })
+    let _ = cli.sub(mut s, cli.ROOT_CMD, "serve", "Serve.")
+    s
+}
+
+test "bash completes inline --opt=value for bash 3.2 and bash 4+ word splitting" {
+    if std.os.target_os() == 2 { return }
+    assert have("bash")
+    let sh = cli.complete(inline_eq_spec(), .Bash)
+    assert syntax_ok(sh, "bash", "-n")
+
+    // Bash 3.2 keeps --mode=value as a single word.
+    let b3_all = bash_reply(sh, ["app", "--mode="])
+    assert b3_all.contains("fast")
+    assert b3_all.contains("serve")
+    assert b3_all.contains("slow")
+    assert bash_reply(sh, ["app", "--mode=f"]) == "fast\n"
+    assert bash_reply(sh, ["app", "--format=s"]).contains("slow")
+    let b3_after = bash_reply(sh, ["app", "--mode=fast", ""])
+    assert b3_after.contains("alpha")
+    assert b3_after.contains("--mode")
+    assert !b3_after.contains("east")
+    let b3_sub = bash_reply(sh, ["app", "--mode=serve", ""])
+    assert b3_sub.contains("alpha")
+    assert b3_sub.contains("serve")
+    assert bash_reply(sh, ["app", "--pair=one", ""]).contains("two")
+    assert bash_reply(sh, ["app", "--verify=f"]) == "fast\n"
+    assert bash_reply(sh, ["app", "--unknown=f"]) == "\n"
+    assert bash_reply(sh, ["app", "--exact=f"]) == "\n"
+    assert bash_reply(sh, ["app", "--", "--mode=f"]) == "\n"
+
+    // Bash 4+ splits COMP_WORDS on '=' with COMP_LINE set.
+    let b4_eq = bash_reply_line(sh, ["app", "--mode", "="], "app --mode=")
+    assert b4_eq.contains("fast")
+    assert b4_eq.contains("slow")
+    let b4_pre = bash_reply_line(sh, ["app", "--mode", "=", "f"], "app --mode=f")
+    assert b4_pre == "fast\n"
+    let b4_after = bash_reply_line(sh, ["app", "--mode", "=", "fast", ""], "app --mode=fast ")
+    assert b4_after.contains("alpha")
+    assert b4_after.contains("--mode")
+    assert !b4_after.contains("east")
+    let b4_pos2 = bash_reply_line(
+        sh, ["app", "--mode", "=", "fast", "alpha", ""], "app --mode=fast alpha ",
+    )
+    assert b4_pos2.contains("east")
+    assert !b4_pos2.contains("alpha")
+    let b4_sub = bash_reply_line(sh, ["app", "--mode", "=", "serve", ""], "app --mode=serve ")
+    assert b4_sub.contains("alpha")
+    assert !b4_sub.contains("east")
+    let b4_empty = bash_reply_line(sh, ["app", "--mode", "=", ""], "app --mode= ")
+    assert b4_empty.contains("alpha")
+    let b4_lit_eq = bash_reply_line(sh, ["app", "--mode", "=", ""], "app --mode = ")
+    assert b4_lit_eq.contains("alpha")
+    let b4_multi = bash_reply_line(
+        sh, ["app", "--mode", "=", "a", "=", "b", ""], "app --mode=a=b ",
+    )
+    assert b4_multi.contains("alpha")
+    assert !b4_multi.contains("east")
+    let b4_pair = bash_reply_line(sh, ["app", "--pair", "=", "one", ""], "app --pair=one ")
+    assert b4_pair.contains("two")
+    let b4_vbare = bash_reply_line(sh, ["app", "--verify", ""], "app --verify ")
+    assert b4_vbare.contains("alpha")
+    let b4_veq = bash_reply_line(sh, ["app", "--verify", "="], "app --verify=")
+    assert b4_veq.contains("fast")
+    let b4_vpre = bash_reply_line(sh, ["app", "--verify", "=", "f"], "app --verify=f")
+    assert b4_vpre == "fast\n"
+    let b4_vaft = bash_reply_line(sh, ["app", "--verify", "=", "fast", ""], "app --verify=fast ")
+    assert b4_vaft.contains("alpha")
+    assert !b4_vaft.contains("east")
+    let b4_unk = bash_reply_line(sh, ["app", "--unknown", "=", "f"], "app --unknown=f")
+    assert b4_unk == "\n"
+
+    // Synthetic split COMP_WORDS without COMP_LINE.
+    assert bash_reply(sh, ["app", "--mode", "="]).contains("fast")
+    assert bash_reply(sh, ["app", "--mode", "=", ""]).contains("fast")
+    assert bash_reply(sh, ["app", "--mode", "=", "f"]) == "fast\n"
+    let syn = bash_reply(sh, ["app", "--mode", "=", "fast", ""])
+    assert syn.contains("alpha")
+    assert !syn.contains("east")
+
+    // Joined non-'=' / non-inline-capable tokens, empty-rem, post-'--', and COMP_WORDBREAKS.
+    assert bash_reply_line(sh, ["app", "--exact", "=", "f"], "app --exact=f") == "\n"
+    let b4_ex = bash_reply_line(sh, ["app", "--exact", "=", "fast", ""], "app --exact=fast ")
+    assert b4_ex.contains("alpha")
+    assert !b4_ex.contains("fast")
+    assert bash_reply_line(sh, ["app", "--exact", "="], "app --exact=") == "\n"
+    assert bash_reply_line(sh, ["app", "-m", "=", "f"], "app -m=f") == "\n"
+    let b4_sh = bash_reply_line(sh, ["app", "-m", "=", "fast", ""], "app -m=fast ")
+    assert b4_sh.contains("alpha")
+    assert !b4_sh.contains("fast")
+    assert bash_reply_line(sh, ["app", "--mode", ":", "f"], "app --mode:f") == "\n"
+    assert bash_reply_line(sh, ["app", "--mode", ":"], "app --mode:") == "\n"
+    let b4_col = bash_reply_line(sh, ["app", "--mode", ":", "foo", ""], "app --mode:foo ")
+    assert b4_col.contains("alpha")
+    assert !b4_col.contains("fast")
+    assert bash_reply_line(
+        sh, ["app", "--verify", ":", "foo", "="], "app --verify:foo=",
+    ) == "\n"
+    assert bash_reply_line(sh, ["app", "--unknown", "="], "app --unknown=") == "\n"
+    assert bash_reply_line(sh, ["app", "--", "--mode", "=", "e"], "app -- --mode=e") == "\n"
+    assert bash_reply_line(sh, ["app", "--", "a", "=", "e"], "app -- a=e") == "\n"
+    let b4_emp_pos = bash_reply_line(
+        sh, ["app", "--mode", "=", "alpha", ""], "app --mode= alpha ",
+    )
+    assert b4_emp_pos.contains("east")
+    assert !b4_emp_pos.contains("alpha")
+    let b4_vlit = bash_reply_line(sh, ["app", "--verify", "=", ""], "app --verify = ")
+    assert b4_vlit.contains("east")
+    let b4_erem = bash_reply_line(sh, ["app", "--mode", "=", ""], "app --mode=")
+    assert b4_erem.contains("fast")
+    assert bash_reply_line(sh, ["app", "--mode", "=", "x", "=", "f"], "app --mode=x=f") == "\n"
+    assert bash_reply_line(sh, ["app", "--mode", "=", "x", ":", "f"], "app --mode=x:f") == "\n"
+    assert bash_reply_line(sh, ["app", "--mode", "=", "x", "="], "app --mode=x=") == "\n"
+    assert bash_reply_line(sh, ["app", "--pair", "a", "=", "b"], "app --pair a=b") == "\n"
+    let b4_peq = bash_reply_line(sh, ["app", "--pair", "a", "=", "b", ""], "app --pair a=b ")
+    assert b4_peq.contains("two")
+
+    let wb_drv = sh.clone()
+    wb_drv.push("COMP_WORDBREAKS=' '\n")
+    wb_drv.push("COMP_WORDS=('app' '--mode=f')\nCOMP_CWORD=1\n_app_complete\n")
+    wb_drv.push("printf '%s\\n' \"$${COMPREPLY[@]}\"\n")
+    assert (run_file(wb_drv, "bash", "wb.sh") ?? "") == "--mode=fast\n"
 }

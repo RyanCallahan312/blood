@@ -1403,6 +1403,14 @@ test "RowsEnvBuilder preserves ordering, dedup, cycles, own overlap, missing slo
     assert !hash_env.defs[0].eq(none_hash) && !hash_env.defs[1].eq(none_hash) && !hash_env.defs[2].eq(none_hash) && !hash_env.defs[3].eq(none_hash)
 }
 
+priv fn assert_closed_bundle_exact(got: ClosedBundle, want: ClosedBundle) {
+    cdl_assert_bundle_eq(got, want)
+    assert got.native_roots == want.native_roots
+    for i in 0..got.units.len() {
+        assert got.units[i].unit.inst_digest == want.units[i].unit.inst_digest
+    }
+}
+
 test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects mismatches" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
@@ -1442,23 +1450,33 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
             assert cs.reader.links.is_empty()
             assert cs.closed_full.contains(root)
 
-            // Reference close on a fresh session matches `closed_with_link`, and a fresh session
-            // that has not called `selected_link` rejects `link` before populating `r.links`.
-            let cs_ref = real_check(src, req)?
+            // Cold reference bypasses both the selection index and `close-cache` disk snapshots,
+            // and rejects `link` before `selected_link` populates `r.members`.
+            let cs_ref = cold_at_tip(req)?
             defer cs_ref.close()
-            assert cs_ref.reader.members.is_empty()
+            assert cs_ref.reader.cache.mode is .Cold && cs_ref.reader.members.is_empty()
             assert (try cs_ref.closed_with_link(root, link)) is .Err(.Invalid)
             assert cs_ref.reader.links.is_empty()
             let want = cs_ref.closed(root)?
-            cdl_assert_bundle_eq(got, want)
+            assert_closed_bundle_exact(got, want)
 
-            // Memoized second call succeeds and still matches `want`.
             let cached = cs.closed_with_link(root, link)?
-            cdl_assert_bundle_eq(cached, want)
+            assert_closed_bundle_exact(cached, want)
 
-            // Mismatches fail `.Invalid` even when `closed_full` already holds `root`.
             let other_root = member_product(other_id, .Link)
             assert (try cs.closed_with_link(other_root, link)) is .Err(.Invalid)
+
+            // Insert a `.Group` root into `selected` so rejection comes from the `.Member` guard
+            // rather than `selected_root`.
+            let group_root = blood_core.Product {
+                subject: .Group(blood_core.digest("test.closed-with-link", b"group")),
+                phase: .Link,
+            }
+            let _ = cs.selected.insert(group_root)
+            assert (try cs.closed_with_link(group_root, link)) is .Err(.Invalid)
+            let _ = cs.selected.remove(group_root)
+
+            // Malformed inputs on `root` fail `.Invalid` even with `closed_full` populated.
 
             let bad_entry = LinkInputs {
                 request: LinkRequest {
@@ -1509,7 +1527,6 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
             assert (try cs.closed_with_link(root, link)) is .Err(.Invalid)
             cs.reader.scope = saved_scope
 
-            // Released session fails `.Unavailable`.
             cs.release_for_emit()
             assert (try cs.closed_with_link(root, link)) is .Err(.Unavailable)
         }

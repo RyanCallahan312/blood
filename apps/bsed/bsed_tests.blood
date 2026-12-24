@@ -1762,6 +1762,43 @@ test "backreferences end after one digit and reject step-budget exhaustion" {
     }
 }
 
+test "back-reference patterns take the longest match at the leftmost start" {
+    let bre = CliConfig {}
+    let ere = CliConfig { dialect: .Ere }
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        assert_sed(r"s/\(bb\{0,1\}\)\1\{1,\}/X/", "bbbbb\n", "X\n", bre)?
+        assert_sed(r"s/\(bb\{0,1\}\)\1\{1,\}/[&|\1]/", "bbbbb\n", "[bbbbb|b]\n", bre)?
+        assert_sed(r"s/(foo|foofoo)(bar)?\1?/[&]/", "foofoobar\n", "[foofoobar]\n", ere)?
+        assert_sed(
+            r"s/(foo|foofoo)(bar)?\1?/[&|\1|\2]/",
+            "foofoobar\n",
+            "[foofoobar|foofoo|bar]\n",
+            ere,
+        )?
+        assert_sed(r"s/(bb?)\1+/[&|\1]/g", "bbbbb x bbbbb\n", "[bbbbb|b] x [bbbbb|b]\n", ere)?
+        assert_sed(r"s/(bb?)\1+/[&|\1]/I", "bBbBb\n", "[bBbBb|b]\n", ere)?
+        assert_sed(r"s/(a|ab)\1/[&|\1]/I", "abAB\n", "[abAB|ab]\n", ere)?
+        assert_sed(r"s/(a|aa)\1\B/[&|\1]/", "aaaa\n", "[aa|a]aa\n", ere)?
+        assert_sed(r"s/(a|aa)\1\B/[&|\1]/", "aaaaa\n", "[aaaa|aa]a\n", ere)?
+        assert_sed(r"s/(a|ab)\1\b/[&|\1]/", "aab\n", "aab\n", ere)?
+        assert_sed(r"s/(a|ab)\1\>/[&|\1]/", "aab\n", "aab\n", ere)?
+        assert_sed(r"s/(a|ab)\1\>/[&|\1]/", "abab\n", "[abab|ab]\n", ere)?
+        assert_sed(r"s/(b|bb)\1+/[&|\1]/", "xbb ybbbbb\n", "x[bb|b] ybbbbb\n", ere)?
+        assert_sed(r"s/(|a)\1/[&|\1]/g", "baa\n", "[|]b[aa|a]\n", ere)?
+        assert_sed(r"N;s/(a|aa)\1$/[&|\1]/M", "aa\naaaa\n", "[aa|a]\naaaa\n", ere)?
+        assert_sed(r"s/(a)\1|(a|aa)\2$/[&|\1|\2]/", "aaaa\n", "[aaaa||aa]\n", ere)?
+        assert_sed(r"s/(a|aa)\1(a*)/[&|\1|\2]/", "aaaaa\n", "[aaaaa|a|aaa]\n", ere)?
+        assert_sed(r"/(bb?)\1+/s//X/", "bbbbb\n", "X\n", ere)?
+        let quiet_ere = CliConfig { quiet: true, dialect: .Ere }
+        assert_sed(
+            r"/(a|a)*\1?/p",
+            "aaaaaaaaaaaaaaaaaaaaaaaax\n",
+            "aaaaaaaaaaaaaaaaaaaaaaaax\n",
+            quiet_ere,
+        )?
+    }
+}
+
 test "substitution handles flags, captures, case escapes, zero-length matches, and word boundaries" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         assert_sed_mode_cases(SUBST_CASES)?

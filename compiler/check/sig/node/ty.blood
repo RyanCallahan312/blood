@@ -125,21 +125,211 @@ pub fn sn_placed(node: blood.TyNode) -> bool {
     !(node is blood.TyNode.View || node is blood.TyNode.Mut || node is blood.TyNode.Fn || node is blood.TyNode.Closure || node is blood.TyNode.Never || node is blood.TyNode.Infer)
 }
 
-@derive(Copy)
-priv enum PlacePolicy { UniquePlaced, RtBindElem }
-
 priv const SN_PLACE_DEPTH: u64 = 64
 
+priv struct UsedParamComponent {
+    priv rows: Vec<u32>
+    priv index: Map<u32, u64>
+    priv bad: Vec<bool>
+}
+
+priv fn push_sig_node_roots(node: blood.SigNode, mut work: Vec<blood.TyId>) -> bool {
+    match node {
+        .Struct { fields, .. } => {
+            for f in fields { work.push(f.ty) }
+            true
+        }
+        .Enum { variants, .. } => {
+            for v in variants {
+                for f in v.fields { work.push(f.ty) }
+            }
+            true
+        }
+        .Refined { base, .. } => {
+            work.push(base)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn place_collect_rows(deps: blood.Sigs, start_row: u32, used_cache: Map<u32, Option<Vec<bool>>>) -> UsedParamComponent {
+    let rows: Vec<u32> = [start_row]
+    let index: Map<u32, u64> = Map.new()
+    index.insert(start_row, 0)
+    let bad: Vec<bool> = [false]
+    let ci: u64 = 0
+    while ci < rows.len() {
+        let r = rows[ci]
+        let ri = r.to_u64()
+        if ri >= deps.sig_count() || r == std.u32.MAX || deps.shell(ri) is .Some {
+            bad[ci] = true
+            ci += 1
+            continue
+        }
+        let sig = deps.sig_view(ri)
+        let work: Vec<blood.TyId> = []
+        if !push_sig_node_roots(sig.node, mut work) {
+            bad[ci] = true
+            ci += 1
+            continue
+        }
+        let seen_ty: Set<u64> = Set.new()
+        let wi: u64 = 0
+        while wi < work.len() {
+            let ti = blood.Ordinal.index(work[wi])
+            wi += 1
+            if ti >= sig.types.nodes.len() { bad[ci] = true; continue }
+            if !seen_ty.insert(ti) { continue }
+            match sig.types.nodes[ti] {
+                .Param { index: pi } => if pi.to_u64() >= sig.generics.len() { bad[ci] = true }
+                .Infer | .Variant => bad[ci] = true
+                .Unit | .Bool | .Str | .Int | .Float | .Never => ()
+                .View { elem } | .Mut { elem } | .Slice { elem } | .Buf { elem } | .Array { elem, .. } => work.push(elem)
+                .Simd { lane, .. } => work.push(lane)
+                .Tuple { items } => for x in items { work.push(x) }
+                .Fn { params, ret } | .Closure { params, ret, .. } => {
+                    for p in params { work.push(p.ty) }
+                    work.push(ret)
+                }
+                .Named { slot, args } => {
+                    for a in args { work.push(a) }
+                    if args.len() > 0 {
+                        match blood.sig_walk(deps, r, slot, 0) {
+                            .Some(target) if target.to_u64() < deps.sig_count() && target != std.u32.MAX && deps.sig_view(target.to_u64()).generics.len() == args.len() => {
+                                if !used_cache.contains(target) && !index.contains(target) {
+                                    let nk = rows.len()
+                                    rows.push(target)
+                                    index.insert(target, nk)
+                                    bad.push(false)
+                                }
+                            }
+                            _ => bad[ci] = true
+                        }
+                    }
+                }
+            }
+        }
+        ci += 1
+    }
+    UsedParamComponent { rows, index, bad }
+}
+
+priv fn push_used_named_args(args: Vec<blood.TyId>, mask_opt: Option<Vec<bool>>, mut work: Vec<blood.TyId>) {
+    match mask_opt {
+        .Some(inner) => for ai in 0..args.len() { if ai >= inner.len() || inner[ai] { work.push(args[ai]) } }
+        .None => for a in args { work.push(a) }
+    }
+}
+
+/// Computes the monotone least-fixed-point mask of non-phantom generic parameters for `start_row`
+/// and every generic nominal reachable from it. Returns `.None` strictly for invalid, malformed,
+/// non-data, or stripped cached shell rows (never for valid recursive cycles), so callers treat
+/// every argument of an opaque callee as used while leaving pure-phantom cycles unchecked.
+priv fn place_row_used_params(deps: blood.Sigs, start_row: u32, mut used_cache: Map<u32, Option<Vec<bool>>>) -> Option<Vec<bool>> {
+    if used_cache.get_cloned(start_row) is .Some(ans) { return ans }
+    let sri = start_row.to_u64()
+    if sri >= deps.sig_count() || start_row == std.u32.MAX { return .None }
+    let start_sig = deps.sig_view(sri)
+    if start_sig.generics.len() == 0 {
+        if deps.shell(sri) is .Some || !blood.sig_is_data(start_sig.node) {
+            used_cache.insert(start_row, .None)
+            return .None
+        }
+        let empty: Vec<bool> = []
+        used_cache.insert(start_row, .Some(empty))
+        return .Some([])
+    }
+    let comp = place_collect_rows(deps, start_row, used_cache)
+    let masks: Vec<Option<Vec<bool>>> = []
+    for k in 0..comp.rows.len() {
+        if comp.bad[k] {
+            masks.push(.None)
+        } else {
+            let ngen = deps.sig_view(comp.rows[k].to_u64()).generics.len()
+            masks.push(.Some(Vec.filled(ngen, false)))
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..comp.rows.len() {
+            let .Some(cur) = masks[k].clone() else { continue }
+            let r = comp.rows[k]
+            let sig = deps.sig_view(r.to_u64())
+            let work: Vec<blood.TyId> = []
+            let _ = push_sig_node_roots(sig.node, mut work)
+            let seen_ty: Set<u64> = Set.new()
+            let wi: u64 = 0
+            while wi < work.len() {
+                let ti = blood.Ordinal.index(work[wi])
+                wi += 1
+                if !seen_ty.insert(ti) { continue }
+                match sig.types.nodes[ti] {
+                    .Param { index: pi } => {
+                        let pu = pi.to_u64()
+                        if !cur[pu] { cur[pu] = true; changed = true }
+                    }
+                    .View { elem } | .Mut { elem } | .Slice { elem } | .Buf { elem } | .Array { elem, .. } => work.push(elem)
+                    .Simd { lane, .. } => work.push(lane)
+                    .Tuple { items } => for x in items { work.push(x) }
+                    .Fn { params, ret } | .Closure { params, ret, .. } => {
+                        for p in params { work.push(p.ty) }
+                        work.push(ret)
+                    }
+                    .Named { slot, args } => if args.len() > 0 {
+                        if blood.sig_walk(deps, r, slot, 0) is .Some(target) {
+                            if comp.index.lookup(target) is .Some(tk) {
+                                push_used_named_args(args, masks[tk], mut work)
+                            } else if used_cache.get_view(target) is .Some(cached) {
+                                push_used_named_args(args, cached, mut work)
+                            } else {
+                                for a in args { work.push(a) }
+                            }
+                        } else {
+                            for a in args { work.push(a) }
+                        }
+                    }
+                    .Unit | .Bool | .Str | .Int | .Float | .Never | .Infer | .Variant => ()
+                }
+            }
+            masks[k] = .Some(move cur)
+        }
+    }
+    for k in 0..comp.rows.len() {
+        used_cache.insert(comp.rows[k], masks[k].clone())
+    }
+    used_cache.get_cloned(start_row) ?? .None
+}
+
+@derive(Copy)
+priv enum PlacePolicy {
+    Unique
+    RtBindElem { elem_generics: u64 }
+}
+
+/// Cycle-memoization state for `place_at`. `used_cache` stays empty (zero allocations) under
+/// `PlacePolicy.RtBindElem` and memoizes `place_row_used_params` under `PlacePolicy.Unique`.
+priv struct PlaceWalk {
+    priv policy: PlacePolicy
+    priv visited: Set<u32> = Set.new()
+    priv memo: Map<u64, u32> = Map.new()
+    priv used_cache: Map<u32, Option<Vec<bool>>> = Map.new()
+}
+
+priv fn place_walk_ok(mut w: PlaceWalk, deps: blood.Sigs, types: blood.Types, ty: blood.TyId) -> bool {
+    let low: u32 = 1
+    place_at(mut w, deps, types, .None, ty, 0, 1, mut low)
+}
+
 /// Whether a cell may lend `ty` `mut` in place: `sn_placed`, and never a linear nominal or a
-/// composite (`Tuple`, `Array`, `Slice`, `Buf`, `Named.args`, `Struct` fields, `Enum` variant
-/// payloads, or `Refined` base) holding one or a non-placed type, which a second slice over the
-/// same cell would duplicate. A type parameter's `linear` is its header's, which
+/// composite (`Tuple`, `Array`, `Slice`, `Buf`, non-phantom `Named.args`, `Struct` fields, `Enum`
+/// variant payloads, or `Refined` base) holding one or a non-placed type, which a second slice over
+/// the same cell would duplicate. A type parameter's `linear` is its header's, which
 /// `sn_intrinsic_types` reads.
 pub fn sn_unique_placed(deps: blood.Sigs, types: blood.Types, ty: blood.TyId) -> bool {
-    let visited: Set<u32> = Set.new()
-    let memo: Map<u64, u32> = Map.new()
-    let low: u32 = 1u32
-    sn_place_at(PlacePolicy.UniquePlaced, deps, types, Option.None, 0u64, ty, 0, 1u32, mut low, mut visited, mut memo)
+    let w = PlaceWalk { policy: .Unique }
+    place_walk_ok(mut w, deps, types, ty)
 }
 
 /// Whether `ty` is free of nested `Mut`, `Fn`, `Closure`, `Never`, `Infer`, `Variant`,
@@ -149,136 +339,133 @@ pub fn sn_unique_placed(deps: blood.Sigs, types: blood.Types, ty: blood.TyId) ->
 /// allowed behind `View`/`Slice` because the outer borrow is shared and non-owning; the caller
 /// checks top-level linearity and copyability separately.
 priv fn sn_rt_bind_elem_ok(deps: blood.Sigs, types: blood.Types, elem_generics: u64, ty: blood.TyId) -> bool {
-    let visited: Set<u32> = Set.new()
-    let memo: Map<u64, u32> = Map.new()
-    let low: u32 = 1u32
-    sn_place_at(PlacePolicy.RtBindElem, deps, types, Option.None, elem_generics, ty, 0, 1u32, mut low, mut visited, mut memo)
+    let w = PlaceWalk { policy: .RtBindElem { elem_generics } }
+    place_walk_ok(mut w, deps, types, ty)
 }
 
-/// Shared placement walk for `sn_unique_placed` (`UniquePlaced`) and `sn_rt_bind_elem_ok`
-/// (`RtBindElem`). Both cap depth at `SN_PLACE_DEPTH` and memoize `(owner, type)` results;
-/// `UniquePlaced` allows any root `Param`, permits `Simd` unscanned, rejects `View`, rejects
-/// `linear` structs/enums, and skips the stripped-shell check; `RtBindElem` bounds root `Param` by
-/// `elem_generics`, scans `View`/`Simd`, and rejects `@interior_mut` (including built-in origins)
-/// and stripped shells.
-priv fn sn_place_at(
-    policy: PlacePolicy,
+/// Shared placement walk for `sn_unique_placed` (`Unique`) and `sn_rt_bind_elem_ok`
+/// (`RtBindElem`). Both cap depth at `SN_PLACE_DEPTH` and memoize `(owner, type)` results across
+/// guarded nominal cycles. `Unique` allows any root `Param`, permits `Simd` unscanned, rejects
+/// `View` and `linear` structs/enums, and skips phantom `Named.args` via `place_row_used_params`
+/// (falling back to checking every argument on stripped cached shells and non-data rows).
+/// `RtBindElem` bounds root `Param` by `elem_generics`, scans `View`, `Simd`, and every
+/// `Named.args` entry, and rejects `@interior_mut` (including built-in origins) and stripped shells.
+priv fn place_at(
+    mut w: PlaceWalk,
     deps: blood.Sigs,
     types: blood.Types,
     owner: Option<u32>,
-    elem_generics: u64,
     ty: blood.TyId,
     depth: u64,
     struct_depth: u32,
     mut low: u32,
-    mut visited: Set<u32>,
-    mut memo: Map<u64, u32>,
 ) -> bool {
     let i = blood.Ordinal.index(ty)
-    if i >= types.nodes.len() || depth >= SN_PLACE_DEPTH || i > std.u32.MAX.to_u64() { return false }
+    if i >= types.nodes.len() || depth >= SN_PLACE_DEPTH || i > std.u32.MAX_U64 { return false }
+    let policy = w.policy
     match types.nodes[i] {
-        blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Str | blood.TyNode.Int | blood.TyNode.Float => return true
-        blood.TyNode.Param { index } => return match owner {
-            Option.None => match policy {
-                PlacePolicy.UniquePlaced => true
-                PlacePolicy.RtBindElem => index.to_u64() < elem_generics
+        .Unit | .Bool | .Str | .Int | .Float => return true
+        .Param { index } => return match owner {
+            .None => match policy {
+                .Unique => true
+                .RtBindElem { elem_generics } => index.to_u64() < elem_generics
             }
-            Option.Some(cur) => index.to_u64() < deps.sig_view(cur.to_u64()).generics.len()
+            .Some(cur) => index.to_u64() < deps.sig_view(cur.to_u64()).generics.len()
         }
-        blood.TyNode.Simd => match policy {
-            PlacePolicy.UniquePlaced => return true
-            PlacePolicy.RtBindElem => ()
-        }
-        blood.TyNode.View => match policy {
-            PlacePolicy.UniquePlaced => return false
-            PlacePolicy.RtBindElem => ()
-        }
-        blood.TyNode.Slice | blood.TyNode.Buf | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Named => ()
+        .Simd => if policy is .Unique { return true }
+        .View => if policy is .Unique { return false }
+        .Slice | .Buf | .Array | .Tuple | .Named => ()
         _ => return false
     }
     let owner_key = match owner {
-        Option.None => std.u32.MAX.to_u64()
-        Option.Some(cur) => {
+        .None => std.u32.MAX_U64
+        .Some(cur) => {
             if cur == std.u32.MAX { return false }
             cur.to_u64()
         }
     }
     let key: u64 = (owner_key << 32) | i
-    match memo.get_cloned(key) {
-        Option.Some(0u32) => return true
-        Option.Some(g) => {
+    match w.memo.get_cloned(key) {
+        .Some(0u32) => return true
+        .Some(g) => {
             if g < struct_depth {
                 if g < low { low = g }
                 return true
             }
             return false
         }
-        Option.None => ()
+        .None => ()
     }
-    memo.insert(key, struct_depth)
+    w.memo.insert(key, struct_depth)
     let child_low: u32 = struct_depth
     let ok = match types.nodes[i] {
-        blood.TyNode.View { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem }
-        | blood.TyNode.Array { elem, .. } =>
-            sn_place_at(policy, deps, types, owner, elem_generics, elem, depth + 1, struct_depth, mut child_low, mut visited, mut memo)
-        blood.TyNode.Simd { lane, .. } =>
-            sn_place_at(policy, deps, types, owner, elem_generics, lane, depth + 1, struct_depth, mut child_low, mut visited, mut memo)
-        blood.TyNode.Tuple { items } => for x in items {
-            if !sn_place_at(policy, deps, types, owner, elem_generics, x, depth + 1, struct_depth, mut child_low, mut visited, mut memo) { break false }
+        .View { elem } | .Slice { elem } | .Buf { elem } | .Array { elem, .. } =>
+            place_at(mut w, deps, types, owner, elem, depth + 1, struct_depth, mut child_low)
+        .Simd { lane, .. } =>
+            place_at(mut w, deps, types, owner, lane, depth + 1, struct_depth, mut child_low)
+        .Tuple { items } => for x in items {
+            if !place_at(mut w, deps, types, owner, x, depth + 1, struct_depth, mut child_low) { break false }
         } else { true }
-        blood.TyNode.Named { slot, args } => {
-            let Option.Some(r) = match owner {
-                Option.None => blood.row_at(deps, slot)
-                Option.Some(cur) => blood.sig_walk(deps, cur, slot, 0)
+        .Named { slot, args } => {
+            let .Some(r) = match owner {
+                .None => blood.row_at(deps, slot)
+                .Some(cur) => blood.sig_walk(deps, cur, slot, 0)
             } else { return false }
             let ri = r.to_u64()
             if ri >= deps.sig_count() || r == std.u32.MAX { return false }
             let sig = deps.sig_view(ri)
             if args.len() != sig.generics.len() { return false }
-            // Check every type argument in the caller's table/owner before `visited`, so a
-            // reused generic nominal (e.g. `(Vec<i32>, Vec<Linear>)`) or non-uniform recursion
-            // cannot skip checking a fresh bad argument.
-            let args_ok = for a in args {
-                if !sn_place_at(policy, deps, types, owner, elem_generics, a, depth + 1, struct_depth, mut child_low, mut visited, mut memo) { break false }
-            } else { true }
-            if !args_ok { return false }
+            // Check type arguments in the caller's table/owner before `visited`, so a reused
+            // generic nominal or non-uniform recursion cannot skip a fresh bad argument.
+            if args.len() > 0 {
+                let used: Option<Vec<bool>> = if policy is .Unique {
+                    place_row_used_params(deps, r, mut w.used_cache)
+                } else {
+                    .None
+                }
+                let args_ok = for ai in 0..args.len() {
+                    if used is .Some(mask) && ai < mask.len() && !mask[ai] { continue }
+                    if !place_at(mut w, deps, types, owner, args[ai], depth + 1, struct_depth, mut child_low) { break false }
+                } else { true }
+                if !args_ok { return false }
+            }
             // Stripped shells erase fields/variants and their summary omits `Never`, so fail closed.
-            if policy is PlacePolicy.RtBindElem && deps.shell(ri) is Option.Some { return false }
-            let next_owner = Option.Some(r)
+            if policy is .RtBindElem && deps.shell(ri) is .Some { return false }
+            let next_owner: Option<u32> = .Some(r)
             match sig.node {
-                blood.SigNode.Struct { origin, fields, ownership, interior_mut, .. } => {
+                .Struct { origin, fields, ownership, interior_mut, .. } => {
                     let blocked = match policy {
-                        PlacePolicy.UniquePlaced => ownership.is_linear()
-                        PlacePolicy.RtBindElem => interior_mut || blood.is_interior_mut_origin(origin)
+                        .Unique => ownership.is_linear()
+                        .RtBindElem => interior_mut || blood.is_interior_mut_origin(origin)
                     }
                     if blocked { false }
-                    else if !visited.insert(r) { true }
+                    else if !w.visited.insert(r) { true }
                     else {
-                        let next_sd = struct_depth + 1u32
+                        let next_sd = struct_depth + 1
                         for f in fields {
-                            if !sn_place_at(policy, deps, sig.types, next_owner, elem_generics, f.ty, depth + 1, next_sd, mut child_low, mut visited, mut memo) { break false }
+                            if !place_at(mut w, deps, sig.types, next_owner, f.ty, depth + 1, next_sd, mut child_low) { break false }
                         } else { true }
                     }
                 }
-                blood.SigNode.Enum { origin, variants, ownership, .. } => {
+                .Enum { origin, variants, ownership, .. } => {
                     let blocked = match policy {
-                        PlacePolicy.UniquePlaced => ownership.is_linear()
-                        PlacePolicy.RtBindElem => blood.is_interior_mut_origin(origin)
+                        .Unique => ownership.is_linear()
+                        .RtBindElem => blood.is_interior_mut_origin(origin)
                     }
                     if blocked { false }
-                    else if !visited.insert(r) { true }
+                    else if !w.visited.insert(r) { true }
                     else {
-                        let next_sd = struct_depth + 1u32
+                        let next_sd = struct_depth + 1
                         for v in variants {
                             let v_ok = for f in v.fields {
-                                if !sn_place_at(policy, deps, sig.types, next_owner, elem_generics, f.ty, depth + 1, next_sd, mut child_low, mut visited, mut memo) { break false }
+                                if !place_at(mut w, deps, sig.types, next_owner, f.ty, depth + 1, next_sd, mut child_low) { break false }
                             } else { true }
                             if !v_ok { break false }
                         } else { true }
                     }
                 }
-                blood.SigNode.Refined { base, .. } =>
-                    sn_place_at(policy, deps, sig.types, next_owner, elem_generics, base, depth + 1, struct_depth, mut child_low, mut visited, mut memo)
+                .Refined { base, .. } =>
+                    place_at(mut w, deps, sig.types, next_owner, base, depth + 1, struct_depth, mut child_low)
                 _ => false
             }
         }
@@ -286,12 +473,86 @@ priv fn sn_place_at(
     }
     if !ok { return false }
     if child_low >= struct_depth {
-        memo.insert(key, 0u32)
+        w.memo.insert(key, 0)
     } else {
-        let _ = memo.remove(key)
+        let _ = w.memo.remove(key)
         if child_low < low { low = child_low }
     }
     true
+}
+
+priv fn param_has_marker_bound(deps: blood.Sigs, g: blood.SigGeneric, need: blood.MarkerTrait) -> bool {
+    for b in g.bounds {
+        if b.args.len() != 0 { continue }
+        let .Some(r) = blood.row_at(deps, b.target) else { continue }
+        let ri = r.to_u64()
+        if ri >= deps.sig_count() { continue }
+        if blood.marker_trait_sig(deps.sig_view(ri)) is .Some(m) && m.implies(need) { return true }
+    }
+    false
+}
+
+/// Whether `ty` is a discardable, reference-free, uniquely placed `std.Storable` element type for
+/// `raw_slice_from_parts` / `raw_slice_mut_from_parts`. Every non-phantom generic parameter
+/// reachable in `ty` must be non-linear and bounded by `std.Storable`.
+pub fn storable_elem_ok(deps: blood.Sigs, types: blood.Types, generics: Vec<blood.SigGeneric>, ty: blood.TyId) -> bool {
+    let w = PlaceWalk { policy: .Unique }
+    if !place_walk_ok(mut w, deps, types, ty) { return false }
+    let linear_params: Vec<bool> = [g.linear for g in generics]
+    let non_lin: Vec<bool> = [!g.linear for g in generics]
+    let grants = blood.own.TypeGrants { def_hash: blood.zero_hash(), copy_params: non_lin.clone(), clone_params: non_lin, linear_params }
+    let q = blood.own.TypeQuery.new()
+    let query_ok = try {
+        blood.own.TypeQuery.basic(mut q, grants, types, deps, .Linear, ty)? == 0
+            && blood.own.TypeQuery.basic(mut q, grants, types, deps, .Reference, ty)? == 0
+    } catch { blood.Unsupported { .. } => false }
+    if !query_ok { return false }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<blood.TyId> = [ty]
+    let wi: u64 = 0
+    while wi < work.len() {
+        let k = blood.Ordinal.index(work[wi])
+        wi += 1
+        if k >= types.nodes.len() { return false }
+        if !seen.insert(k) { continue }
+        match types.nodes[k] {
+            .Param { index } => {
+                let pi = index.to_u64()
+                if pi >= generics.len() || generics[pi].linear || !param_has_marker_bound(deps, generics[pi], .Storable) { return false }
+            }
+            .Buf { elem } | .Array { elem, .. } => work.push(elem)
+            .Simd { lane, .. } => work.push(lane)
+            .Tuple { items } => for x in items { work.push(x) }
+            .Named { slot, args } => if args.len() > 0 {
+                let .Some(r) = blood.row_at(deps, slot) else { return false }
+                let used = place_row_used_params(deps, r, mut w.used_cache)
+                push_used_named_args(args, used, mut work)
+            }
+            .Unit | .Bool | .Int | .Float | .Str => ()
+            .View | .Mut | .Slice | .Fn | .Closure | .Never | .Infer | .Variant => return false
+        }
+    }
+    true
+}
+
+/// Whether `ty` is a uniquely placed `std.Copy + std.Storable` value type (no references, owned
+/// strings/buffers, non-`Copy` nominals, `@interior_mut`, or linear parts) for `read_unaligned_at`
+/// / `write_unaligned_at`.
+pub fn copy_storable_ok(deps: blood.Sigs, types: blood.Types, generics: Vec<blood.SigGeneric>, ty: blood.TyId) -> bool {
+    if !sn_unique_placed(deps, types, ty) { return false }
+    let linear_params: Vec<bool> = [g.linear for g in generics]
+    let copy_params: Vec<bool> = [!g.linear && param_has_marker_bound(deps, g, .Copy) && param_has_marker_bound(deps, g, .Storable) for g in generics]
+    let grants = blood.own.TypeGrants { def_hash: blood.zero_hash(), copy_params: copy_params.clone(), clone_params: copy_params, linear_params }
+    let q = blood.own.TypeQuery.new()
+    try {
+        if blood.own.TypeQuery.basic(mut q, grants, types, deps, .Linear, ty)? != 0 { return false }
+        if blood.own.TypeQuery.basic(mut q, grants, types, deps, .InlineCell, ty)? != 0 { return false }
+        if blood.own.TypeQuery.basic(mut q, grants, types, deps, .ImplicitCopy, ty)? != 0 { return false }
+        if blood.own.TypeQuery.basic(mut q, grants, types, deps, .Reference, ty)? != 0 { return false }
+        if blood.own.TypeQuery.basic(mut q, grants, types, deps, .OwnsStr, ty)? != 0 { return false }
+        let has_param = blood.own.TypeQuery.basic(mut q, grants, types, deps, .HasParam, ty)? != 0
+        has_param || blood.own.TypeQuery.basic(mut q, grants, types, deps, .Kind, ty)? == 0
+    } catch { blood.Unsupported { .. } => false }
 }
 
 /// Whether `ty` is a valid value/result type for `@intrinsic("rt_bind_borrow")`: a viewed,

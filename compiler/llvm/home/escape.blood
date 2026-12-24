@@ -454,6 +454,7 @@ priv fn note_rt_slice_ptr_captures(m: BirModule, f: BirFunction, ops: Vec<BirOp>
                     BirOp.BufSlice { place, .. }
                         | BirOp.BufStrView { place, .. }
                         | BirOp.RtSliceFromParts { place, .. }
+                        | .RawSliceFromParts { place, .. }
                         | BirOp.LendPlace { place, .. }
                         | BirOp.AtomicAddr { place, .. } => {
                             let ru = place.root.to_u64()
@@ -494,6 +495,7 @@ priv fn note_rt_slice_ptr_captures(m: BirModule, f: BirFunction, ops: Vec<BirOp>
                 BirOp.BufSlice { place, .. }
                     | BirOp.BufStrView { place, .. }
                     | BirOp.RtSliceFromParts { place, .. }
+                    | .RawSliceFromParts { place, .. }
                     | BirOp.RtBindBorrow { place, .. }
                     | BirOp.LendPlace { place, .. }
                     | BirOp.AtomicAddr { place, .. }

@@ -17,7 +17,7 @@ test "Cfg.validate rejects missing and extra call conventions" {
 
 test "IntrinsicId bind.Pack matches blood.intrinsics.ROWS historical wire bytes 1:1 and rejects invalid inputs without runtime allocation" {
     let n = blood.intrinsics.ROWS.len
-    assert n == 169
+    assert n == 173
     assert blood.intrinsics.from_ordinal(n) is .None
 
     let all_wire: buf<u8> = std.buf.new<u8>()
@@ -44,11 +44,11 @@ test "IntrinsicId bind.Pack matches blood.intrinsics.ROWS historical wire bytes 
         assert got == want
     }
 
-    assert all_wire.len() == 210
+    assert all_wire.len() == 218
     let tb = std.bytes.Bytes.new()
     tb.push_str(transcript)
     let digest = std.hash.blake3_derive_key("b2.test.intrinsic-wire-order.v1", tb.view_of())
-    assert std.enc.hex_32(digest) == "f851acec5eaed1afc913762073a4c0d9c217170702e1863c1938bf0758cd3e94"
+    assert std.enc.hex_32(digest) == "d5730cdb2948c09f649a32280e338a3a43bfce57ccc8d78296ceecc9cfa0a690"
 
     // Zero runtime heap allocations or buffer copies across a full 163-entry stream decode.
     let stream_sl = all_wire.view_of()
@@ -981,7 +981,7 @@ test "staged_intrinsic_kind and staged_intrinsic_borrows share one table and fai
         assert cfg_stage_intrinsic_probe(row, false)?
     }
 
-    let always: Vec<blood.intrinsics.IntrinsicId> = [blood.intrinsics.IntrinsicId.BufSlice, blood.intrinsics.IntrinsicId.RtSliceFromParts, blood.intrinsics.IntrinsicId.RtBindBorrow, blood.intrinsics.IntrinsicId.SliceSplitAtMut]
+    let always: Vec<blood.intrinsics.IntrinsicId> = [blood.intrinsics.IntrinsicId.BufSlice, blood.intrinsics.IntrinsicId.RtSliceFromParts, .RawSliceFromParts, blood.intrinsics.IntrinsicId.RtBindBorrow, blood.intrinsics.IntrinsicId.SliceSplitAtMut]
     for row in always {
         assert staged_intrinsic_kind(row) == Option.Some(StagedIntrinsic.AlwaysBorrows)
         assert staged_intrinsic_borrows(fx.env, fx.g, 0u32, row, arg, u64_ty, plain)

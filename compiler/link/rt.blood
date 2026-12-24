@@ -258,7 +258,8 @@ priv const RT_HOST_NEED_BITS: u64 = rt_host_need_bits()
 /// counters no unit ref names.
 pub fn rt_op_reads_host(op: compiler.BirOp) -> bool {
     match op {
-        compiler.BirOp.PerfCounter { .. } | compiler.BirOp.BufPushWithinCap { .. } => true,
+        compiler.BirOp.PerfCounter { .. } | compiler.BirOp.BufPushWithinCap { .. }
+        | .RawSliceFromParts | .RawSliceMutFromParts | .ReadUnaligned | .WriteUnaligned => true,
         _ => (rt_op_bits(op) & RT_HOST_NEED_BITS) != 0u64,
     }
 }

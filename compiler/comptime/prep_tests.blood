@@ -709,13 +709,23 @@ test "ct_prepare trusts authenticated std.rt.str_with_capacity entry and rejects
     assert ct_runtime_fault(indirect, both) is Option.Some(iw) && iw.contains("indirect call")
 }
 
-test "prep_op_disallowed rejects BufPushWithinCap for trusted runtime and untrusted code" {
+test "prep_op_disallowed rejects BufPushWithinCap and raw slice/unaligned ops for trusted runtime and untrusted code" {
     let m = compiler.empty_module()
     let memo = compiler.abi_memo_at(m, .B64)
     let f = pt_fn(0u32, [], [], 0u32, 0u32)
     let op = compiler.BirOp.BufPushWithinCap { dst: 0u32, enum_hash: 0u32, place: compiler.BirPlace { root: 0u32, projections: [] }, elem: 0u32 }
-    assert prep_op_disallowed(m, memo, f.clone(), op.clone(), false) is Option.Some(why) && why.contains("BufPushWithinCap")
+    assert prep_op_disallowed(m, memo, f, op, false) is .Some(why) && why.contains("BufPushWithinCap")
     assert prep_op_disallowed(m, memo, f, op, true) is Option.Some(_)
+    let raw_ops: Vec<(compiler.BirOp, str)> = [
+        (.RawSliceFromParts { dst: 0, elem_ty: 0, place: compiler.BirPlace { root: 0, projections: [] }, data: 0, len: 0 }, "RawSliceFromParts"),
+        (.RawSliceMutFromParts { dst: 0, elem_ty: 0, data: 0, len: 0 }, "RawSliceMutFromParts"),
+        (.ReadUnaligned { dst: 0, addr: 0 }, "ReadUnaligned"),
+        (.WriteUnaligned { addr: 0, val: 0 }, "WriteUnaligned"),
+    ]
+    for (rop, name) in raw_ops {
+        assert prep_op_disallowed(m, memo, f, rop, false) is .Some(why) && why.contains(name)
+        assert prep_op_disallowed(m, memo, f, rop, true) is .Some(why2) && why2.contains(name)
+    }
 }
 
 test "prep_op_disallowed rejects CpuHas for trusted runtime and untrusted code" {

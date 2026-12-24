@@ -4302,7 +4302,7 @@ static bool raster_emoji_bgra(NSString *str, uint16_t pw, uint16_t ph, uint8_t *
     if (!str || str.length == 0) return false;
     size_t bpr = (size_t)pw * 4u;
     memset(dst, 0, bpr * (size_t)ph);
-    CGFloat pt = (CGFloat)ph * 0.75;
+    CGFloat pt = (CGFloat)ph * 0.92;
     CTFontRef ef = CTFontCreateWithName(CFSTR("AppleColorEmoji"), pt, NULL);
     if (!ef) ef = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
     if (!ef) return false;

@@ -671,7 +671,7 @@ priv fn heap_buf_push_typed(mut h: Heap, v: Val, x: Val, elem: BufElemKind, mut 
         let _ = heap_diff_replay_check(h, id)?
     }
     heap_reserve_with_host(mut clk, f, Spend { host_bytes: host, native_allocs: 1 }, extra)?
-    let items: Vec<Val> = match heap_get(h, id)? { .Buf(items) => items, _ => fail Gap { what: "expected pushable buffer" } }
+    let items = match heap_get(h, id)? { .Buf(items) => items, _ => fail Gap { what: "expected pushable buffer" } }
     heap_note_val(mut h, x)
     items.push(x.clone())
     let n = items.len()

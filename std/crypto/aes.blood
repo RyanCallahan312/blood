@@ -1,7 +1,7 @@
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 /// APIs will change.
 ///
-/// FIPS 197 AES-128 and AES-256 encryption in constant-time bit planes (package-internal core
+/// FIPS 197 AES-128, AES-192 and AES-256 encryption in constant-time bit planes (package-internal core
 /// backing `aes_gcm.blood`).
 ///
 /// Pure Blood, zero heap allocations. Each byte lane holds one bit from eight independent blocks,
@@ -15,10 +15,24 @@ namespace std.crypto;
 
 /// AES-128 key length in bytes (FIPS 197 §5).
 pub const AES128_KEY_LEN: u64 = 16
+/// AES-192 key length in bytes (FIPS 197 §5).
+pub const AES192_KEY_LEN: u64 = 24
 /// AES-256 key length in bytes (FIPS 197 §5).
 pub const AES256_KEY_LEN: u64 = 32
 /// AES block size in bytes (FIPS 197 §5).
 pub const AES_BLOCK_LEN: u64 = 16
+
+/// Whether AES takes a key of `n` bytes.
+@inline(always)
+priv fn aes_key_len_ok(n: u64) -> bool {
+    n == AES128_KEY_LEN || n == AES192_KEY_LEN || n == AES256_KEY_LEN
+}
+
+/// Whether `rounds` belongs to an AES key size, which a wiped key's zero doesn't.
+@inline(always)
+priv fn aes_rounds_ok(rounds: u64) -> bool {
+    rounds == 10 || rounds == 12 || rounds == 14
+}
 
 /// Swap opposite off-diagonal groups of width `n`. Three stages transpose the eight by eight
 /// matrix in every byte lane. Applying the transpose again restores ordinary block order.
@@ -271,17 +285,17 @@ priv fn aes_subword(x: u32) -> u32 {
 }
 
 /// FIPS 197 §5.2 compact round-key schedule in constant-time bit planes via `aes_subword`.
-priv fn aes_expand_rk(key: [u8], mut expanded: [u8; 240]) -> u64 requires key.len == 16 || key.len == 32 {
+priv fn aes_expand_rk(key: [u8], mut expanded: [u8; 240]) -> u64 requires aes_key_len_ok(key.len) {
     let nk: u64 = key.len >> 2
     let rounds: u64 = nk + 6
     for i in 0..key.len { expanded[i] = key[i] }
     let rc: u8 = 1
     for i in nk..4 * (rounds + 1) {
         let word = std.bytes.load_u32_le(expanded, 4 * (i - 1))
-        if (i & (nk - 1)) == 0 {
+        if i % nk == 0 {
             word = aes_subword(word.rotate_right(8)) ^ rc.to_u32()
             rc = (rc << 1) ^ (if rc & 0x80 != 0 { 0x1b } else { 0 })
-        } else if nk == 8 && (i & (nk - 1)) == 4 {
+        } else if nk == 8 && i % nk == 4 {
             word = aes_subword(word)
         }
         let left = std.bytes.load_u32_le(expanded, 4 * (i - nk))
@@ -293,7 +307,7 @@ priv fn aes_expand_rk(key: [u8], mut expanded: [u8; 240]) -> u64 requires key.le
 /// Broadcasts the `rounds + 1` 16-byte round keys of `expanded` into bit-planes across all 16
 /// parallel blocks (`keys`). No S-box work runs here: callers hoist this once per multi-record seal.
 @overflow(wrap)
-priv fn aes_rk_to_planes(expanded: [u8; 240], rounds: u64, mut keys: [u8; 3840]) requires rounds == 10 || rounds == 14 {
+priv fn aes_rk_to_planes(expanded: [u8; 240], rounds: u64, mut keys: [u8; 3840]) requires aes_rounds_ok(rounds) {
     let pair: [u8; 32] = [0; 32]
     let zero = std.simd.u8x32.splat(0)
     let one = std.simd.u8x32.splat(1)
@@ -316,8 +330,8 @@ priv fn aes_rk_to_planes(expanded: [u8; 240], rounds: u64, mut keys: [u8; 3840])
     std.mem.volatile_zero(mut pair)
 }
 
-/// FIPS 197 §5.2. Store the 11 or 15 round keys as planes, repeated across all 16 blocks.
-priv fn aes_expand(key: [u8], mut keys: [u8; 3840]) -> u64 requires key.len == 16 || key.len == 32 {
+/// FIPS 197 §5.2. Store the 11, 13 or 15 round keys as planes, repeated across all 16 blocks.
+priv fn aes_expand(key: [u8], mut keys: [u8; 3840]) -> u64 requires aes_key_len_ok(key.len) {
     let expanded: [u8; 240] = [0; 240]
     let rounds = aes_expand_rk(key, mut expanded)
     aes_rk_to_planes(expanded, rounds, mut keys)
@@ -332,7 +346,7 @@ priv fn aes_add_key(mut q: [simd<u8, 32>; 8], keys: [u8; 3840], r: u64) {
 }
 
 /// Encrypt sixteen consecutive blocks in place (FIPS 197 §5.1).
-priv fn aes_encrypt(keys: [u8; 3840], rounds: u64, mut batch: [u8; 256]) requires rounds == 10 || rounds == 14 {
+priv fn aes_encrypt(keys: [u8; 3840], rounds: u64, mut batch: [u8; 256]) requires aes_rounds_ok(rounds) {
     let q: [simd<u8, 32>; 8] = [
         std.simd.u8x32.load(batch, 0),
         std.simd.u8x32.load(batch, 32),

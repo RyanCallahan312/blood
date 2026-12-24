@@ -33,7 +33,7 @@ pub enum AeadOpenError {
 pub enum AeadError {
     /// Authentication tag mismatch, truncated input (`sealed.len < AEAD_TAG_LEN`), or a wiped key.
     BadTag,
-    /// Key length is not accepted by the algorithm (for example, AES-GCM requires 16 or 32 bytes).
+    /// Key length is not accepted by the algorithm (for example, AES-GCM requires 16, 24 or 32 bytes).
     InvalidKeyLength,
     /// Nonce length is not 12 bytes ([[AEAD_NONCE_LEN]]).
     InvalidNonceLength,

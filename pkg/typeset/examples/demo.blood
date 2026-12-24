@@ -1,0 +1,1954 @@
+/// CLI entry point, headless benchmark, 1x/2x specimen writer, and interactive `Text Lab` window.
+namespace typeset.demo
+
+priv const WINDOW_WIDTH_PT: f32 = 1080.0
+priv const WINDOW_HEIGHT_PT: f32 = 720.0
+priv const BENCH_CANVAS_WIDTH_PT: f32 = 1080.0
+priv const BENCH_VIEWPORT_HEIGHT_PT: f32 = 660.0
+priv const BENCH_OVERSCAN_PT: f32 = 330.0
+priv const TOOLBAR_HEIGHT_PT: f32 = 48.0
+priv const SPECIMEN_FOOTER_PT: f32 = 44.0
+priv const MAX_CANVAS_PX: u32 = 4096
+priv const DEFAULT_ROUNDS: u32 = 9
+priv const MAX_ROUNDS: u32 = 100
+priv const WARM_WINDOW_PARAGRAPHS: u64 = 200
+priv const SCROLL_BENCH_FRAMES: u32 = 600
+priv const WARM_SCROLL_STEP_PT: i32 = 12
+priv const FLING_SCROLL_STEP_PT: i32 = 24
+priv const FLING_INITIAL_VELOCITY_PT_S: f32 = 2800.0
+priv const FLING_DECAY_RATE: f32 = 3.2
+priv const FLING_STOP_VELOCITY_PT_S: f32 = 8.0
+priv const KEY_SCROLL_STEP_PT: f32 = 48.0
+priv const EVENT_BATCH_CAP: u64 = 32
+priv const EXIT_OK: u8 = 0
+priv const EXIT_RUNTIME: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+
+/// Validated command-line configuration for `typeset.demo.main`.
+@derive(Eq, Show)
+priv struct CliConfig {
+    priv fonts_dir: str,
+    priv book_path: Option<str>,
+    priv specimen_dir: Option<str>,
+    priv bench: Toggle,
+    priv rounds: u32,
+}
+
+/// Top-level action returned by `parse_cli_args`.
+@derive(Eq, Show)
+priv enum CliAction {
+    Help,
+    Run(CliConfig),
+}
+
+/// Usage error returned on malformed or incomplete command-line arguments.
+@derive(Eq, Show)
+priv struct CliError {
+    priv message: str,
+}
+
+priv fn usage_text() -> str {
+    let out: str = "Usage: text-lab --fonts <dir> [options]\n\n"
+    out.push("Options:\n")
+    out.push("  --fonts <dir>      Directory with static Inter 4.1 and IBM Plex Mono TTFs\n")
+    out.push("  --book <path>      UTF-8 book text file (required for --bench)\n")
+    out.push("  --bench            Run headless cold-open, 120 Hz scroll, and resize benchmarks\n")
+    out.push("  --rounds <n>       Benchmark rounds, 1..=100 (default: 9)\n")
+    out.push("  --specimen <dir>   Write 1x/2x specimen PNGs, tab captures, and TSV manifest\n")
+    out.push("  -h, --help         Show this help text and exit\n")
+    out
+}
+
+/// Reads the required non-empty argument immediately following `flag`.
+/// hand: clone until CliConfig borrows argv slices
+priv fn take_flag_value(args: [str], flag: str, value_index: u64) -> str fails { CliError } {
+    if value_index >= args.len() {
+        fail CliError { message: "missing value for ${flag}" }
+    }
+    if args[value_index].is_empty() {
+        fail CliError { message: "empty value for ${flag}" }
+    }
+    // hand: clone until CliConfig borrows argv slices
+    args[value_index].clone()
+}
+
+priv fn parse_rounds_value(raw: str) -> u32 fails { CliError } {
+    let parsed = try {
+        std.text.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail CliError {
+            message: "invalid --rounds value '${raw}': expected integer in 1..=${MAX_ROUNDS}",
+        },
+        std.Overflow {} => fail CliError {
+            message: "invalid --rounds value '${raw}': expected integer in 1..=${MAX_ROUNDS}",
+        },
+    }
+    if parsed < 1 || parsed > MAX_ROUNDS.to_u64() {
+        fail CliError {
+            message: "invalid --rounds value '${raw}': expected integer in 1..=${MAX_ROUNDS}",
+        }
+    }
+    parsed.to_u32()
+}
+
+/// Parses command-line arguments (excluding the program name, matching `std.os.args()`).
+priv fn parse_cli_args(args: [str]) -> CliAction fails { CliError } {
+    let fonts_dir: Option<str> = .None
+    let book_path: Option<str> = .None
+    let specimen_dir: Option<str> = .None
+    let bench: Toggle = .Off
+    let rounds: u32 = DEFAULT_ROUNDS
+    let saw_rounds: Toggle = .Off
+    let index: u64 = 0
+    while index < args.len() {
+        if args[index] == "--help" || args[index] == "-h" {
+            return .Help
+        } else if args[index] == "--fonts" {
+            if fonts_dir is .Some {
+                fail CliError { message: "duplicate --fonts flag" }
+            }
+            fonts_dir = .Some(take_flag_value(args, "--fonts", index + 1)?)
+            index += 2
+        } else if args[index] == "--book" {
+            if book_path is .Some {
+                fail CliError { message: "duplicate --book flag" }
+            }
+            book_path = .Some(take_flag_value(args, "--book", index + 1)?)
+            index += 2
+        } else if args[index] == "--specimen" {
+            if specimen_dir is .Some {
+                fail CliError { message: "duplicate --specimen flag" }
+            }
+            specimen_dir = .Some(take_flag_value(args, "--specimen", index + 1)?)
+            index += 2
+        } else if args[index] == "--rounds" {
+            if saw_rounds is .On {
+                fail CliError { message: "duplicate --rounds flag" }
+            }
+            let raw = take_flag_value(args, "--rounds", index + 1)?
+            rounds = parse_rounds_value(raw)?
+            saw_rounds = .On
+            index += 2
+        } else if args[index] == "--bench" {
+            bench = .On
+            index += 1
+        } else if std.bytes.starts_with(args[index], "-") {
+            fail CliError { message: "unknown flag '${args[index]}'" }
+        } else {
+            fail CliError { message: "unexpected positional argument '${args[index]}'" }
+        }
+    }
+    let fonts = match move fonts_dir {
+        .Some(dir) => dir,
+        .None => fail CliError { message: "missing required --fonts <dir>" },
+    }
+    if bench is .On {
+        if book_path is .None {
+            fail CliError { message: "--bench requires --book <path>" }
+        }
+    }
+    .Run(CliConfig {
+        fonts_dir: move fonts,
+        book_path: move book_path,
+        specimen_dir: move specimen_dir,
+        bench,
+        rounds,
+    })
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    let result = try std.sys.Stdio.write_out(text)
+    if result is .Err(err) {
+        fail .Io { path: "stdout", message: err.kind.message() }
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let result = try std.sys.Fs.read(path)
+    match move result {
+        .Ok(bytes) => bytes,
+        .Err(err) => fail .Io { path: "${path}", message: err.kind.message() },
+    }
+}
+
+priv fn ensure_directory(path: str) needs { std.sys.Fs } fails { Error } {
+    let result = try std.sys.Fs.make_dir_all(path)
+    if result is .Err(err) {
+        fail .Io { path: "${path}", message: err.kind.message() }
+    }
+}
+
+priv fn write_png_file(
+    output_dir: str,
+    file_name: str,
+    mut surface: Surface,
+) needs { std.sys.Fs } fails { Error } {
+    let png = encode_png(mut surface)?
+    let path = std.path.join(output_dir, file_name)
+    let result = try std.sys.Fs.write_atomic(path, png.view_of())
+    if result is .Err(err) {
+        fail .Io { path: move path, message: err.kind.message() }
+    }
+}
+
+/// Summary distribution of monotonic nanosecond samples (48 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct Stats {
+    priv count: u64,
+    priv min_ns: u64,
+    priv p50_ns: u64,
+    priv p95_ns: u64,
+    priv p99_ns: u64,
+    priv max_ns: u64,
+}
+
+@inline
+priv fn nearest_rank(sorted: [u64], percent: u64) -> u64 {
+    let count = sorted.len()
+    if count == 0 { return 0 }
+    let rank = (count * percent + 99) / 100
+    let index = if rank == 0 { 0 } else if rank > count { count - 1 } else { rank - 1 }
+    sorted[index]
+}
+
+/// Sorts `samples` in place and computes min, nearest-rank p50/p95/p99, and max.
+priv fn compute_stats(mut samples: Vec<u64>) -> Stats {
+    let count = samples.len()
+    if count == 0 {
+        return Stats { count: 0, min_ns: 0, p50_ns: 0, p95_ns: 0, p99_ns: 0, max_ns: 0 }
+    }
+    samples.sort_u64()
+    let sorted = samples.view_of()
+    Stats {
+        count,
+        min_ns: sorted[0],
+        p50_ns: nearest_rank(sorted, 50),
+        p95_ns: nearest_rank(sorted, 95),
+        p99_ns: nearest_rank(sorted, 99),
+        max_ns: sorted[count - 1],
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TimeUnit {
+    Millis,
+    Micros,
+}
+
+@inline
+priv fn time_unit_label(unit: TimeUnit) -> str {
+    match unit {
+        .Millis => "ms",
+        .Micros => "us",
+    }
+}
+
+priv fn format_ns(ns: u64, unit: TimeUnit) -> str {
+    let out: str = ""
+    match unit {
+        .Millis => out.push_f64(ns.to_f64() / 1_000_000.0, 3),
+        .Micros => out.push_f64(ns.to_f64() / 1_000.0, 2),
+    }
+    out
+}
+
+priv fn push_pad_right(mut out: str, text: str, width: u64) {
+    out.push(text)
+    let len = text.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(" ")
+        }
+    }
+}
+
+priv fn push_pad_left(mut out: str, text: str, width: u64) {
+    let len = text.len()
+    if len < width {
+        for _ in 0..(width - len) {
+            out.push(" ")
+        }
+    }
+    out.push(text)
+}
+
+priv fn push_kv_u64(mut out: str, key: str, value: u64) {
+    out.push("${key}=${value}\n")
+}
+
+priv fn push_kv_ns(mut out: str, key: str, ns: u64, unit: TimeUnit) {
+    let formatted = format_ns(ns, unit)
+    out.push("${key}=${formatted}\n")
+}
+
+priv fn push_stats_kv(mut out: str, prefix: str, stats: Stats, unit: TimeUnit) {
+    if stats.count == 0 { return }
+    push_kv_ns(mut out, "${prefix}_min", stats.min_ns, unit)
+    push_kv_ns(mut out, "${prefix}_p50", stats.p50_ns, unit)
+    push_kv_ns(mut out, "${prefix}_p95", stats.p95_ns, unit)
+    push_kv_ns(mut out, "${prefix}_p99", stats.p99_ns, unit)
+    push_kv_ns(mut out, "${prefix}_max", stats.max_ns, unit)
+}
+
+priv fn push_stats_row(mut out: str, label: str, stats: Stats, unit: TimeUnit) {
+    if stats.count == 0 { return }
+    push_pad_right(mut out, label, 38)
+    out.push(" ")
+    push_pad_right(mut out, time_unit_label(unit), 4)
+    out.push(" ")
+    push_pad_left(mut out, format_ns(stats.min_ns, unit), 10)
+    out.push(" ")
+    push_pad_left(mut out, format_ns(stats.p50_ns, unit), 10)
+    out.push(" ")
+    push_pad_left(mut out, format_ns(stats.p95_ns, unit), 10)
+    out.push(" ")
+    push_pad_left(mut out, format_ns(stats.p99_ns, unit), 10)
+    out.push(" ")
+    push_pad_left(mut out, format_ns(stats.max_ns, unit), 10)
+    out.push("\n")
+}
+
+/// Results for one `cold_open` series (round 0 cold shaper + rounds `1..rounds` warm shaper).
+/// Intentionally non-`Copy` because it exceeds 64 bytes.
+priv struct ColdOpenReport {
+    priv cold: OpenTiming,
+    priv warm_galley: Stats,
+    priv warm_viewport: Stats,
+    priv warm_total: Stats,
+    priv warm_measured: u64,
+    priv first_frame_1x_ns: u64,
+    priv first_frame_2x_ns: u64,
+    priv paragraph_count: u64,
+    priv first_verse: Option<typeset.ParagraphId>,
+}
+
+priv fn measure_first_frame(
+    mut surface: Surface,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    text: [u8],
+    styles: [typeset.Style],
+    galley: typeset.Galley,
+    scroll_y: typeset.Unit,
+    scale: f32,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+) -> u64 needs { std.sys.Clock } fails { Error } {
+    let cache = new_glyph_cache()?
+    begin_frame(mut cache)
+    let t0 = std.sys.Clock.now()
+    draw_book_galley(
+        mut surface, lut, raster_store, mut cache, text, styles, galley, scroll_y, .Off,
+        BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, scale, .Smoothed, .Light,
+        mut roles, mut paint,
+    )?
+    let t1 = std.sys.Clock.now()
+    t1.saturating_sub(t0)
+}
+
+priv fn run_cold_open_series(
+    text: [u8],
+    styles: [typeset.Style],
+    features: [shape.Feature],
+    start_paragraph: Option<typeset.ParagraphId>,
+    rounds: u32,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    mut surface_1x: Surface,
+    mut surface_2x: Surface,
+    mut scratch: LayoutScratch,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+) -> ColdOpenReport needs { shape.Shaper, std.sys.Clock } fails { Error } {
+    let viewport_h = unit_from_pt(BENCH_VIEWPORT_HEIGHT_PT)?
+    let overscan = unit_from_pt(BENCH_OVERSCAN_PT)?
+    let (galley0, scroll0, cold) = open_book_in_memory(
+        text, styles, features, BOOK_CONTENT_MAX_PT, viewport_h, overscan,
+        start_paragraph, .Off, mut scratch,
+    )?
+    let paragraph_count = galley0.len()
+    let first_verse = find_first_verse_paragraph(text, galley0)
+    let first_frame_1x_ns = measure_first_frame(
+        mut surface_1x, lut, raster_store, text, styles, galley0, scroll0, 1.0,
+        mut roles, mut paint,
+    )?
+    let first_frame_2x_ns = measure_first_frame(
+        mut surface_2x, lut, raster_store, text, styles, galley0, scroll0, 2.0,
+        mut roles, mut paint,
+    )?
+
+    let warm_count = if rounds > 1 { (rounds - 1).to_u64() } else { 0 }
+    let galley_samples: Vec<u64> = Vec.with_capacity(warm_count)
+    let viewport_samples: Vec<u64> = Vec.with_capacity(warm_count)
+    let total_samples: Vec<u64> = Vec.with_capacity(warm_count)
+    let warm_measured: u64 = 0
+    for _ in 1..rounds {
+        let (_, _, timing) = open_book_in_memory(
+            text, styles, features, BOOK_CONTENT_MAX_PT, viewport_h, overscan,
+            start_paragraph, .Off, mut scratch,
+        )?
+        galley_samples.push(timing.galley_ns)
+        viewport_samples.push(timing.viewport_ns)
+        total_samples.push(timing.galley_ns.saturating_add(timing.viewport_ns))
+        warm_measured = timing.measured
+    }
+    ColdOpenReport {
+        cold,
+        warm_galley: compute_stats(mut galley_samples),
+        warm_viewport: compute_stats(mut viewport_samples),
+        warm_total: compute_stats(mut total_samples),
+        warm_measured,
+        first_frame_1x_ns,
+        first_frame_2x_ns,
+        paragraph_count,
+        first_verse,
+    }
+}
+
+priv fn push_cold_open_report(
+    mut kv: str,
+    mut table: str,
+    tag: str,
+    report: ColdOpenReport,
+) {
+    let cold_total = report.cold.galley_ns.saturating_add(report.cold.viewport_ns)
+    push_kv_ns(mut kv, "cold_open_${tag}_cold_shaper_galley_ms", report.cold.galley_ns, .Millis)
+    push_kv_ns(
+        mut kv,
+        "cold_open_${tag}_cold_shaper_viewport_shape_break_ms",
+        report.cold.viewport_ns,
+        .Millis,
+    )
+    push_kv_ns(mut kv, "cold_open_${tag}_cold_shaper_total_cold_open_ms", cold_total, .Millis)
+    push_kv_u64(
+        mut kv,
+        "cold_open_${tag}_cold_shaper_measured_paragraphs",
+        report.cold.measured,
+    )
+    push_kv_ns(
+        mut kv,
+        "cold_open_${tag}_first_frame_composite_1x_ms",
+        report.first_frame_1x_ns,
+        .Millis,
+    )
+    push_kv_ns(
+        mut kv,
+        "cold_open_${tag}_first_frame_composite_2x_ms",
+        report.first_frame_2x_ns,
+        .Millis,
+    )
+    push_kv_u64(mut kv, "cold_open_${tag}_warm_shaper_rounds", report.warm_total.count)
+    if report.warm_total.count > 0 {
+        push_stats_kv(
+            mut kv, "cold_open_${tag}_warm_shaper_galley_ms", report.warm_galley, .Millis,
+        )
+        push_stats_kv(
+            mut kv,
+            "cold_open_${tag}_warm_shaper_viewport_shape_break_ms",
+            report.warm_viewport,
+            .Millis,
+        )
+        push_stats_kv(
+            mut kv, "cold_open_${tag}_warm_shaper_total_cold_open_ms", report.warm_total, .Millis,
+        )
+        push_kv_u64(
+            mut kv,
+            "cold_open_${tag}_warm_shaper_measured_paragraphs",
+            report.warm_measured,
+        )
+        push_stats_row(mut table, "cold_open_${tag}_galley (warm)", report.warm_galley, .Millis)
+        push_stats_row(
+            mut table, "cold_open_${tag}_viewport (warm)", report.warm_viewport, .Millis,
+        )
+        push_stats_row(mut table, "cold_open_${tag}_total (warm)", report.warm_total, .Millis)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ScrollDirection {
+    Forward,
+    Backward,
+}
+
+@inline
+priv fn step_bounce_scroll(
+    current: typeset.Unit,
+    direction: ScrollDirection,
+    step: typeset.Unit,
+    min_y: typeset.Unit,
+    max_y: typeset.Unit,
+) -> (typeset.Unit, ScrollDirection) {
+    if max_y.raw() <= min_y.raw() {
+        return (min_y, .Forward)
+    }
+    match direction {
+        .Forward => {
+            let next = current.saturating_add(step)
+            if next.raw() >= max_y.raw() { (max_y, .Backward) } else { (next, .Forward) }
+        }
+        .Backward => {
+            let next = current.saturating_sub(step)
+            if next.raw() <= min_y.raw() { (min_y, .Forward) } else { (next, .Backward) }
+        }
+    }
+}
+
+priv fn count_visible_lines(galley: typeset.Galley, visible: typeset.Range) -> u64 {
+    let total: u64 = 0
+    for idx in visible.start..visible.end {
+        let .Some(id) = typeset.ParagraphId.from_u32(idx) else { continue }
+        if galley.layout(id) is .Some(layout) {
+            total += layout.line_count().to_u64()
+        }
+    }
+    total
+}
+
+/// Results for the 600-frame warm 120 Hz scroll benchmark (non-`Copy`, `> 64` bytes).
+priv struct WarmScrollReport {
+    priv layout_stats: Stats,
+    priv composite_1x: Stats,
+    priv composite_2x: Stats,
+    priv measured: u64,
+    priv observed_lines: u64,
+}
+
+priv fn warm_glyph_window(
+    mut surface: Surface,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    mut cache: GlyphCache,
+    mut doc: BookDoc,
+    min_y: typeset.Unit,
+    max_y: typeset.Unit,
+    stride: typeset.Unit,
+    scale: f32,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+) fails { Error } {
+    let cursor = min_y
+    loop {
+        doc.scroll_y = cursor
+        begin_frame(mut cache)
+        draw_book_view(
+            mut surface, lut, raster_store, mut cache, doc,
+            BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, scale, .Smoothed, .Light,
+            mut roles, mut paint,
+        )?
+        if cursor.raw() >= max_y.raw() { break }
+        let next = cursor.saturating_add(stride)
+        cursor = if next.raw() > max_y.raw() { max_y } else { next }
+    }
+}
+
+priv fn run_warm_scroll_bench(
+    mut doc: BookDoc,
+    first_verse: Option<typeset.ParagraphId>,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    mut surface_1x: Surface,
+    mut surface_2x: Surface,
+    mut scratch: LayoutScratch,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+) -> WarmScrollReport needs { shape.Shaper, std.sys.Clock } fails { Error } {
+    let viewport_h = unit_from_pt(BENCH_VIEWPORT_HEIGHT_PT)?
+    let overscan = unit_from_pt(BENCH_OVERSCAN_PT)?
+    let total = doc.galley.len()
+    let win_start: u64 = match first_verse {
+        .Some(id) => id.to_u32().to_u64(),
+        .None => 0,
+    }
+    let win_end = if win_start + WARM_WINDOW_PARAGRAPHS < total {
+        win_start + WARM_WINDOW_PARAGRAPHS
+    } else {
+        total
+    }
+    premeasure_book_range(mut doc, win_start, win_end, mut scratch)?
+    let start_y = match typeset.ParagraphId.from_u32(win_start.to_u32()) {
+        .Some(id) => doc.galley.paragraph_y(id) ?? typeset.Unit.ZERO,
+        .None => typeset.Unit.ZERO,
+    }
+    let end_y = if win_end < total {
+        match typeset.ParagraphId.from_u32(win_end.to_u32()) {
+            .Some(id) => doc.galley.paragraph_y(id) ?? doc.galley.height(),
+            .None => doc.galley.height(),
+        }
+    } else {
+        doc.galley.height()
+    }
+    let guard = typeset.Unit.points(1)
+    let raw_min = if win_start == 0 {
+        typeset.Unit.ZERO
+    } else {
+        start_y.saturating_add(overscan).saturating_add(guard)
+    }
+    let raw_max = end_y.saturating_sub(viewport_h.saturating_add(overscan).saturating_add(guard))
+    let min_y = clamp_scroll_y(doc.galley, raw_min, viewport_h)
+    let clamped_max = clamp_scroll_y(doc.galley, raw_max, viewport_h)
+    let max_y = if clamped_max.raw() > min_y.raw() { clamped_max } else { min_y }
+
+    doc.scroll_y = min_y
+    let _ = ensure_book_visible(mut doc, viewport_h, overscan, .None, mut scratch)?
+    doc.scroll_y = max_y
+    let _ = ensure_book_visible(mut doc, viewport_h, overscan, .None, mut scratch)?
+
+    let cache_1x = new_glyph_cache()?
+    let cache_2x = new_glyph_cache()?
+    let warm_stride = typeset.Unit.points(300)
+    warm_glyph_window(
+        mut surface_1x, lut, raster_store, mut cache_1x, mut doc, min_y, max_y, warm_stride,
+        1.0, mut roles, mut paint,
+    )?
+    warm_glyph_window(
+        mut surface_2x, lut, raster_store, mut cache_2x, mut doc, min_y, max_y, warm_stride,
+        2.0, mut roles, mut paint,
+    )?
+
+    let frame_cap = SCROLL_BENCH_FRAMES.to_u64()
+    let layout_samples: Vec<u64> = Vec.with_capacity(frame_cap)
+    let comp_1x_samples: Vec<u64> = Vec.with_capacity(frame_cap)
+    let comp_2x_samples: Vec<u64> = Vec.with_capacity(frame_cap)
+    let step = typeset.Unit.points(WARM_SCROLL_STEP_PT)
+    let cursor = min_y
+    let direction: ScrollDirection = .Forward
+    let measured: u64 = 0
+    let observed_lines: u64 = 0
+    for _ in 0..SCROLL_BENCH_FRAMES {
+        let (next_y, next_dir) = step_bounce_scroll(cursor, direction, step, min_y, max_y)
+        cursor = next_y
+        direction = next_dir
+        doc.scroll_y = cursor
+
+        let t0 = std.sys.Clock.now()
+        let anchor = doc.galley.anchor_at(doc.scroll_y)
+        let outcome = ensure_book_visible(mut doc, viewport_h, overscan, anchor, mut scratch)?
+        let visible = doc.galley.visible_range(doc.scroll_y, viewport_h)
+        observed_lines += count_visible_lines(doc.galley, visible)
+        let t1 = std.sys.Clock.now()
+        layout_samples.push(t1.saturating_sub(t0))
+        measured += outcome.measured
+
+        begin_frame(mut cache_1x)
+        let c0 = std.sys.Clock.now()
+        draw_book_view(
+            mut surface_1x, lut, raster_store, mut cache_1x, doc,
+            BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, 1.0, .Smoothed, .Light,
+            mut roles, mut paint,
+        )?
+        let c1 = std.sys.Clock.now()
+        comp_1x_samples.push(c1.saturating_sub(c0))
+
+        begin_frame(mut cache_2x)
+        let c2 = std.sys.Clock.now()
+        draw_book_view(
+            mut surface_2x, lut, raster_store, mut cache_2x, doc,
+            BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, 2.0, .Smoothed, .Light,
+            mut roles, mut paint,
+        )?
+        let c3 = std.sys.Clock.now()
+        comp_2x_samples.push(c3.saturating_sub(c2))
+    }
+    WarmScrollReport {
+        layout_stats: compute_stats(mut layout_samples),
+        composite_1x: compute_stats(mut comp_1x_samples),
+        composite_2x: compute_stats(mut comp_2x_samples),
+        measured,
+        observed_lines,
+    }
+}
+
+/// Results for the 600-frame cold-fling scroll benchmark (64 bytes, `Copy`).
+@derive(Copy, Eq, Show)
+priv struct FlingReport {
+    priv stats: Stats,
+    priv newly_measured: u64,
+    priv max_drift_units: u64,
+}
+
+priv fn run_cold_fling_bench(
+    move book_bytes: Vec<u8>,
+    faces: FaceIds,
+    mut scratch: LayoutScratch,
+) -> FlingReport needs { shape.Shaper, std.sys.Clock } fails { Error } {
+    let viewport_h = unit_from_pt(BENCH_VIEWPORT_HEIGHT_PT)?
+    let overscan = unit_from_pt(BENCH_OVERSCAN_PT)?
+    let doc = open_book_from_bytes(
+        move book_bytes, faces, BOOK_CONTENT_MAX_PT, viewport_h, overscan, .FirstVerse, mut scratch,
+    )?
+    let step = typeset.Unit.points(FLING_SCROLL_STEP_PT)
+    let samples: Vec<u64> = Vec.with_capacity(SCROLL_BENCH_FRAMES.to_u64())
+    let newly_measured: u64 = 0
+    let max_drift: u64 = 0
+    for _ in 0..SCROLL_BENCH_FRAMES {
+        let target_y = doc.scroll_y.saturating_add(step)
+        doc.scroll_y = clamp_scroll_y(doc.galley, target_y, viewport_h)
+        let t0 = std.sys.Clock.now()
+        let anchor = doc.galley.anchor_at(doc.scroll_y)
+        let outcome = ensure_book_visible(mut doc, viewport_h, overscan, anchor, mut scratch)?
+        let t1 = std.sys.Clock.now()
+        samples.push(t1.saturating_sub(t0))
+        newly_measured += outcome.measured
+        if outcome.max_drift_units > max_drift {
+            max_drift = outcome.max_drift_units
+        }
+    }
+    FlingReport {
+        stats: compute_stats(mut samples),
+        newly_measured,
+        max_drift_units: max_drift,
+    }
+}
+
+/// Runs the remaining benchmark phases (after `line0` cold-open) on a fresh `Shaper.Pure`.
+/// hand: clone until BookDoc borrows externally owned bytes
+priv fn run_bench_verse_and_scroll(
+    book_bytes: Vec<u8>,
+    disk_read_ns: u64,
+    font_load_ns: u64,
+    rounds: u32,
+    line0: ColdOpenReport,
+    faces: FaceIds,
+    raster_store: font.Store,
+    lut: SrgbLut,
+    mut surface_1x: Surface,
+    mut surface_2x: Surface,
+    mut scratch: LayoutScratch,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+) needs { shape.Shaper, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let bom = utf8_bom_offset(book_bytes.view_of())
+    let text = book_bytes.view_range(bom, book_bytes.len())
+    let features = default_shape_features()
+    let styles = book_styles(faces, features.len().to_u32())
+    let verse = run_cold_open_series(
+        text, styles.view_of(), features.view_of(), line0.first_verse, rounds, lut, raster_store,
+        mut surface_1x, mut surface_2x, mut scratch, mut roles, mut paint,
+    )?
+
+    let viewport_h = unit_from_pt(BENCH_VIEWPORT_HEIGHT_PT)?
+    let overscan = unit_from_pt(BENCH_OVERSCAN_PT)?
+    // hand: clone until BookDoc borrows externally owned bytes
+    let warm_bytes = book_bytes.clone()
+    let warm_doc = open_book_from_bytes(
+        move warm_bytes, faces, BOOK_CONTENT_MAX_PT, viewport_h, overscan, .FirstVerse, mut scratch,
+    )?
+    let warm = run_warm_scroll_bench(
+        mut warm_doc, line0.first_verse, lut, raster_store,
+        mut surface_1x, mut surface_2x, mut scratch, mut roles, mut paint,
+    )?
+
+    // Resize anchor check: 680 -> 520 -> 760 pt from a measured position inside the text.
+    let verse_y = match line0.first_verse {
+        .Some(id) => warm_doc.galley.paragraph_y(id) ?? typeset.Unit.ZERO,
+        .None => typeset.Unit.ZERO,
+    }
+    warm_doc.scroll_y = clamp_scroll_y(
+        warm_doc.galley, verse_y.saturating_add(typeset.Unit.points(200)), viewport_h,
+    )
+    let _ = ensure_book_visible(mut warm_doc, viewport_h, overscan, .None, mut scratch)?
+    let r0 = std.sys.Clock.now()
+    let drift_520 = resize_book(mut warm_doc, 520.0, viewport_h, overscan, mut scratch)?
+    let r1 = std.sys.Clock.now()
+    let drift_760 = resize_book(mut warm_doc, 760.0, viewport_h, overscan, mut scratch)?
+    let r2 = std.sys.Clock.now()
+    let max_resize_drift = if drift_520 > drift_760 { drift_520 } else { drift_760 }
+
+    // hand: clone until BookDoc borrows externally owned bytes
+    let fling_bytes = book_bytes.clone()
+    let fling = run_cold_fling_bench(move fling_bytes, faces, mut scratch)?
+
+    let feed_samples: Vec<u64> = Vec.with_capacity(rounds.to_u64())
+    let feed_paragraphs: u64 = 0
+    let feed_measured: u64 = 0
+    for _ in 0..rounds {
+        let f0 = std.sys.Clock.now()
+        let feed = open_feed_doc(
+            FEED_DEFAULT_COUNT, faces, FEED_CONTENT_MAX_PT, viewport_h, overscan, mut scratch,
+        )?
+        let f1 = std.sys.Clock.now()
+        feed_samples.push(f1.saturating_sub(f0))
+        feed_paragraphs = feed.galley.len()
+        feed_measured = feed.galley.exact_count()
+    }
+    let feed_stats = compute_stats(mut feed_samples)
+
+    let kv: str = ""
+    let table: str = "\n"
+    push_pad_right(mut table, "metric", 38)
+    table.push(" ")
+    push_pad_right(mut table, "unit", 4)
+    table.push(" ")
+    push_pad_left(mut table, "min", 10)
+    table.push(" ")
+    push_pad_left(mut table, "p50", 10)
+    table.push(" ")
+    push_pad_left(mut table, "p95", 10)
+    table.push(" ")
+    push_pad_left(mut table, "p99", 10)
+    table.push(" ")
+    push_pad_left(mut table, "max", 10)
+    table.push("\n")
+    for _ in 0..98u32 { table.push("-") }
+    table.push("\n")
+
+    push_kv_u64(mut kv, "rounds", rounds.to_u64())
+    push_kv_u64(mut kv, "book_bytes", book_bytes.len())
+    push_kv_u64(mut kv, "book_bom_bytes", bom)
+    push_kv_u64(mut kv, "book_paragraphs", line0.paragraph_count)
+    match line0.first_verse {
+        .Some(id) => {
+            push_kv_u64(mut kv, "first_verse_found", 1)
+            push_kv_u64(mut kv, "first_verse_paragraph", id.to_u32().to_u64())
+        }
+        .None => push_kv_u64(mut kv, "first_verse_found", 0),
+    }
+    push_kv_ns(mut kv, "disk_read_ms", disk_read_ns, .Millis)
+    push_kv_ns(mut kv, "font_load_ms", font_load_ns, .Millis)
+
+    push_cold_open_report(mut kv, mut table, "line0", line0)
+    push_cold_open_report(mut kv, mut table, "verse", verse)
+
+    push_stats_kv(mut kv, "scroll_warm_120hz_us", warm.layout_stats, .Micros)
+    push_kv_u64(mut kv, "scroll_warm_120hz_measured_paragraphs", warm.measured)
+    push_kv_u64(mut kv, "scroll_warm_120hz_observed_lines", warm.observed_lines)
+    push_stats_kv(mut kv, "composite_warm_1x_us", warm.composite_1x, .Micros)
+    push_stats_kv(mut kv, "composite_warm_2x_us", warm.composite_2x, .Micros)
+    push_stats_row(mut table, "scroll_warm_120hz (layout/query)", warm.layout_stats, .Micros)
+    push_stats_row(mut table, "composite_warm_1x", warm.composite_1x, .Micros)
+    push_stats_row(mut table, "composite_warm_2x", warm.composite_2x, .Micros)
+
+    push_stats_kv(mut kv, "scroll_fling_cold_120hz_us", fling.stats, .Micros)
+    push_kv_u64(mut kv, "scroll_fling_cold_120hz_newly_measured", fling.newly_measured)
+    push_kv_u64(mut kv, "scroll_fling_cold_120hz_max_anchor_drift_units", fling.max_drift_units)
+    push_stats_row(mut table, "scroll_fling_cold_120hz", fling.stats, .Micros)
+
+    push_kv_ns(mut kv, "resize_680_to_520_ms", r1.saturating_sub(r0), .Millis)
+    push_kv_ns(mut kv, "resize_520_to_760_ms", r2.saturating_sub(r1), .Millis)
+    push_kv_u64(mut kv, "resize_680_to_520_anchor_drift_units", drift_520)
+    push_kv_u64(mut kv, "resize_520_to_760_anchor_drift_units", drift_760)
+    push_kv_u64(mut kv, "anchor_drift_units", max_resize_drift)
+
+    push_stats_kv(mut kv, "feed_10k_open_ms", feed_stats, .Millis)
+    push_kv_u64(mut kv, "feed_10k_paragraphs", feed_paragraphs)
+    push_kv_u64(mut kv, "feed_10k_measured_paragraphs", feed_measured)
+    push_stats_row(mut table, "feed_10k_open", feed_stats, .Millis)
+
+    kv.push(table)
+    write_stdout(kv)?
+}
+
+/// Computes a deterministic cross-message selection in `doc` using `feed_hit_test` so both
+/// endpoints always land on valid UTF-8 cluster boundaries.
+priv fn sample_feed_selection(doc: FeedDoc, canvas_width_pt: f32) -> Option<Selection> {
+    let .Some(first_id) = typeset.ParagraphId.from_u32(1) else { return .None }
+    let .Some(last_id) = typeset.ParagraphId.from_u32(3) else { return .None }
+    let .Some(first_y) = doc.galley.paragraph_y(first_id) else { return .None }
+    let .Some(last_y) = doc.galley.paragraph_y(last_id) else { return .None }
+    let (_, origin_x_pt) = column_geometry(canvas_width_pt, FEED_CONTENT_MAX_PT)
+    let y0 = PAGE_TOP_PADDING_PT + first_y.to_points_f32() + 10.0
+    let y1 = PAGE_TOP_PADDING_PT + last_y.to_points_f32() + 10.0
+    let .Some((ap, ab)) = feed_hit_test(doc, canvas_width_pt, origin_x_pt + 160.0, y0)
+        else { return .None }
+    let .Some((cp, cb)) = feed_hit_test(doc, canvas_width_pt, origin_x_pt + 340.0, y1)
+        else { return .None }
+    .Some(Selection {
+        anchor_paragraph: ap,
+        anchor_byte: ab,
+        caret_paragraph: cp,
+        caret_byte: cb,
+    })
+}
+
+/// Generates all 9 specimen/tab PNGs and `specimen_manifest.tsv` inside `output_dir`.
+priv fn run_specimen(
+    output_dir: str,
+    move book_bytes: Vec<u8>,
+    faces: FaceIds,
+    raster_store: font.Store,
+    lut: SrgbLut,
+) needs { shape.Shaper, std.sys.Fs, std.sys.Stdio } fails { Error } {
+    ensure_directory(output_dir)?
+    let features = default_shape_features()
+    let cache = new_glyph_cache()?
+    let scratch = new_layout_scratch()
+    let paint = new_paint_scratch()
+    let manifest = std.bytes.Bytes.with_capacity(16_384)
+    let smoothed = new_surface(1, 1)
+    let crisp = new_surface(1, 1)
+
+    begin_frame(mut cache)
+    render_specimen_sheet(
+        mut smoothed, lut, raster_store, mut cache, faces, features.view_of(),
+        1.0, .Smoothed, .On, mut manifest, mut scratch, mut paint,
+    )?
+    write_png_file(output_dir, "specimen_smoothed_1x.png", mut smoothed)?
+    write_specimen_manifest(output_dir, manifest.view_of())?
+
+    begin_frame(mut cache)
+    render_specimen_sheet(
+        mut crisp, lut, raster_store, mut cache, faces, features.view_of(),
+        1.0, .Crisp, .Off, mut manifest, mut scratch, mut paint,
+    )?
+    write_png_file(output_dir, "specimen_crisp_1x.png", mut crisp)?
+
+    let compare_1x = render_specimen_compare(smoothed, crisp, 1.0)
+    write_png_file(output_dir, "specimen_compare_1x.png", mut compare_1x)?
+
+    begin_frame(mut cache)
+    render_specimen_sheet(
+        mut smoothed, lut, raster_store, mut cache, faces, features.view_of(),
+        2.0, .Smoothed, .Off, mut manifest, mut scratch, mut paint,
+    )?
+    write_png_file(output_dir, "specimen_smoothed_2x.png", mut smoothed)?
+
+    begin_frame(mut cache)
+    render_specimen_sheet(
+        mut crisp, lut, raster_store, mut cache, faces, features.view_of(),
+        2.0, .Crisp, .Off, mut manifest, mut scratch, mut paint,
+    )?
+    write_png_file(output_dir, "specimen_crisp_2x.png", mut crisp)?
+
+    let compare_2x = render_specimen_compare(smoothed, crisp, 2.0)
+    write_png_file(output_dir, "specimen_compare_2x.png", mut compare_2x)?
+
+    let tab_w_px = (BENCH_CANVAS_WIDTH_PT * 2.0).to_u32()
+    let tab_h_px = (BENCH_VIEWPORT_HEIGHT_PT * 2.0).to_u32()
+    let tab_surface = new_surface(tab_w_px, tab_h_px)
+    let viewport_h = unit_from_pt(BENCH_VIEWPORT_HEIGHT_PT)?
+    let overscan = unit_from_pt(BENCH_OVERSCAN_PT)?
+    let roles: Vec<typeset.RoleRange> = Vec.new()
+
+    let book = open_book_from_bytes(
+        move book_bytes, faces, BOOK_CONTENT_MAX_PT, viewport_h, overscan,
+        .ReadingStart, mut scratch,
+    )?
+    begin_frame(mut cache)
+    draw_book_view(
+        mut tab_surface, lut, raster_store, mut cache, book,
+        BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, 2.0, .Smoothed, .Light,
+        mut roles, mut paint,
+    )?
+    write_png_file(output_dir, "tab_book_2x.png", mut tab_surface)?
+
+    book.red_letter = .On
+    begin_frame(mut cache)
+    draw_book_view(
+        mut tab_surface, lut, raster_store, mut cache, book,
+        BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, 2.0, .Smoothed, .Light,
+        mut roles, mut paint,
+    )?
+    write_png_file(output_dir, "tab_book_redletter_2x.png", mut tab_surface)?
+
+    let feed = open_feed_doc(
+        FEED_DEFAULT_COUNT, faces, FEED_CONTENT_MAX_PT, viewport_h, overscan, mut scratch,
+    )?
+    feed.selection = sample_feed_selection(feed, BENCH_CANVAS_WIDTH_PT)
+    begin_frame(mut cache)
+    draw_feed_view(
+        mut tab_surface, lut, raster_store, mut cache, feed,
+        BENCH_CANVAS_WIDTH_PT, BENCH_VIEWPORT_HEIGHT_PT, 2.0, .Smoothed, .Light,
+        mut roles, mut paint,
+    )?
+    write_png_file(output_dir, "tab_feed_2x.png", mut tab_surface)?
+
+    write_stdout("wrote 9 PNGs and specimen_manifest.tsv to ${output_dir}\n")?
+}
+
+@derive(Copy, Eq, Show)
+priv enum Tab {
+    Book,
+    Messages,
+    Specimen,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScrollJump {
+    Stay,
+    Home,
+    End,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PointerAction {
+    Down { x: f32, y: f32 },
+    Move { x: f32, y: f32 },
+    Up { x: f32, y: f32 },
+    Cancel,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    SelectTab(Tab),
+    ToggleMode,
+    ToggleTheme,
+    ToggleRedLetter,
+    TogglePoetry,
+    TriggerFling,
+    ScrollBy(f32),
+    PageUp,
+    PageDown,
+    JumpHome,
+    JumpEnd,
+    PointerDown { x: f32, y: f32 },
+    PointerMove { x: f32, y: f32 },
+    PointerUp { x: f32, y: f32 },
+    PointerCancel,
+    Quit,
+}
+
+/// Lightweight UI state passed to `pkg/ui` callbacks; heavy documents and surfaces stay outside so
+/// `app_on` remains pure and infallible.
+priv struct App {
+    priv tab: Tab,
+    priv mode: font.RenderingMode,
+    priv theme: ThemeMode,
+    priv red_letter: Toggle,
+    priv poetry: Toggle,
+    priv dragging: Toggle,
+    priv dirty: Toggle,
+    priv theme_dirty: Toggle,
+    priv poetry_dirty: Toggle,
+    priv fling_requested: Toggle,
+    priv pending_scroll_pt: f32,
+    priv pending_jump: ScrollJump,
+    priv pending_pointers: Vec<PointerAction>,
+    priv canvas_w_pt: f32,
+    priv canvas_h_pt: f32,
+    priv scale: f32,
+    priv image: ui.ImageId,
+}
+
+/// Cached `960 x 1120 pt` specimen raster for interactive scrolling on Tab 3.
+priv struct SpecimenCache {
+    priv surface: Surface,
+    priv valid: Toggle,
+    priv mode: font.RenderingMode,
+    priv scale_q6: u32,
+    priv scroll_y_pt: f32,
+    priv velocity_pt_s: f32,
+}
+
+@inline
+priv fn ui_theme_for(theme: ThemeMode) -> ui.tokens.Theme {
+    match theme {
+        .Dark => .Dark,
+        .Light => .Light,
+    }
+}
+
+@inline
+priv fn footer_height_for(tab: Tab) -> f32 {
+    match tab {
+        .Specimen => SPECIMEN_FOOTER_PT,
+        .Book | .Messages => 0.0,
+    }
+}
+
+priv fn button_colors(
+    active: Toggle,
+    theme: ThemeMode,
+) -> (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color) {
+    if active is .On {
+        return (
+            ui.Color.from_rgb(0x2563EB, 1.0),
+            ui.Color.from_rgb(0x3B82F6, 1.0),
+            ui.Color.from_rgb(0x1D4ED8, 1.0),
+            ui.Color.from_rgb(0x60A5FA, 1.0),
+            ui.Color.from_rgb(0xFFFFFF, 1.0),
+        )
+    }
+    match theme {
+        .Dark => (
+            ui.Color.from_rgb(0x27272A, 1.0),
+            ui.Color.from_rgb(0x3F3F46, 1.0),
+            ui.Color.from_rgb(0x18181B, 1.0),
+            ui.Color.from_rgb(0x3F3F46, 1.0),
+            ui.Color.from_rgb(0xF4F4F5, 1.0),
+        ),
+        .Light => (
+            ui.Color.from_rgb(0xFFFFFF, 1.0),
+            ui.Color.from_rgb(0xE4E4E7, 1.0),
+            ui.Color.from_rgb(0xD4D4D8, 1.0),
+            ui.Color.from_rgb(0xD4D4D8, 1.0),
+            ui.Color.from_rgb(0x18181B, 1.0),
+        ),
+    }
+}
+
+priv fn toolbar_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: Toggle,
+    theme: ThemeMode,
+    msg: Msg,
+) {
+    let (bg, hover_bg, pressed_bg, border, ink) = button_colors(active, theme)
+    v.button_styled(
+        key,
+        label,
+        v.style(ui.Style {
+            bg: .Some(bg),
+            hover_bg: .Some(hover_bg),
+            pressed_bg: .Some(pressed_bg),
+            border: .Some(border),
+            border_w: 1.0,
+            radius: 6.0,
+            pad: ui.Insets.xy(10.0, 5.0),
+            color: .Some(ink),
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+        }),
+        msg,
+    )
+}
+
+priv fn canvas_input_reply(tab: Tab, dragging: Toggle, move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = ev.x
+    let y = ev.y
+    match ev.kind {
+        .Wheel { dy, .. } => {
+            if std.f32.is_finite(dy) && dy != 0.0 { .Send(.ScrollBy(dy)) } else { .Pass }
+        }
+        .Down { button, .. } => {
+            if tab is .Messages && button is .Left {
+                .Send(.PointerDown { x, y })
+            } else {
+                .Pass
+            }
+        }
+        .Move => {
+            if tab is .Messages && dragging is .On {
+                .Send(.PointerMove { x, y })
+            } else {
+                .Pass
+            }
+        }
+        .Up(button) => {
+            if dragging is .On && button is .Left {
+                .Send(.PointerUp { x, y })
+            } else {
+                .Pass
+            }
+        }
+        .Cancel => {
+            if dragging is .On { .Send(.PointerCancel) } else { .Pass }
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn register_shortcuts(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Char('1'), plain, .SelectTab(.Book))
+    v.key(.Char('2'), plain, .SelectTab(.Messages))
+    v.key(.Char('3'), plain, .SelectTab(.Specimen))
+    v.key(.Char('m'), plain, .ToggleMode)
+    v.key(.Char('t'), plain, .ToggleTheme)
+    v.key(.Char('r'), plain, .ToggleRedLetter)
+    v.key(.Char('p'), plain, .TogglePoetry)
+    v.key(.Char('f'), plain, .TriggerFling)
+    v.key(.Up, plain, .ScrollBy(-KEY_SCROLL_STEP_PT))
+    v.key(.Down, plain, .ScrollBy(KEY_SCROLL_STEP_PT))
+    v.key(.PageUp, plain, .PageUp)
+    v.key(.PageDown, plain, .PageDown)
+    v.key(.Home, plain, .JumpHome)
+    v.key(.End, plain, .JumpEnd)
+    v.key(.Escape, plain, .Quit)
+}
+
+priv fn app_draw(app: App, mut v: ui.View<Msg>) {
+    let (chrome_bg, rule_color, ink, muted) = match app.theme {
+        .Dark => (
+            ui.Color.from_rgb(0x18181B, 1.0),
+            ui.Color.from_rgb(0x27272A, 1.0),
+            ui.Color.from_rgb(0xF4F4F5, 1.0),
+            ui.Color.from_rgb(0xA1A1AA, 1.0),
+        ),
+        .Light => (
+            ui.Color.from_rgb(0xF4F4F5, 1.0),
+            ui.Color.from_rgb(0xD4D4D8, 1.0),
+            ui.Color.from_rgb(0x111113, 1.0),
+            ui.Color.from_rgb(0x52525B, 1.0),
+        ),
+    }
+    let tab = app.tab
+    let mode = app.mode
+    let theme = app.theme
+    let red_letter = app.red_letter
+    let poetry = app.poetry
+    let dragging = app.dragging
+    let canvas_size = ui.Size { w: app.canvas_w_pt, h: app.canvas_h_pt }
+    let image = app.image
+
+    v.col(
+        "root",
+        ui.Box { style: v.style(ui.Style { bg: .Some(chrome_bg) }), w: .Fill, h: .Fill },
+    ) { mut root_v =>
+        register_shortcuts(mut root_v)
+        root_v.row(
+            "toolbar",
+            ui.Box {
+                style: root_v.style(ui.Style {
+                    bg: .Some(chrome_bg),
+                    pad: ui.Insets.xy(12.0, 0.0),
+                }),
+                w: .Fill,
+                h: .Fixed(TOOLBAR_HEIGHT_PT - 1.0),
+                gap: 6.0,
+                align: .Center,
+            },
+        ) { mut bar_v =>
+            let book_on: Toggle = if tab is .Book { .On } else { .Off }
+            let feed_on: Toggle = if tab is .Messages { .On } else { .Off }
+            let spec_on: Toggle = if tab is .Specimen { .On } else { .Off }
+            toolbar_button(mut bar_v, "tab_book", "Book", book_on, theme, .SelectTab(.Book))
+            toolbar_button(
+                mut bar_v, "tab_feed", "Messages", feed_on, theme, .SelectTab(.Messages),
+            )
+            toolbar_button(
+                mut bar_v, "tab_spec", "Specimen", spec_on, theme, .SelectTab(.Specimen),
+            )
+            bar_v.space()
+            let mode_label = match mode { .Smoothed => "Smoothed", .Crisp => "Crisp" }
+            let mode_on: Toggle = if mode is .Smoothed { .On } else { .Off }
+            let theme_label = match theme { .Dark => "Dark", .Light => "Light" }
+            toolbar_button(mut bar_v, "btn_mode", mode_label, mode_on, theme, .ToggleMode)
+            toolbar_button(mut bar_v, "btn_theme", theme_label, .Off, theme, .ToggleTheme)
+            toolbar_button(
+                mut bar_v, "btn_red", "Red-letter", red_letter, theme, .ToggleRedLetter,
+            )
+            toolbar_button(mut bar_v, "btn_poetry", "Poetry", poetry, theme, .TogglePoetry)
+            toolbar_button(mut bar_v, "btn_fling", "Fling", .Off, theme, .TriggerFling)
+        }
+        root_v.rect(
+            "toolbar_rule",
+            ui.Box {
+                style: root_v.style(ui.Style { bg: .Some(rule_color) }),
+                w: .Fill,
+                h: .Fixed(1.0),
+            },
+        )
+        root_v.image("canvas", canvas_size, image)
+        root_v.on_input({ move ev => canvas_input_reply(tab, dragging, move ev) })
+        if tab is .Specimen {
+            root_v.rect(
+                "footer_rule",
+                ui.Box {
+                    style: root_v.style(ui.Style { bg: .Some(rule_color) }),
+                    w: .Fill,
+                    h: .Fixed(1.0),
+                },
+            )
+            root_v.row(
+                "native_strip",
+                ui.Box {
+                    style: root_v.style(ui.Style {
+                        bg: .Some(chrome_bg),
+                        pad: ui.Insets.xy(16.0, 0.0),
+                    }),
+                    w: .Fill,
+                    h: .Fixed(SPECIMEN_FOOTER_PT - 1.0),
+                    gap: 14.0,
+                    align: .Center,
+                },
+            ) { mut strip_v =>
+                strip_v.text(
+                    "native_label",
+                    "Native OS (pkg/ui):",
+                    strip_v.style(ui.Style {
+                        color: .Some(muted),
+                        font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                    }),
+                )
+                strip_v.text(
+                    "native_sans",
+                    "The quick brown fox -- AVATAR WAVE To Ta Ty VA 0123456789",
+                    strip_v.style(ui.Style {
+                        color: .Some(ink),
+                        font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                    }),
+                )
+                strip_v.text(
+                    "native_mono",
+                    "fn layout_into(x: i64) { 0O1lI| }",
+                    strip_v.style(ui.Style {
+                        color: .Some(ink),
+                        font: ui.Font.sized(12.0, ui.FACE_MONO),
+                    }),
+                )
+            }
+        }
+    }
+}
+
+priv fn app_on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let page_step = std.f32.max(60.0, app.canvas_h_pt * 0.85)
+    match msg {
+        .SelectTab(next) => {
+            if app.tab != next {
+                app.tab = next
+                app.dragging = .Off
+                app.dirty = .On
+            }
+        }
+        .ToggleMode => {
+            app.mode = match app.mode { .Smoothed => .Crisp, .Crisp => .Smoothed }
+            app.dirty = .On
+        }
+        .ToggleTheme => {
+            app.theme = match app.theme { .Dark => .Light, .Light => .Dark }
+            app.theme_dirty = .On
+            app.dirty = .On
+        }
+        .ToggleRedLetter => {
+            app.red_letter = flip_toggle(app.red_letter)
+            app.dirty = .On
+        }
+        .TogglePoetry => {
+            app.poetry = flip_toggle(app.poetry)
+            app.poetry_dirty = .On
+            app.dirty = .On
+        }
+        .TriggerFling => app.fling_requested = .On,
+        .ScrollBy(delta) => app.pending_scroll_pt += delta,
+        .PageUp => app.pending_scroll_pt -= page_step,
+        .PageDown => app.pending_scroll_pt += page_step,
+        .JumpHome => app.pending_jump = .Home,
+        .JumpEnd => app.pending_jump = .End,
+        .PointerDown { x, y } => {
+            app.dragging = .On
+            app.pending_pointers.push(.Down { x, y })
+        }
+        .PointerMove { x, y } => app.pending_pointers.push(.Move { x, y }),
+        .PointerUp { x, y } => {
+            app.dragging = .Off
+            app.pending_pointers.push(.Up { x, y })
+        }
+        .PointerCancel => {
+            app.dragging = .Off
+            app.pending_pointers.push(.Cancel)
+        }
+        .Quit => cmds.quit(),
+    }
+    cmds
+}
+
+priv fn query_backing_scale(sh: ui.Window, vp: ui.Size) -> f32 needs { ui.WindowHost } {
+    let px = sh.pixel_size()
+    let raw = if !px.is_empty() && vp.w > 0.0 {
+        px.w.to_f32() / vp.w
+    } else if sh.window_display() is .Some(display) && display.scale > 0.0 {
+        display.scale * sh.ui_scale()
+    } else {
+        sh.ui_scale()
+    }
+    if !std.f32.is_finite(raw) || !(raw > 0.0) {
+        1.0
+    } else {
+        std.f32.clamp(raw, 0.5, 4.0)
+    }
+}
+
+@inline
+priv fn capped_canvas_metrics(width_pt: f32, height_pt: f32, base_scale: f32) -> (f32, u32, u32) {
+    let cap_f = MAX_CANVAS_PX.to_f32()
+    let max_sx = cap_f / width_pt
+    let max_sy = cap_f / height_pt
+    let scale = std.f32.min(base_scale, std.f32.min(max_sx, max_sy))
+    let w_raw = std.f64.round(width_pt.to_f64() * scale.to_f64())
+    let h_raw = std.f64.round(height_pt.to_f64() * scale.to_f64())
+    let cap_d = MAX_CANVAS_PX.to_f64()
+    let w_px = std.f64.clamp(w_raw, 1.0, cap_d).to_u32()
+    let h_px = std.f64.clamp(h_raw, 1.0, cap_d).to_u32()
+    (scale, w_px, h_px)
+}
+
+@inline
+priv fn step_fling_velocity(mut velocity: f32, dt_s: f32) -> f32 {
+    if std.f32.abs(velocity) < FLING_STOP_VELOCITY_PT_S {
+        velocity = 0.0
+        return 0.0
+    }
+    let delta = velocity * dt_s
+    velocity *= std.f32.exp(-FLING_DECAY_RATE * dt_s)
+    if std.f32.abs(velocity) < FLING_STOP_VELOCITY_PT_S {
+        velocity = 0.0
+    }
+    delta
+}
+
+@inline
+priv fn choose_fling_velocity(scroll_y: typeset.Unit, max_y: typeset.Unit) -> f32 {
+    let near_end = max_y.raw() > 0
+        && scroll_y.raw() >= max_y.saturating_sub(typeset.Unit.points(40)).raw()
+    if near_end { -FLING_INITIAL_VELOCITY_PT_S } else { FLING_INITIAL_VELOCITY_PT_S }
+}
+
+priv fn apply_feed_pointers(
+    mut feed: FeedDoc,
+    canvas_w_pt: f32,
+    actions: [PointerAction],
+) -> Toggle {
+    let changed: Toggle = .Off
+    for action in actions {
+        match action {
+            .Down { x, y } => {
+                feed.velocity_pt_s = 0.0
+                if feed_hit_test(feed, canvas_w_pt, x, y) is .Some((para, byte)) {
+                    feed.selection = .Some(Selection {
+                        anchor_paragraph: para,
+                        anchor_byte: byte,
+                        caret_paragraph: para,
+                        caret_byte: byte,
+                    })
+                } else {
+                    feed.selection = .None
+                }
+                changed = .On
+            }
+            .Move { x, y } | .Up { x, y } => {
+                if feed.selection is .Some(current) {
+                    if feed_hit_test(feed, canvas_w_pt, x, y) is .Some((para, byte)) {
+                        let next = Selection {
+                            anchor_paragraph: current.anchor_paragraph,
+                            anchor_byte: current.anchor_byte,
+                            caret_paragraph: para,
+                            caret_byte: byte,
+                        }
+                        if next != current {
+                            feed.selection = .Some(next)
+                            changed = .On
+                        }
+                    }
+                }
+            }
+            .Cancel => {}
+        }
+    }
+    changed
+}
+
+priv fn draw_specimen_tab(
+    mut canvas: Surface,
+    mut spec_cache: SpecimenCache,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    mut glyph_cache: GlyphCache,
+    faces: FaceIds,
+    features: [shape.Feature],
+    scale: f32,
+    mode: font.RenderingMode,
+    theme: ThemeMode,
+    mut scratch: LayoutScratch,
+    mut paint: PaintScratch,
+) needs { shape.Shaper } fails { Error } {
+    let max_spec_scale = MAX_CANVAS_PX.to_f32() / SPECIMEN_HEIGHT_PT
+    let spec_scale = std.f32.min(scale, max_spec_scale)
+    let scale_q6 = quantize_ppem_q6(spec_scale)
+    let needs_rebuild = spec_cache.valid is .Off
+        || spec_cache.mode != mode
+        || spec_cache.scale_q6 != scale_q6
+    if needs_rebuild {
+        let unused_manifest = std.bytes.Bytes.new()
+        let sheet = std.mem.replace(mut spec_cache.surface, new_surface(0, 0))
+        let res = try render_specimen_sheet(
+            mut sheet, lut, raster_store, mut glyph_cache, faces, features,
+            spec_scale, mode, .Off, mut unused_manifest, mut scratch, mut paint,
+        )
+        spec_cache.surface = move sheet
+        if move res is .Err(err) { fail err }
+        spec_cache.valid = .On
+        spec_cache.mode = mode
+        spec_cache.scale_q6 = scale_q6
+    }
+    let backdrop = match theme {
+        .Dark => srgb(0x09, 0x09, 0x0B),
+        .Light => srgb(0xD4, 0xD4, 0xD8),
+    }
+    clear_surface(mut canvas, backdrop)
+    let src_y = round_to_i32(spec_cache.scroll_y_pt.to_f64() * spec_scale.to_f64()) ?? 0
+    let dst_x = ((canvas.width.to_i64() - spec_cache.surface.width.to_i64()) / 2).to_i32()
+    let src_rect = PixelRect {
+        x: 0,
+        y: src_y,
+        width: spec_cache.surface.width,
+        height: canvas.height,
+    }
+    blit_surface_rect(mut canvas, spec_cache.surface, src_rect, dst_x, 0)
+}
+
+@inline
+priv fn is_any_flinging(tab: Tab, book: BookDoc, feed: FeedDoc, spec: SpecimenCache) -> bool {
+    match tab {
+        .Book => std.f32.abs(book.velocity_pt_s) >= FLING_STOP_VELOCITY_PT_S,
+        .Messages => std.f32.abs(feed.velocity_pt_s) >= FLING_STOP_VELOCITY_PT_S,
+        .Specimen => std.f32.abs(spec.velocity_pt_s) >= FLING_STOP_VELOCITY_PT_S,
+    }
+}
+
+priv fn sync_window_frame(
+    mut sh: ui.Window,
+    mut scene: ui.Scene<Msg>,
+    mut app: App,
+    mut book: BookDoc,
+    mut feed: FeedDoc,
+    mut spec_cache: SpecimenCache,
+    mut canvas: Surface,
+    lut: SrgbLut,
+    raster_store: font.Store,
+    mut glyph_cache: GlyphCache,
+    faces: FaceIds,
+    features: [shape.Feature],
+    mut scratch: LayoutScratch,
+    mut roles: Vec<typeset.RoleRange>,
+    mut paint: PaintScratch,
+    dt_s: f32,
+) needs { shape.Shaper, ui.WindowHost } fails { Error } {
+    if app.theme_dirty is .On {
+        let _ = sh.set_theme(ui_theme_for(app.theme))
+        app.theme_dirty = .Off
+    }
+    let vp = scene.vp()
+    let next_w_pt = std.f32.max(1.0, vp.w)
+    let next_h_pt = std.f32.max(1.0, vp.h - TOOLBAR_HEIGHT_PT - footer_height_for(app.tab))
+    let base_scale = query_backing_scale(sh, vp)
+    let (next_scale, w_px, h_px) = capped_canvas_metrics(next_w_pt, next_h_pt, base_scale)
+    if std.f32.abs(next_w_pt - app.canvas_w_pt) > 0.01
+        || std.f32.abs(next_h_pt - app.canvas_h_pt) > 0.01
+        || std.f32.abs(next_scale - app.scale) > 0.001
+        || canvas.width != w_px
+        || canvas.height != h_px
+    {
+        app.canvas_w_pt = next_w_pt
+        app.canvas_h_pt = next_h_pt
+        app.scale = next_scale
+        app.dirty = .On
+    }
+
+    let viewport_h = unit_from_pt(app.canvas_h_pt)?
+    let overscan = unit_from_pt(std.f32.max(120.0, app.canvas_h_pt * 0.5))?
+    let user_scroll = app.pending_scroll_pt
+    let jump = app.pending_jump
+    let fling = app.fling_requested
+    app.pending_scroll_pt = 0.0
+    app.pending_jump = .Stay
+    app.fling_requested = .Off
+
+    book.red_letter = app.red_letter
+    if app.poetry_dirty is .On {
+        book.poetry = app.poetry
+        app.poetry_dirty = .Off
+        let (book_w, _) = column_geometry(app.canvas_w_pt, BOOK_CONTENT_MAX_PT)
+        let _ = resize_book(mut book, book_w, viewport_h, overscan, mut scratch)?
+        app.dirty = .On
+    }
+
+    match app.tab {
+        .Book => {
+            app.pending_pointers.clear()
+            let (book_w, _) = column_geometry(app.canvas_w_pt, BOOK_CONTENT_MAX_PT)
+            if std.f32.abs(book_w - book.width_pt) >= 0.5 {
+                let _ = resize_book(mut book, book_w, viewport_h, overscan, mut scratch)?
+                app.dirty = .On
+            }
+            let max_y = clamp_scroll_y(book.galley, book.galley.height(), viewport_h)
+            if fling is .On {
+                book.velocity_pt_s = choose_fling_velocity(book.scroll_y, max_y)
+            }
+            if user_scroll != 0.0 || !(jump is .Stay) {
+                book.velocity_pt_s = 0.0
+            }
+            let vel = book.velocity_pt_s
+            let fling_delta = step_fling_velocity(mut vel, dt_s)
+            book.velocity_pt_s = vel
+            let prev_y = book.scroll_y
+            let total_delta = user_scroll + fling_delta
+            match jump {
+                .Home => book.scroll_y = typeset.Unit.ZERO,
+                .End => book.scroll_y = max_y,
+                .Stay => {
+                    if total_delta != 0.0 {
+                        let delta_u = unit_from_pt_clamped(total_delta)
+                        let shifted = book.scroll_y.saturating_add(delta_u)
+                        book.scroll_y = clamp_scroll_y(book.galley, shifted, viewport_h)
+                    }
+                }
+            }
+            if book.scroll_y != prev_y {
+                let anchor = book.galley.anchor_at(book.scroll_y)
+                let _ = ensure_book_visible(mut book, viewport_h, overscan, anchor, mut scratch)?
+                app.dirty = .On
+            } else if fling_delta != 0.0 {
+                book.velocity_pt_s = 0.0
+            } else if app.dirty is .On {
+                let anchor = book.galley.anchor_at(book.scroll_y)
+                let _ = ensure_book_visible(mut book, viewport_h, overscan, anchor, mut scratch)?
+            }
+        }
+        .Messages => {
+            let (feed_w, _) = column_geometry(app.canvas_w_pt, FEED_CONTENT_MAX_PT)
+            if std.f32.abs(feed_w - feed.width_pt) >= 0.5 {
+                let _ = resize_feed(mut feed, feed_w, viewport_h, overscan, mut scratch)?
+                app.dirty = .On
+            }
+            let max_y = clamp_scroll_y(feed.galley, feed.galley.height(), viewport_h)
+            if fling is .On {
+                feed.velocity_pt_s = choose_fling_velocity(feed.scroll_y, max_y)
+            }
+            if user_scroll != 0.0 || !(jump is .Stay) {
+                feed.velocity_pt_s = 0.0
+            }
+            let vel = feed.velocity_pt_s
+            let fling_delta = step_fling_velocity(mut vel, dt_s)
+            feed.velocity_pt_s = vel
+            let prev_y = feed.scroll_y
+            let total_delta = user_scroll + fling_delta
+            match jump {
+                .Home => feed.scroll_y = typeset.Unit.ZERO,
+                .End => feed.scroll_y = max_y,
+                .Stay => {
+                    if total_delta != 0.0 {
+                        let delta_u = unit_from_pt_clamped(total_delta)
+                        let shifted = feed.scroll_y.saturating_add(delta_u)
+                        feed.scroll_y = clamp_scroll_y(feed.galley, shifted, viewport_h)
+                    }
+                }
+            }
+            if feed.scroll_y != prev_y {
+                let anchor = feed.galley.anchor_at(feed.scroll_y)
+                let _ = ensure_feed_visible(mut feed, viewport_h, overscan, anchor, mut scratch)?
+                app.dirty = .On
+            } else if fling_delta != 0.0 {
+                feed.velocity_pt_s = 0.0
+            } else if app.dirty is .On {
+                let anchor = feed.galley.anchor_at(feed.scroll_y)
+                let _ = ensure_feed_visible(mut feed, viewport_h, overscan, anchor, mut scratch)?
+            }
+            if !app.pending_pointers.is_empty() {
+                let changed = apply_feed_pointers(
+                    mut feed, app.canvas_w_pt, app.pending_pointers.view_of(),
+                )
+                if changed is .On { app.dirty = .On }
+                app.pending_pointers.clear()
+            }
+        }
+        .Specimen => {
+            app.pending_pointers.clear()
+            let max_pt = std.f32.max(0.0, SPECIMEN_HEIGHT_PT - app.canvas_h_pt)
+            if fling is .On {
+                let near_end = max_pt > 0.0 && spec_cache.scroll_y_pt >= max_pt - 40.0
+                spec_cache.velocity_pt_s = if near_end {
+                    -FLING_INITIAL_VELOCITY_PT_S
+                } else {
+                    FLING_INITIAL_VELOCITY_PT_S
+                }
+            }
+            if user_scroll != 0.0 || !(jump is .Stay) {
+                spec_cache.velocity_pt_s = 0.0
+            }
+            let vel = spec_cache.velocity_pt_s
+            let fling_delta = step_fling_velocity(mut vel, dt_s)
+            spec_cache.velocity_pt_s = vel
+            let prev_pt = spec_cache.scroll_y_pt
+            match jump {
+                .Home => spec_cache.scroll_y_pt = 0.0,
+                .End => spec_cache.scroll_y_pt = max_pt,
+                .Stay => {
+                    let next_pt = spec_cache.scroll_y_pt + user_scroll + fling_delta
+                    spec_cache.scroll_y_pt = std.f32.clamp(next_pt, 0.0, max_pt)
+                }
+            }
+            if std.f32.abs(spec_cache.scroll_y_pt - prev_pt) > 0.01 {
+                app.dirty = .On
+            } else if fling_delta != 0.0 {
+                spec_cache.velocity_pt_s = 0.0
+            }
+        }
+    }
+
+    if app.dirty is .Off { return }
+    resize_surface(mut canvas, w_px, h_px)
+    begin_frame(mut glyph_cache)
+    match app.tab {
+        .Book => draw_book_view(
+            mut canvas, lut, raster_store, mut glyph_cache, book,
+            app.canvas_w_pt, app.canvas_h_pt, app.scale, app.mode, app.theme,
+            mut roles, mut paint,
+        )?,
+        .Messages => draw_feed_view(
+            mut canvas, lut, raster_store, mut glyph_cache, feed,
+            app.canvas_w_pt, app.canvas_h_pt, app.scale, app.mode, app.theme,
+            mut roles, mut paint,
+        )?,
+        .Specimen => draw_specimen_tab(
+            mut canvas, mut spec_cache, lut, raster_store, mut glyph_cache,
+            faces, features, app.scale, app.mode, app.theme, mut scratch, mut paint,
+        )?,
+    }
+    let uploaded = sh.replace_image(
+        app.image, canvas.pixels.view_of(), canvas.width.to_u64(), canvas.height.to_u64(),
+    )
+    if uploaded.is_none() { fail .UploadFailed }
+    app.image = uploaded
+    app.dirty = .Off
+    scene.invalidate()
+}
+
+priv fn run_open_window(
+    mut sh: ui.Window,
+    move book_bytes: Vec<u8>,
+    faces: FaceIds,
+    raster_store: font.Store,
+    lut: SrgbLut,
+) needs { shape.Shaper, ui.WindowHost, std.sys.Clock } fails { Error } {
+    let init_h_pt = WINDOW_HEIGHT_PT - TOOLBAR_HEIGHT_PT
+    let viewport_h = unit_from_pt(init_h_pt)?
+    let overscan = unit_from_pt(init_h_pt * 0.5)?
+    let scratch = new_layout_scratch()
+    let paint = new_paint_scratch()
+    let roles: Vec<typeset.RoleRange> = Vec.new()
+    let features = default_shape_features()
+    let glyph_cache = new_glyph_cache()?
+    let (book_w, _) = column_geometry(WINDOW_WIDTH_PT, BOOK_CONTENT_MAX_PT)
+    let (feed_w, _) = column_geometry(WINDOW_WIDTH_PT, FEED_CONTENT_MAX_PT)
+    let book = open_book_from_bytes(
+        move book_bytes, faces, book_w, viewport_h, overscan, .ReadingStart, mut scratch,
+    )?
+    let feed = open_feed_doc(
+        FEED_DEFAULT_COUNT, faces, feed_w, viewport_h, overscan, mut scratch,
+    )?
+    let spec_cache = SpecimenCache {
+        surface: new_surface(0, 0),
+        valid: .Off,
+        mode: .Smoothed,
+        scale_q6: 0,
+        scroll_y_pt: 0.0,
+        velocity_pt_s: 0.0,
+    }
+    let canvas = new_surface(0, 0)
+    let app = App {
+        tab: .Book,
+        mode: .Smoothed,
+        theme: .Dark,
+        red_letter: .Off,
+        poetry: .Off,
+        dragging: .Off,
+        dirty: .On,
+        theme_dirty: .Off,
+        poetry_dirty: .Off,
+        fling_requested: .Off,
+        pending_scroll_pt: 0.0,
+        pending_jump: .Stay,
+        pending_pointers: Vec.with_capacity(16),
+        canvas_w_pt: WINDOW_WIDTH_PT,
+        canvas_h_pt: init_h_pt,
+        scale: 1.0,
+        image: ui.ImageId.none(),
+    }
+    let scene = ui.Scene.open<Msg>(128, WINDOW_WIDTH_PT, WINDOW_HEIGHT_PT)
+    let empty_ev = ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(EVENT_BATCH_CAP, empty_ev)
+    let probe_text = ui.OutlineText { advance: 7.5 }
+
+    let init_res = try sync_window_frame(
+        mut sh, mut scene, mut app, mut book, mut feed, mut spec_cache, mut canvas,
+        lut, raster_store, mut glyph_cache, faces, features.view_of(),
+        mut scratch, mut roles, mut paint, 0.0,
+    )
+    if move init_res is .Err(err) {
+        if !app.image.is_none() { sh.release_image(app.image) }
+        fail err
+    }
+    let init_kind = scene.step_host_with(app, mut sh, app_draw)
+    if !(init_kind is .Idle) {
+        let init_active = scene.wants_frame()
+        let _ = sh.present(mut scene, init_kind, init_active)
+    }
+
+    let last_ns = std.sys.Clock.now()
+    let open = true
+    let loop_error: Option<Error> = .None
+    while open && !scene.quit {
+        let flinging = is_any_flinging(app.tab, book, feed, spec_cache)
+        let wait_ms: u64 = if flinging || scene.wants_frame() || sh.has_pending_submit() {
+            4
+        } else {
+            32
+        }
+        open = {
+            let into = events.view_of_mut()
+            sh.poll_inputs_with(wait_ms, mut into, mut scene, mut app, probe_text, app_draw, app_on)
+        }
+        if !open || scene.quit { break }
+        let now_ns = std.sys.Clock.now()
+        let elapsed_s = (now_ns.saturating_sub(last_ns).to_f64() / 1_000_000_000.0).to_f32()
+        last_ns = now_ns
+        let dt_s = std.f32.clamp(elapsed_s, 0.0, 0.05)
+        let sync_res = try sync_window_frame(
+            mut sh, mut scene, mut app, mut book, mut feed, mut spec_cache, mut canvas,
+            lut, raster_store, mut glyph_cache, faces, features.view_of(),
+            mut scratch, mut roles, mut paint, dt_s,
+        )
+        if move sync_res is .Err(err) {
+            loop_error = .Some(move err)
+            break
+        }
+        let kind = scene.step_host_with(app, mut sh, app_draw)
+        if !(kind is .Idle) || sh.has_pending_submit() {
+            let active = scene.wants_frame() || is_any_flinging(app.tab, book, feed, spec_cache)
+            let _ = sh.present(mut scene, kind, active)
+        }
+    }
+    if !app.image.is_none() { sh.release_image(app.image) }
+    if move loop_error is .Some(err) { fail err }
+}
+
+priv fn run_window(
+    move book_bytes: Vec<u8>,
+    faces: FaceIds,
+    raster_store: font.Store,
+    lut: SrgbLut,
+) -> u8 needs { shape.Shaper, ui.WindowHost, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let sh = ui.Window.open(
+        WINDOW_WIDTH_PT,
+        WINDOW_HEIGHT_PT,
+        "Text Lab",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Standard { min_w_pt: 640.0, min_h_pt: 420.0 },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("error: unable to open native window (no display or GPU surface)")
+        return EXIT_USAGE
+    }
+    let outcome = try run_open_window(mut sh, move book_bytes, faces, raster_store, lut)
+    sh.close()
+    if move outcome is .Err(err) { fail err }
+    EXIT_OK
+}
+
+priv fn execute_config(move config: CliConfig) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost }
+    fails { Error }
+{
+    let fonts_dir = std.mem.replace(mut config.fonts_dir, "")
+    let book_path = std.mem.replace(mut config.book_path, .None)
+    let specimen_dir = std.mem.replace(mut config.specimen_dir, .None)
+    let bench = config.bench
+    let rounds = config.rounds
+
+    let f0 = std.sys.Clock.now()
+    let loaded = load_font_set(fonts_dir)?
+    let f1 = std.sys.Clock.now()
+    let font_load_ns = f1.saturating_sub(f0)
+    let faces = loaded.faces
+    let shaper_store = std.mem.replace(mut loaded.shaper_store, font.Store.new())
+    let raster_store = std.mem.replace(mut loaded.raster_store, font.Store.new())
+
+    let (book_bytes, disk_read_ns) = match move book_path {
+        .Some(path) => {
+            let d0 = std.sys.Clock.now()
+            let bytes = read_file(path)?
+            let d1 = std.sys.Clock.now()
+            (move bytes, d1.saturating_sub(d0))
+        }
+        .None => (sample_book_bytes(), 0u64),
+    }
+
+    let lut = new_srgb_lut()
+    if bench is .On {
+        let surface_1x = new_surface(
+            BENCH_CANVAS_WIDTH_PT.to_u32(), BENCH_VIEWPORT_HEIGHT_PT.to_u32(),
+        )
+        let surface_2x = new_surface(
+            (BENCH_CANVAS_WIDTH_PT * 2.0).to_u32(), (BENCH_VIEWPORT_HEIGHT_PT * 2.0).to_u32(),
+        )
+        let scratch = new_layout_scratch()
+        let roles: Vec<typeset.RoleRange> = Vec.new()
+        let paint = new_paint_scratch()
+        let line0 = provide { shape.Shaper.Pure(move shaper_store) } {
+            let bom = utf8_bom_offset(book_bytes.view_of())
+            let text = book_bytes.view_range(bom, book_bytes.len())
+            let features = default_shape_features()
+            let styles = book_styles(faces, features.len().to_u32())
+            run_cold_open_series(
+                text, styles.view_of(), features.view_of(), .None, rounds, lut, raster_store,
+                mut surface_1x, mut surface_2x, mut scratch, mut roles, mut paint,
+            )?
+        }
+        // Load a second store outside the timed regions so the verse round-0 shaper is also cold.
+        let verse_loaded = load_font_set(fonts_dir)?
+        let verse_faces = verse_loaded.faces
+        let verse_shaper = std.mem.replace(mut verse_loaded.shaper_store, font.Store.new())
+        let verse_raster = std.mem.replace(mut verse_loaded.raster_store, font.Store.new())
+        provide { shape.Shaper.Pure(move verse_shaper) } {
+            run_bench_verse_and_scroll(
+                book_bytes, disk_read_ns, font_load_ns, rounds, line0,
+                verse_faces, verse_raster, lut,
+                mut surface_1x, mut surface_2x, mut scratch, mut roles, mut paint,
+            )?
+            if move specimen_dir is .Some(out_dir) {
+                run_specimen(out_dir, move book_bytes, verse_faces, verse_raster, lut)?
+            }
+        }
+        return EXIT_OK
+    }
+
+    provide { shape.Shaper.Pure(move shaper_store) } {
+        match move specimen_dir {
+            .Some(out_dir) => {
+                run_specimen(out_dir, move book_bytes, faces, raster_store, lut)?
+                EXIT_OK
+            }
+            .None => run_window(move book_bytes, faces, raster_store, lut)?,
+        }
+    }
+}
+
+priv fn run_cli() -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, ui.WindowHost }
+{
+    let args = std.os.args()
+    let parsed = try parse_cli_args(args.view_of())
+    let action = match move parsed {
+        .Ok(value) => value,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            std.sys.Stdio.eprintln(usage_text())
+            return EXIT_USAGE
+        }
+    }
+    match move action {
+        .Help => {
+            let out_res = try write_stdout(usage_text())
+            if out_res is .Err(err) {
+                std.sys.Stdio.eprintln("error: ${error_message(err)}")
+                return EXIT_RUNTIME
+            }
+            EXIT_OK
+        }
+        .Run(config) => {
+            let run_res = try execute_config(move config)
+            match move run_res {
+                .Ok(code) => code,
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("error: ${error_message(err)}")
+                    EXIT_RUNTIME
+                }
+            }
+        }
+    }
+}
+
+/// Executable entry point for `typeset.examples` (`blood build typeset.demo.main -o text-lab`).
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemStdio,
+        std.sys.Clock.Live,
+        ui.WindowHost,
+    } {
+        run_cli()
+    }
+}

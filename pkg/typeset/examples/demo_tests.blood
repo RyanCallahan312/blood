@@ -1,0 +1,891 @@
+/// Self-contained unit and zero-allocation tests for `typeset.examples` (no external files).
+namespace typeset.demo
+
+/// Compact 400-byte synthetic 4-glyph TrueType SFNT (`units_per_em = 1000`, `ascent = 800`,
+/// `descent = -200`, Windows BMP format-4 `cmap`, valid per-table and `0xB1B0AFBA` checksums):
+/// glyph 0 = `.notdef` (empty, advance 500), glyph 1 = `' '` (empty, advance 300),
+/// glyph 2 = `'A'` (rect `[100, 0]..[500, 700]`, advance 600),
+/// glyph 3 = `'B'` (rect `[50, 0]..[550, 700]`, advance 600).
+priv const SYNTH_SFNT: [u8; 400] = [
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x40, 0x00, 0x02, 0x00, 0x30,
+    0x63, 0x6D, 0x61, 0x70, 0x00, 0x75, 0x00, 0x3C, 0x00, 0x00, 0x00, 0x7C,
+    0x00, 0x00, 0x00, 0x34, 0x67, 0x6C, 0x79, 0x66, 0x07, 0x7C, 0x0A, 0xD2,
+    0x00, 0x00, 0x00, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x68, 0x65, 0x61, 0x64,
+    0x61, 0x69, 0x43, 0x35, 0x00, 0x00, 0x00, 0xF8, 0x00, 0x00, 0x00, 0x36,
+    0x68, 0x68, 0x65, 0x61, 0x03, 0x21, 0xFF, 0x3C, 0x00, 0x00, 0x01, 0x30,
+    0x00, 0x00, 0x00, 0x24, 0x68, 0x6D, 0x74, 0x78, 0x07, 0xD0, 0x00, 0x96,
+    0x00, 0x00, 0x01, 0x54, 0x00, 0x00, 0x00, 0x10, 0x6C, 0x6F, 0x63, 0x61,
+    0x00, 0x24, 0x00, 0x12, 0x00, 0x00, 0x01, 0x64, 0x00, 0x00, 0x00, 0x0A,
+    0x6D, 0x61, 0x78, 0x70, 0x00, 0x06, 0x00, 0x04, 0x00, 0x00, 0x01, 0x70,
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x0C, 0x00, 0x04, 0x00, 0x28, 0x00, 0x00, 0x00, 0x06,
+    0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x20, 0x00, 0x42, 0xFF, 0xFF,
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x41, 0xFF, 0xFF, 0xFF, 0xE1, 0xFF, 0xC1,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x64,
+    0x00, 0x00, 0x01, 0xF4, 0x02, 0xBC, 0x00, 0x03, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x01, 0x00, 0x64, 0x00, 0x00, 0x01, 0x90, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0xBC, 0x00, 0x00, 0xFD, 0x44, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32,
+    0x00, 0x00, 0x02, 0x26, 0x02, 0xBC, 0x00, 0x03, 0x00, 0x00, 0x01, 0x01,
+    0x01, 0x01, 0x00, 0x32, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0xBC, 0x00, 0x00, 0xFD, 0x44, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xEA, 0xD4, 0x18, 0x84, 0x5F, 0x0F, 0x3C, 0xF5,
+    0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x38,
+    0x02, 0x58, 0x03, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x20, 0xFF, 0x38,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x04, 0x01, 0xF4, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00,
+    0x02, 0x58, 0x00, 0x64, 0x02, 0x58, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x12, 0x00, 0x24, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+    0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00,
+]
+
+priv fn synth_font_bytes() -> Vec<u8> {
+    let out = Vec.with_capacity_u8(400)
+    for byte in SYNTH_SFNT {
+        out.push(byte)
+    }
+    out
+}
+
+priv fn synth_stores() -> (font.FaceId, font.Store, font.Store) fails { Error } {
+    let shaper_store = font.Store.new()
+    let raster_store = font.Store.new()
+    let shaper_id = match (try shaper_store.insert(synth_font_bytes())) {
+        .Ok(id) => id,
+        .Err(err) => fail .Font { label: "synth", detail: err.message(), at: err.at },
+    }
+    let raster_id = match (try raster_store.insert(synth_font_bytes())) {
+        .Ok(id) => id,
+        .Err(err) => fail .Font { label: "synth", detail: err.message(), at: err.at },
+    }
+    assert shaper_id == raster_id
+    (shaper_id, move shaper_store, move raster_store)
+}
+
+priv fn uniform_faces(face: font.FaceId) -> FaceIds {
+    FaceIds { regular: face, medium: face, bold: face, italic: face, mono: face }
+}
+
+priv fn pixel_at(surface: Surface, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let offset = (y.to_u64() * surface.width.to_u64() + x.to_u64()) * 4
+    (
+        surface.pixels[offset],
+        surface.pixels[offset + 1],
+        surface.pixels[offset + 2],
+        surface.pixels[offset + 3],
+    )
+}
+
+priv fn count_non_matching_pixels(surface: Surface, background: Srgb) -> u64 {
+    let count: u64 = 0
+    let total = surface.width.to_u64() * surface.height.to_u64()
+    for i in 0..total {
+        let off = i * 4
+        if surface.pixels[off] != background.r
+            || surface.pixels[off + 1] != background.g
+            || surface.pixels[off + 2] != background.b
+        {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn count_layout_boxes(layout: typeset.Layout) -> u64 {
+    let count: u64 = 0
+    for item in layout.items() {
+        if item is .Box { count += 1 }
+    }
+    count
+}
+
+priv fn has_run_tag(layout: typeset.Layout, wanted: u32) -> bool {
+    for item in layout.items() {
+        if item is .Run { tag, .. } {
+            if tag == wanted { return true }
+        }
+    }
+    false
+}
+
+priv fn has_slice_role(slices: [typeset.PaintSlice], wanted: u32) -> bool {
+    for slice in slices {
+        if slice.role is .Some(role) {
+            if role == wanted { return true }
+        }
+    }
+    false
+}
+
+priv fn bytes_equal(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if left[i] != right[i] { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_surface_composite_zero_alloc(
+    mut surface: Surface,
+    source: Surface,
+    lut: SrgbLut,
+    mask_bytes: [u8],
+) -> u8 {
+    let clip = ClipRect { x0: 0, y0: 0, x1: 64, y1: 64 }
+    resize_surface(mut surface, 64, 64)
+    clear_surface(mut surface, srgb(0xFF, 0xFF, 0xFF))
+    fill_rect(mut surface, PixelRect { x: 2, y: 2, width: 12, height: 10 }, srgb(0x11, 0x11, 0x13))
+    stroke_rect(
+        mut surface, PixelRect { x: 1, y: 1, width: 14, height: 12 }, srgb(0x52, 0x52, 0x5B),
+    )
+    blend_rect(
+        mut surface, lut, PixelRect { x: 4, y: 4, width: 10, height: 10 },
+        srgb(0x25, 0x63, 0xEB), 96, clip,
+    )
+    fill_rounded_rect(
+        mut surface, lut, PixelRect { x: 18, y: 4, width: 24, height: 14 },
+        5.0, srgb(0x05, 0x96, 0x69), clip,
+    )
+    let mask = CoverageMask { offset: 0, width: 4, height: 2, stride: 4 }
+    blit_coverage(mut surface, lut, mask_bytes, mask, 20, 22, srgb(0x00, 0x00, 0x00), clip)
+    blit_surface_rect(mut surface, source, PixelRect { x: 0, y: 0, width: 4, height: 4 }, 44, 4)
+    blit_zoom_nearest(mut surface, source, PixelRect { x: 0, y: 0, width: 4, height: 4 }, 44, 12, 2)
+    for icon_id in 0..6u32 {
+        let rect = PixelRect { x: (icon_id * 10).to_i32(), y: 40, width: 10, height: 10 }
+        draw_inline_icon(mut surface, lut, rect, icon_id, clip)
+    }
+    surface.pixels[0]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_galley_draw_zero_alloc(
+    mut surface: Surface,
+    lut: SrgbLut,
+    store: font.Store,
+    mut cache: GlyphCache,
+    galley: typeset.Galley,
+    styles: [typeset.Style],
+    roles: [typeset.RoleRange],
+    scroll_y: typeset.Unit,
+    viewport_h: typeset.Unit,
+    mut pending: Vec<typeset.ParagraphId>,
+    mut paint: PaintScratch,
+) -> u64 fails { Error } {
+    let palette = palette_for_theme(.Light)
+    let clip = surface_clip(surface)
+    let visible = galley.visible_range(scroll_y, viewport_h, typeset.Unit.points(20))
+    galley.unmeasured_into(visible, mut pending)
+    let anchor_ok: u64 = match galley.anchor_at(scroll_y) {
+        .Some(anchor) => match galley.scroll_y_for_anchor(anchor) {
+            .Some(resolved) => if resolved == scroll_y { 1 } else { 0 },
+            .None => 0,
+        },
+        .None => 0,
+    }
+    begin_frame(mut cache)
+    clear_surface(mut surface, palette.background)
+    let drawn: u64 = 0
+    for idx in visible.start..visible.end {
+        let .Some(id) = typeset.ParagraphId.from_u32(idx) else { continue }
+        let .Some(para_y) = galley.paragraph_y(id) else { continue }
+        let .Some(layout) = galley.layout(id) else { continue }
+        let params = DrawParams {
+            origin_x_px: 4.25,
+            origin_y_units: para_y,
+            scroll_y,
+            top_offset_px: 2.0,
+            scale: 1.0,
+            mode: .Smoothed,
+            ink: .FromPalette,
+        }
+        draw_layout(
+            mut surface, lut, store, mut cache, layout, styles, params, palette,
+            clip, roles, .Some((0, 4)), mut paint,
+        )?
+        drawn += 1
+    }
+    drawn + anchor_ok + pending.len()
+}
+
+test "copy structs and enums stay within the 64-byte bound" {
+    assert std.mem.size_of<Srgb>() <= 64
+    assert std.mem.size_of<Palette>() <= 64
+    assert std.mem.size_of<CoverageMask>() <= 64
+    assert std.mem.size_of<GlyphKey>() <= 64
+    assert std.mem.size_of<CachedGlyph>() <= 64
+    assert std.mem.size_of<ResolvedGlyph>() <= 64
+    assert std.mem.size_of<DrawParams>() <= 64
+    assert std.mem.size_of<FaceIds>() <= 64
+    assert std.mem.size_of<Selection>() <= 64
+    assert std.mem.size_of<SpecimenText>() <= 64
+    assert std.mem.size_of<Stats>() <= 64
+    assert std.mem.size_of<FlingReport>() <= 64
+}
+
+test "SrgbLut preserves endpoints, monotonicity, linear midpoint, and luminance order" {
+    let lut = new_srgb_lut()
+    assert lut.to_linear.len() == 256
+    assert lut.to_srgb.len() == 16_385
+    assert lut.to_linear[0] == 0
+    assert lut.to_linear[255] == LINEAR_SCALE.to_u16()
+    assert lut.to_srgb[0] == 0
+    assert lut.to_srgb[16_384] == 255
+
+    let lin_monotonic = true
+    for i in 1..256u64 {
+        if lut.to_linear[i] < lut.to_linear[i - 1] { lin_monotonic = false }
+    }
+    assert lin_monotonic
+
+    let srgb_monotonic = true
+    for i in 1..16_385u64 {
+        if lut.to_srgb[i] < lut.to_srgb[i - 1] { srgb_monotonic = false }
+    }
+    assert srgb_monotonic
+
+    let white_lin = lut.to_linear[255]
+    let black_lin = lut.to_linear[0]
+    assert blend_channel(lut, 42, white_lin, 0) == 42
+    assert blend_channel(lut, 42, white_lin, 255) == 255
+    assert blend_channel(lut, 200, black_lin, 255) == 0
+
+    let mid_127 = blend_channel(lut, 0, white_lin, 127)
+    let mid_128 = blend_channel(lut, 0, white_lin, 128)
+    let mid_rev = blend_channel(lut, 255, black_lin, 128)
+    assert mid_127 >= 186
+    assert mid_127 <= 189
+    assert mid_128 >= 186
+    assert mid_128 <= 189
+    assert mid_rev >= 186
+    assert mid_rev <= 189
+
+    let lum_black = ink_luminance_q8(lut, srgb(0, 0, 0))
+    let lum_blue = ink_luminance_q8(lut, srgb(0, 0, 255))
+    let lum_red = ink_luminance_q8(lut, srgb(255, 0, 0))
+    let lum_green = ink_luminance_q8(lut, srgb(0, 255, 0))
+    let lum_white = ink_luminance_q8(lut, srgb(255, 255, 255))
+    assert lum_black == 0
+    assert lum_black < lum_blue
+    assert lum_blue < lum_red
+    assert lum_red < lum_green
+    assert lum_green < lum_white
+    assert lum_white == 15
+    assert ink_luminance_f32(0) == 0.0
+    assert ink_luminance_f32(15) == 1.0
+    assert ink_luminance_f32(99) == 1.0
+}
+
+test "Surface primitives draw, blend, clip, zoom, and encode valid PNG bytes" {
+    let lut = new_srgb_lut()
+    let surface = new_surface(16, 16)
+    let initial_cap = surface.pixels.cap()
+    resize_surface(mut surface, 8, 8)
+    assert surface.pixels.cap() == initial_cap
+    resize_surface(mut surface, 16, 16)
+    assert surface.pixels.len() == 16 * 16 * 4
+
+    clear_surface(mut surface, srgb(0, 0, 0))
+    assert pixel_at(surface, 0, 0) == (0, 0, 0, 255)
+
+    fill_rect(mut surface, PixelRect { x: -2, y: -2, width: 4, height: 4 }, srgb(10, 20, 30))
+    assert pixel_at(surface, 1, 1) == (10, 20, 30, 255)
+    assert pixel_at(surface, 2, 2) == (0, 0, 0, 255)
+
+    let clip = ClipRect { x0: 4, y0: 4, x1: 8, y1: 8 }
+    blend_rect(
+        mut surface, lut, PixelRect { x: 2, y: 2, width: 10, height: 10 },
+        srgb(255, 255, 255), 128, clip,
+    )
+    let (br, bg, bb, ba) = pixel_at(surface, 5, 5)
+    assert br >= 186
+    assert br <= 189
+    assert bg == br
+    assert bb == br
+    assert ba == 255
+    assert pixel_at(surface, 3, 5) == (0, 0, 0, 255)
+    assert pixel_at(surface, 8, 5) == (0, 0, 0, 255)
+
+    // Rounded rect leaves extreme corner clear and fills the interior solidly.
+    clear_surface(mut surface, srgb(0, 0, 0))
+    let full = surface_clip(surface)
+    fill_rounded_rect(
+        mut surface, lut, PixelRect { x: 0, y: 0, width: 16, height: 16 },
+        6.0, srgb(255, 255, 255), full,
+    )
+    assert pixel_at(surface, 0, 0) == (0, 0, 0, 255)
+    let (edge_r, _, _, _) = pixel_at(surface, 1, 2)
+    assert edge_r > 0
+    assert edge_r < 255
+    assert pixel_at(surface, 8, 8) == (255, 255, 255, 255)
+
+    // Strided coverage blit honors 0, 128, 255, offset, and negative-origin clipping.
+    clear_surface(mut surface, srgb(0, 0, 0))
+    let mask_bytes: [u8; 8] = [99, 0, 128, 255, 99, 255, 0, 128]
+    let mask = CoverageMask { offset: 1, width: 3, height: 2, stride: 4 }
+    blit_coverage(mut surface, lut, mask_bytes[0..8], mask, -1, 0, srgb(255, 255, 255), full)
+    let (m0, _, _, _) = pixel_at(surface, 0, 0)
+    assert m0 >= 186
+    assert m0 <= 189
+    assert pixel_at(surface, 1, 0) == (255, 255, 255, 255)
+    assert pixel_at(surface, 0, 1) == (0, 0, 0, 255)
+    assert pixel_at(surface, 2, 0) == (0, 0, 0, 255)
+
+    // Nearest-neighbor zoom replicates each source pixel into a 4x4 block.
+    let tiny = new_surface(2, 2)
+    clear_surface(mut tiny, srgb(0x25, 0x63, 0xEB))
+    fill_rect(mut tiny, PixelRect { x: 1, y: 1, width: 1, height: 1 }, srgb(0xDC, 0x26, 0x26))
+    let cropped = crop_surface(tiny, PixelRect { x: 0, y: 0, width: 2, height: 2 })
+    clear_surface(mut surface, srgb(0, 0, 0))
+    blit_zoom_nearest(mut surface, cropped, PixelRect { x: 0, y: 0, width: 2, height: 2 }, 2, 2, 4)
+    assert pixel_at(surface, 5, 5) == (0x25, 0x63, 0xEB, 255)
+    assert pixel_at(surface, 6, 6) == (0xDC, 0x26, 0x26, 255)
+    assert pixel_at(surface, 9, 9) == (0xDC, 0x26, 0x26, 255)
+    assert pixel_at(surface, 10, 10) == (0, 0, 0, 255)
+
+    // PNG encoding emits the 8-byte signature and restores the surface pixel buffer intact.
+    let png = encode_png(mut surface)?
+    assert surface.pixels.len() == 16 * 16 * 4
+    assert pixel_at(surface, 6, 6) == (0xDC, 0x26, 0x26, 255)
+    assert png.len() > 8
+    assert png[0] == 0x89
+    assert png[1] == 0x50
+    assert png[2] == 0x4E
+    assert png[3] == 0x47
+    assert png[4] == 0x0D
+    assert png[5] == 0x0A
+    assert png[6] == 0x1A
+    assert png[7] == 0x0A
+}
+
+test "draw_inline_icon renders all six deterministic icons and wraps modulo six" {
+    let lut = new_srgb_lut()
+    let bg = srgb(0xFF, 0xFF, 0xFF)
+    let first = new_surface(16, 16)
+    let wrapped = new_surface(16, 16)
+    let rect = PixelRect { x: 0, y: 0, width: 16, height: 16 }
+    let clip = surface_clip(first)
+    let all_non_empty = true
+    let all_periodic = true
+    for id in 0..6u32 {
+        clear_surface(mut first, bg)
+        clear_surface(mut wrapped, bg)
+        draw_inline_icon(mut first, lut, rect, id, clip)
+        draw_inline_icon(mut wrapped, lut, rect, id + 6, clip)
+        if count_non_matching_pixels(first, bg) == 0 { all_non_empty = false }
+        if !bytes_equal(first.pixels.view_of(), wrapped.pixels.view_of()) { all_periodic = false }
+    }
+    assert all_non_empty
+    assert all_periodic
+
+    clear_surface(mut first, bg)
+    draw_inline_icon(mut first, lut, rect, 0, ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 })
+    assert count_non_matching_pixels(first, bg) == 0
+}
+
+test "GlyphCache skips empty glyphs, touches hits, handles reset, and falls back to scratch" {
+    let (face, _, raster_store) = synth_stores()?
+    let cache = new_glyph_cache()?
+    let space_key = GlyphKey {
+        face,
+        glyph: font.GlyphId.from_u16(1),
+        ppem_q6: quantize_ppem_q6(16.0),
+        phase_x: 0,
+        lum_bucket: 0,
+        mode: .Smoothed,
+    }
+    let space_res = resolve_glyph(mut cache, raster_store, space_key)?
+    assert space_res is .Empty
+    assert cache.pages.is_empty()
+    assert cache.atlas.page_count() == 1
+    assert find_cached_glyph(cache, space_key) == .Some(.Empty)
+    let .Some(page_after_space) = cache.atlas.page(0) else { assert false; return }
+    assert page_after_space.last_used_frame == 0
+
+    let a_key = GlyphKey {
+        face,
+        glyph: font.GlyphId.from_u16(2),
+        ppem_q6: quantize_ppem_q6(16.0),
+        phase_x: 0,
+        lum_bucket: 0,
+        mode: .Smoothed,
+    }
+    let first = resolve_glyph(mut cache, raster_store, a_key)?
+    assert first is .Atlas
+    assert cache.pages.len() == 1
+    assert cache.atlas.page_count() == 1
+    begin_frame(mut cache)
+    let second = resolve_glyph(mut cache, raster_store, a_key)?
+    assert second == first
+    let .Some(page_after_hit) = cache.atlas.page(0) else { assert false; return }
+    assert page_after_hit.last_used_frame == cache.frame
+
+    let old_gen = page_after_hit.generation
+    cache.atlas.reset()
+    let after_reset = resolve_glyph(mut cache, raster_store, a_key)?
+    assert after_reset is .Atlas
+    let .Some(page_after_reset) = cache.atlas.page(0) else { assert false; return }
+    assert page_after_reset.generation > old_gen
+    assert cache.pages[0].generation == page_after_reset.generation
+
+    // Oversized glyph on a tiny atlas skips placement and blits straight from scratch.
+    let tiny_cache = new_glyph_cache_with(font.Atlas.Config {
+        width: 8,
+        initial_height: 8,
+        max_height: 8,
+        max_pages: 1,
+    })?
+    let big_key = GlyphKey {
+        face,
+        glyph: font.GlyphId.from_u16(2),
+        ppem_q6: quantize_ppem_q6(32.0),
+        phase_x: 0,
+        lum_bucket: 0,
+        mode: .Crisp,
+    }
+    let lut = new_srgb_lut()
+    let surface = new_surface(40, 40)
+    let bg = srgb(0xFF, 0xFF, 0xFF)
+    clear_surface(mut surface, bg)
+    let big_res = resolve_glyph(mut tiny_cache, raster_store, big_key)?
+    assert big_res is .Scratch
+    let clip = surface_clip(surface)
+    blit_cached_glyph(
+        mut surface, lut, raster_store, mut tiny_cache, big_key,
+        4, 32, srgb(0, 0, 0), clip,
+    )?
+    assert count_non_matching_pixels(surface, bg) > 0
+}
+
+test "BOM, verse prefix, heading, red-letter, and tag formatting helpers behave cleanly" {
+    let bom: [u8; 5] = [0xEF, 0xBB, 0xBF, '1', ':']
+    let no_bom: [u8; 3] = [0xEF, 0xBB, 0x00]
+    assert utf8_bom_offset([]) == 0
+    assert utf8_bom_offset(no_bom[0..3]) == 0
+    assert utf8_bom_offset(bom[0..5]) == 3
+
+    assert parse_verse_prefix("1:1 In the beginning") == .Some(4)
+    assert parse_verse_prefix("119:176 I have gone") == .Some(8)
+    assert parse_verse_prefix("1:1") is .None
+    assert parse_verse_prefix(":1 text") is .None
+    assert parse_verse_prefix("1: text") is .None
+    assert parse_verse_prefix("  23:2 indented") is .None
+    assert parse_verse_prefix("Genesis") is .None
+
+    assert is_book_heading("The First Book of Moses: Called Genesis")
+    assert is_book_heading("Psalm 23")
+    assert !is_book_heading("1:1 In the beginning")
+
+    let roles: Vec<typeset.RoleRange> = Vec.new()
+    let gen3: [u8] = "1:3 And God said, Let there be light."
+    red_letter_roles_into(gen3, .On, mut roles)
+    assert roles.len() == 1
+    assert roles[0].start == 18
+    assert roles[0].end == gen3.len().to_u32()
+    assert roles[0].role == ROLE_RED_LETTER
+
+    red_letter_roles_into(gen3, .Off, mut roles)
+    assert roles.is_empty()
+
+    let unto_comma: [u8] = "He said unto them, Peace be still."
+    red_letter_roles_into(unto_comma, .On, mut roles)
+    assert roles.len() == 1
+    assert roles[0].start == 19
+
+    let unto_plain: [u8] = "He said unto him follow me"
+    red_letter_roles_into(unto_plain, .On, mut roles)
+    assert roles.len() == 1
+    assert roles[0].start == 13
+
+    let saying: [u8] = "spake, saying, Blessed"
+    red_letter_roles_into(saying, .On, mut roles)
+    assert roles.len() == 1
+    assert roles[0].start == 15
+
+    let saith: [u8] = "Jesus saith, Come"
+    red_letter_roles_into(saith, .On, mut roles)
+    assert roles.len() == 1
+    assert roles[0].start == 13
+
+    red_letter_roles_into("No speech marker here.", .On, mut roles)
+    assert roles.is_empty()
+
+    let calt = font.Tag.from_bytes(['c', 'a', 'l', 't'])
+    assert format_tag(calt) == "calt"
+    assert format_tag(font.Tag.from_bytes(['a', 0x01, 'b', 0x7F])) == "a?b?"
+    let msg = format_typeset_error(.Shape(.UnsupportedFeature(calt)))
+    assert std.bytes.find(msg, 0, msg.len(), "(calt)") < msg.len()
+
+    let code = std.bytes.Bytes.new()
+    push_srgb_code(mut code, srgb(0x25, 0x63, 0xEB))
+    assert bytes_equal(code.view_of(), "#2563EB")
+}
+
+test "sample book opens with BOM skip, styles lines lazily, and resizes with zero anchor drift" {
+    let .Some(face) = font.FaceId.from_u32(0) else { assert false; return }
+    let faces = uniform_faces(face)
+    let raw = sample_book_bytes()
+    let with_bom = Vec.with_capacity_u8(raw.len() + 3)
+    with_bom.push(0xEF)
+    with_bom.push(0xBB)
+    with_bom.push(0xBF)
+    for byte in raw { with_bom.push(byte) }
+
+    provide { shape.Shaper.Fixed(500, 1000) } {
+        let scratch = new_layout_scratch()
+        let viewport_h = typeset.Unit.points(120)
+        let overscan = typeset.Unit.points(60)
+        let doc = open_book_from_bytes(
+            move with_bom, faces, 680.0, viewport_h, overscan, .Top, mut scratch,
+        )?
+        assert doc.text_start == 3
+        assert doc.galley.len() == 28
+        let .Some(para0) = typeset.ParagraphId.from_u32(0) else { assert false; return }
+        let .Some(para1) = typeset.ParagraphId.from_u32(1) else { assert false; return }
+        let .Some(para2) = typeset.ParagraphId.from_u32(2) else { assert false; return }
+        {
+            let text = doc.bytes.view_range(doc.text_start, doc.bytes.len())
+            let .Some(first_verse) = find_first_verse_paragraph(text, doc.galley)
+                else { assert false; return }
+            assert first_verse.to_u32() == 2
+            let .Some(reading_start) = find_reading_start(text, doc.galley)
+                else { assert false; return }
+            assert reading_start.to_u32() == 0
+
+            let .Some(l0) = doc.galley.layout(para0) else { assert false; return }
+            let .Some(l1) = doc.galley.layout(para1) else { assert false; return }
+            let .Some(l2) = doc.galley.layout(para2) else { assert false; return }
+            assert has_run_tag(l0, TAG_HEADING)
+            assert l1.height() == typeset.Unit.points(10)
+            assert has_run_tag(l2, TAG_VERSE_NUM)
+            assert has_run_tag(l2, TAG_BODY)
+        }
+
+        // Scroll into the middle of the sample book and verify 680 -> 520 -> 760 drift == 0.
+        doc.scroll_y = typeset.Unit.points(100)
+        let _ = ensure_book_visible(mut doc, viewport_h, overscan, .None, mut scratch)?
+        let drift_520 = resize_book(mut doc, 520.0, viewport_h, overscan, mut scratch)?
+        let drift_760 = resize_book(mut doc, 760.0, viewport_h, overscan, mut scratch)?
+        assert drift_520 == 0
+        assert drift_760 == 0
+
+        // Indented Psalm 23:2 (paragraph 11) gets hanging [16 pt, 36 pt] LineBand indents.
+        let _ = resize_book(mut doc, 320.0, viewport_h, overscan, mut scratch)?
+        premeasure_book_range(mut doc, 11, 12, mut scratch)?
+        {
+            let .Some(para11) = typeset.ParagraphId.from_u32(11) else { assert false; return }
+            let .Some(l11) = doc.galley.layout(para11) else { assert false; return }
+            assert l11.line_count() >= 2
+            let .Some(line0) = l11.line(0) else { assert false; return }
+            let .Some(line1) = l11.line(1) else { assert false; return }
+            assert line0.x == typeset.Unit.points(16)
+            assert line1.x == typeset.Unit.points(36)
+        }
+
+        // Toggling poetry on indents non-heading verse lines too.
+        doc.poetry = .On
+        let _ = resize_book(mut doc, 320.0, viewport_h, overscan, mut scratch)?
+        premeasure_book_range(mut doc, 2, 3, mut scratch)?
+        let .Some(l2_poetry) = doc.galley.layout(para2) else { assert false; return }
+        let .Some(v_line0) = l2_poetry.line(0) else { assert false; return }
+        assert v_line0.x == typeset.Unit.points(16)
+    }
+}
+
+test "feed builds 64 and 10,000 messages with inline boxes and normalized cross-message selection" {
+    let .Some(face) = font.FaceId.from_u32(0) else { assert false; return }
+    let faces = uniform_faces(face)
+    provide { shape.Shaper.Fixed(500, 1000) } {
+        let scratch = new_layout_scratch()
+        let viewport_h = typeset.Unit.points(660)
+        let overscan = typeset.Unit.points(330)
+        let feed = open_feed_doc(64, faces, 760.0, viewport_h, overscan, mut scratch)?
+        assert feed.galley.len() == 64
+
+        let expected_boxes: [u64; 4] = [1, 2, 1, 2]
+        let roles: Vec<typeset.RoleRange> = Vec.new()
+        let slices: Vec<typeset.PaintSlice> = Vec.new()
+        let boxes_ok = true
+        let roles_ok = true
+        for i in 0..4u32 {
+            let .Some(id) = typeset.ParagraphId.from_u32(i) else { assert false; return }
+            let .Some(layout) = feed.galley.layout(id) else { assert false; return }
+            if count_layout_boxes(layout) != expected_boxes[i.to_u64()] { boxes_ok = false }
+            feed_roles_into(i, mut roles)?
+            let saw_code = false
+            let saw_mention = false
+            for li in 0..layout.line_count() {
+                layout.paint_slices_into(li, roles.view_of(), mut slices)
+                if has_slice_role(slices.view_of(), ROLE_CODE_PILL) { saw_code = true }
+                if has_slice_role(slices.view_of(), ROLE_MENTION_PILL) { saw_mention = true }
+            }
+            if !saw_code || !saw_mention { roles_ok = false }
+        }
+        assert boxes_ok
+        assert roles_ok
+
+        // Forward and backward cross-message selection via feed_hit_test match identically.
+        let .Some(forward) = sample_feed_selection(feed, 1080.0) else { assert false; return }
+        assert forward.anchor_paragraph == 1
+        assert forward.caret_paragraph == 3
+        let backward = Selection {
+            anchor_paragraph: forward.caret_paragraph,
+            anchor_byte: forward.caret_byte,
+            caret_paragraph: forward.anchor_paragraph,
+            caret_byte: forward.anchor_byte,
+        }
+        let rects: Vec<typeset.Rect> = Vec.new()
+        let matches_both = true
+        let total_rects: u64 = 0
+        for p in 0..5u32 {
+            let .Some(id) = typeset.ParagraphId.from_u32(p) else { assert false; return }
+            let .Some(range) = feed.galley.paragraph_range(id) else { assert false; return }
+            let fwd = selection_for_paragraph(.Some(forward), p, range.len())
+            let bwd = selection_for_paragraph(.Some(backward), p, range.len())
+            if fwd != bwd { matches_both = false }
+            if p == 0 || p == 4 {
+                if fwd is .Some { matches_both = false }
+            } else if fwd is .Some((from, to)) {
+                let .Some(layout) = feed.galley.layout(id) else { assert false; return }
+                layout.selection_rects_into(from, to, mut rects)
+                total_rects += rects.len()
+            } else {
+                matches_both = false
+            }
+        }
+        assert matches_both
+        assert total_rects >= 3
+
+        let big = open_feed_doc(
+            FEED_DEFAULT_COUNT, faces, 760.0, viewport_h, overscan, mut scratch,
+        )?
+        assert big.galley.len() == 10_000
+        assert big.galley.exact_count() > 0
+        assert big.galley.exact_count() < 200
+    }
+}
+
+test "specimen sheet renders compare image and TSV manifest on synthetic SFNT" {
+    let (face, shaper_store, raster_store) = synth_stores()?
+    let faces = uniform_faces(face)
+    let lut = new_srgb_lut()
+    let features = default_shape_features()
+    provide { shape.Shaper.Pure(move shaper_store) } {
+        let cache = new_glyph_cache()?
+        let scratch = new_layout_scratch()
+        let paint = new_paint_scratch()
+        let manifest = std.bytes.Bytes.new()
+        let smoothed = new_surface(0, 0)
+        let crisp = new_surface(0, 0)
+        render_specimen_sheet(
+            mut smoothed, lut, raster_store, mut cache, faces, features.view_of(),
+            0.25, .Smoothed, .On, mut manifest, mut scratch, mut paint,
+        )?
+        render_specimen_sheet(
+            mut crisp, lut, raster_store, mut cache, faces, features.view_of(),
+            0.25, .Crisp, .Off, mut manifest, mut scratch, mut paint,
+        )?
+        assert smoothed.width == 240
+        assert smoothed.height == 280
+        let compared = render_specimen_compare(smoothed, crisp, 0.25)
+        assert compared.width == 481
+        assert compared.height == 280
+        let header: [u8] = "panel\tfont_key\tsize_pt\tx_pt\ty_pt\tbg_hex\tfg_hex\ttext\n"
+        assert std.bytes.starts_with(manifest.view_of(), header)
+        assert manifest.len() > header.len() + 200
+    }
+}
+
+test "CLI parser accepts valid flag combinations and rejects invalid inputs" {
+    let help_long: [str; 1] = ["--help"]
+    let help_short: [str; 1] = ["-h"]
+    assert parse_cli_args(help_long[0..1])? == .Help
+    assert parse_cli_args(help_short[0..1])? == .Help
+
+    let interactive: [str; 2] = ["--fonts", "/fonts"]
+    let act_i = parse_cli_args(interactive[0..2])?
+    assert act_i == .Run(CliConfig {
+        fonts_dir: "/fonts",
+        book_path: .None,
+        specimen_dir: .None,
+        bench: .Off,
+        rounds: 9,
+    })
+
+    let bench_args: [str; 7] = [
+        "--fonts", "/fonts", "--book", "/book.txt", "--bench", "--rounds", "1",
+    ]
+    assert parse_cli_args(bench_args[0..7])? == .Run(CliConfig {
+        fonts_dir: "/fonts",
+        book_path: .Some("/book.txt"),
+        specimen_dir: .None,
+        bench: .On,
+        rounds: 1,
+    })
+
+    let both_args: [str; 9] = [
+        "--fonts", "/f", "--book", "/b", "--bench", "--rounds", "100", "--specimen", "/out",
+    ]
+    assert parse_cli_args(both_args[0..9])? == .Run(CliConfig {
+        fonts_dir: "/f",
+        book_path: .Some("/b"),
+        specimen_dir: .Some("/out"),
+        bench: .On,
+        rounds: 100,
+    })
+
+    let spec_only: [str; 4] = ["--fonts", "/f", "--specimen", "/out"]
+    assert parse_cli_args(spec_only[0..4])? == .Run(CliConfig {
+        fonts_dir: "/f",
+        book_path: .None,
+        specimen_dir: .Some("/out"),
+        bench: .Off,
+        rounds: 9,
+    })
+
+    assert (try parse_cli_args([])) is .Err
+    let no_book: [str; 3] = ["--fonts", "/f", "--bench"]
+    assert (try parse_cli_args(no_book[0..3])) is .Err
+    let r_zero: [str; 4] = ["--fonts", "/f", "--rounds", "0"]
+    assert (try parse_cli_args(r_zero[0..4])) is .Err
+    let r_high: [str; 4] = ["--fonts", "/f", "--rounds", "101"]
+    assert (try parse_cli_args(r_high[0..4])) is .Err
+    let r_nan: [str; 4] = ["--fonts", "/f", "--rounds", "abc"]
+    assert (try parse_cli_args(r_nan[0..4])) is .Err
+    let r_ovf: [str; 4] = ["--fonts", "/f", "--rounds", "99999999999999999999999"]
+    assert (try parse_cli_args(r_ovf[0..4])) is .Err
+    let miss_fonts: [str; 1] = ["--fonts"]
+    assert (try parse_cli_args(miss_fonts[0..1])) is .Err
+    let empty_fonts: [str; 2] = ["--fonts", ""]
+    assert (try parse_cli_args(empty_fonts[0..2])) is .Err
+    let miss_book: [str; 3] = ["--fonts", "/f", "--book"]
+    assert (try parse_cli_args(miss_book[0..3])) is .Err
+    let miss_spec: [str; 3] = ["--fonts", "/f", "--specimen"]
+    assert (try parse_cli_args(miss_spec[0..3])) is .Err
+    let miss_rounds: [str; 3] = ["--fonts", "/f", "--rounds"]
+    assert (try parse_cli_args(miss_rounds[0..3])) is .Err
+    let dup_fonts: [str; 4] = ["--fonts", "/a", "--fonts", "/b"]
+    assert (try parse_cli_args(dup_fonts[0..4])) is .Err
+    let unknown: [str; 3] = ["--fonts", "/f", "--bogus"]
+    assert (try parse_cli_args(unknown[0..3])) is .Err
+    let positional: [str; 3] = ["--fonts", "/f", "extra"]
+    assert (try parse_cli_args(positional[0..3])) is .Err
+
+    let empty_samples: Vec<u64> = Vec.new()
+    assert compute_stats(mut empty_samples).count == 0
+    let samples: Vec<u64> = [90, 10, 50, 30, 70, 20, 80, 40, 100, 60]
+    let stats = compute_stats(mut samples)
+    assert stats.count == 10
+    assert stats.min_ns == 10
+    assert stats.p50_ns == 50
+    assert stats.p95_ns == 100
+    assert stats.p99_ns == 100
+    assert stats.max_ns == 100
+}
+
+test "warm Surface compositing and warm Galley draw perform zero heap allocations" {
+    let lut = new_srgb_lut()
+    let surface = new_surface(64, 64)
+    let source = new_surface(4, 4)
+    clear_surface(mut source, srgb(0xD9, 0x77, 0x06))
+    let mask_bytes: [u8; 8] = [0, 64, 128, 255, 255, 192, 32, 0]
+    let _ = warm_surface_composite_zero_alloc(mut surface, source, lut, mask_bytes[0..8])
+    let first_byte = warm_surface_composite_zero_alloc(mut surface, source, lut, mask_bytes[0..8])
+    assert first_byte == 255
+
+    let (face, shaper_store, raster_store) = synth_stores()?
+    let text: [u8] = "AB BA AB\nBA AB BA\nA B A B\nBB AA BB\n"
+    let features = default_shape_features()
+    let styles: [typeset.Style; 1] = [typeset.Style {
+        face,
+        size: typeset.Unit.points(14),
+        line_height: .Some(typeset.Unit.points(20)),
+        inline_padding: typeset.Unit.points(2),
+        features: typeset.Range { start: 0, end: features.len().to_u32() },
+    }]
+    let roles: [typeset.RoleRange; 2] = [
+        typeset.RoleRange { start: 0, end: 2, role: ROLE_CODE_PILL },
+        typeset.RoleRange { start: 3, end: 5, role: ROLE_RED_LETTER },
+    ]
+    provide { shape.Shaper.Pure(move shaper_store) } {
+        let scratch = new_layout_scratch()
+        let galley = build_galley(
+            text,
+            typeset.Galley.Estimate { line_height: typeset.Unit.points(20), bytes_per_line: 16 },
+        )?
+        let engine = std.mem.replace(mut scratch.engine, typeset.Scratch.new())
+        let shaped = std.mem.replace(mut scratch.shaped, typeset.ShapedParagraph.new())
+        let style_id = require_style_id(0)?
+        for i in 0..galley.len() {
+            let .Some(id) = typeset.ParagraphId.from_u32(i.to_u32()) else { assert false; return }
+            let .Some(range) = galley.paragraph_range(id) else { assert false; return }
+            let line = text[range.start.to_u64()..range.end.to_u64()]
+            let spans: [typeset.Span; 1] = [typeset.Span {
+                start: 0,
+                end: line.len().to_u32(),
+                style: style_id,
+                tag: TAG_BODY,
+            }]
+            let input = typeset.Input {
+                text: line,
+                styles: styles[0..1],
+                spans: spans[0..1],
+                inline_boxes: [],
+                features: features.view_of(),
+                coordinates: [],
+            }
+            let laid = shape_and_layout(
+                i.to_u32(), input, typeset.Layout.Options { max_width: typeset.Unit.points(120) },
+                [], mut engine, mut shaped,
+            )?
+            let _ = install_layout(mut galley, id, move laid, .None)?
+        }
+        scratch.engine = move engine
+        scratch.shaped = move shaped
+
+        let canvas = new_surface(128, 64)
+        let cache = new_glyph_cache()?
+        let paint = new_paint_scratch()
+        let pending: Vec<typeset.ParagraphId> = Vec.with_capacity(8)
+        let viewport_h = typeset.Unit.points(60)
+        let palette = palette_for_theme(.Light)
+        let clip = surface_clip(canvas)
+
+        // Warm every paragraph's glyphs, paint slices, and selection rects before budgeting.
+        begin_frame(mut cache)
+        for i in 0..galley.len() {
+            let .Some(id) = typeset.ParagraphId.from_u32(i.to_u32()) else { assert false; return }
+            let .Some(layout) = galley.layout(id) else { assert false; return }
+            let params = DrawParams {
+                origin_x_px: 4.25,
+                origin_y_units: typeset.Unit.ZERO,
+                scroll_y: typeset.Unit.ZERO,
+                top_offset_px: 2.0,
+                scale: 1.0,
+                mode: .Smoothed,
+                ink: .FromPalette,
+            }
+            draw_layout(
+                mut canvas, lut, raster_store, mut cache, layout, styles[0..1], params, palette,
+                clip, roles[0..2], .Some((0, 4)), mut paint,
+            )?
+        }
+
+        let score0 = warm_galley_draw_zero_alloc(
+            mut canvas, lut, raster_store, mut cache, galley, styles[0..1], roles[0..2],
+            typeset.Unit.ZERO, viewport_h, mut pending, mut paint,
+        )?
+        let score1 = warm_galley_draw_zero_alloc(
+            mut canvas, lut, raster_store, mut cache, galley, styles[0..1], roles[0..2],
+            typeset.Unit.points(12), viewport_h, mut pending, mut paint,
+        )?
+        assert pending.is_empty()
+        assert score0 >= 4
+        assert score1 >= 4
+        assert count_non_matching_pixels(canvas, palette.background) > 0
+    }
+}

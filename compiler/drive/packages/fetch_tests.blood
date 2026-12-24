@@ -7043,6 +7043,287 @@ fi
     }
 }
 
+test "mirror writes preserve exact ref case in packed-refs and ignore legacy v1 mirrors" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "0")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "")
+        blood.drive_core.host_setenv("BLOOD_TOOLCHAIN_REPO", "")
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-ref-packed")?
+        defer { pf_cleanup(root) }
+        let cache = "$root/cache"
+        let cache_official = "$root/cache-official"
+        let source = "$root/source.git"
+        let source_url = local_file_url(source)
+        let work = "$root/work"
+        std.sys.Fs.make_dir_all(work)?
+        pf_write("$work/package.blood", "Package { name: \"lib\", version: \"1.0.0\" }\n")
+        pf_write("$work/main.blood", "namespace lib\npub fn v() -> u64 { 1 }\n")
+        let _ = pf_git(["init", "-b", "main", "--", work.clone()])?
+        let _ = pf_git(["-C", work.clone(), "add", "--", "."])?
+        let tree = pf_git(["-C", work.clone(), "write-tree"])?.trim()
+        let c1 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c1"])?.trim()
+        let c2 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c2"])?.trim()
+        let c3 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c3"])?.trim()
+        let c4 = pf_git(["-C", work.clone(), "-c", "user.name=fixture", "-c", "user.email=fixture@example.test", "commit-tree", tree.clone(), "-m", "c4"])?.trim()
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/heads/main", c1.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed1", c1.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed2", c2.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed3", c3.clone()])?
+        let _ = pf_git(["-C", work.clone(), "update-ref", "refs/tags/seed4", c4.clone()])?
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", work.clone(), source.clone()], .File)?
+        pf_cleanup("$source/refs")
+        std.sys.Fs.make_dir_all("$source/refs/heads")?
+        std.sys.Fs.make_dir_all("$source/refs/tags")?
+        let initial_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        initial_refs.push("${c2} refs/Heads/topic\n")
+        initial_refs.push("${c2} refs/Tags/topic\n")
+        initial_refs.push("${c1} refs/heads/main\n")
+        initial_refs.push("${c1} refs/tags/New/a\n")
+        initial_refs.push("${c1} refs/tags/v1-case\n")
+        std.sys.Fs.write_atomic("$source/packed-refs", std.bytes.of_str(initial_refs))?
+        assert !pkg_git_has_loose_refs(source)?
+
+        // A mirror left at the retired v1 domain path is invisible to offline lookups.
+        std.sys.Fs.make_dir_all(pkg_git_cache_dir(cache))?
+        let legacy_key = blood.digest("blood.pkg.git-mirror.v1", source_url).hex()
+        let legacy_mirror = "${pkg_git_cache_dir(cache)}/$legacy_key.git"
+        let _ = pkg_cache_git(["clone", "--bare", "--no-hardlinks", "--no-local", "--", source.clone(), legacy_mirror.clone()], .File)?
+        let mirror = pkg_git_mirror_dir(cache, source_url)
+        assert legacy_mirror != mirror
+        let legacy_on_ref = pkg_git_commit_on_a_ref(cache, source_url, c2, true, .Allow)?
+        assert !legacy_on_ref
+        let legacy_offline_why = try {
+            let _ = pkg_git_resolve_rev(cache, source_url, "refs/tags/topic", true, .Allow)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert legacy_offline_why.contains("mirror absent")
+
+        // Raw ref updates write sorted packed-refs with exact case and no loose ref files.
+        let pass_raw = PkgCheckouts {}
+        defer pkg_checkouts_drop(pass_raw)
+        let got_heads_raw = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: source_url.clone(), rev: "refs/Heads/topic", hash: "" }, true, mut pass_raw)?
+        assert got_heads_raw.commit == c2
+        let got_tags_raw = pkg_fetch_in(cache, blood.drive_core.LockedDep { name: "lib", url: source_url.clone(), rev: "refs/Tags/topic", hash: "" }, true, mut pass_raw)?
+        assert got_tags_raw.commit == c2
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert pkg_git_local_exact_ref(mirror, "refs/Heads/topic") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/Tags/topic") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/topic") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/heads/topic") is .None
+
+        // Differently cased locked ref names do not satisfy branch/tag reachability and mint no
+        // receipts.
+        let locked_tag = blood.drive_core.LockedDep { name: "lib", url: source_url.clone(), ref: "refs/tags/topic", rev: c2.clone(), commit: c2.clone(), hash: got_tags_raw.hash.clone() }
+        let locked_branch = blood.drive_core.LockedDep { name: "lib", url: source_url.clone(), ref: "refs/heads/topic", rev: c2.clone(), commit: c2.clone(), hash: got_tags_raw.hash.clone() }
+        let pass_locked_offline = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(pass_locked_offline)
+        let locked_tag_offline_why = try {
+            let _ = pkg_fetch_in(cache, locked_tag, true, mut pass_locked_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert locked_tag_offline_why.contains("not on any branch or tag")
+        let locked_branch_offline_why = try {
+            let _ = pkg_fetch_in(cache, locked_branch, true, mut pass_locked_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert locked_branch_offline_why.contains("not on any branch or tag")
+        assert pf_fetch_refused(cache, locked_tag, true, "not on any branch or tag")
+        assert pf_fetch_refused(cache, locked_branch, true, "not on any branch or tag")
+        let (locked_tag_receipt, _) = pkg_fetch_git_receipt(cache, locked_tag)
+        let (locked_branch_receipt, _) = pkg_fetch_git_receipt(cache, locked_branch)
+        assert !std.sys.Fs.exists(locked_tag_receipt)?
+        assert !std.sys.Fs.exists(locked_branch_receipt)?
+
+        // Official overrides resolve exact tag case and redact differently cased pin failures.
+        blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", source_url)
+        let pass_official_raw = PkgCheckouts {}
+        defer pkg_checkouts_drop(pass_official_raw)
+        let got_official_raw = pkg_fetch_in(cache_official, blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: "refs/Tags/topic", hash: "" }, true, mut pass_official_raw)?
+        assert got_official_raw.commit == c2
+        let official_mirror = pkg_git_mirror_dir(cache_official, source_url)
+        assert !pkg_git_has_loose_refs(official_mirror)?
+        assert pkg_git_local_exact_ref(official_mirror, "refs/Tags/topic") == .Some(c2.clone())
+        let official_pinned = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/topic", rev: c2.clone(), commit: c2.clone(), hash: got_official_raw.hash.clone() }
+        let pass_official_offline = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(pass_official_offline)
+        let official_offline_why = try {
+            let _ = pkg_fetch_in(cache_official, official_pinned, true, mut pass_official_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert official_offline_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        let official_online_why = try {
+            let _ = pkg_fetch_one(cache_official, official_pinned, true)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert official_online_why == "failed to resolve 'refs/tags/topic' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        assert !official_offline_why.contains(source)
+        assert !official_offline_why.contains(source_url)
+        assert !official_online_why.contains(source)
+        assert !official_online_why.contains(source_url)
+        let (official_tag_receipt_path, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/topic", c2)
+        let (official_ref_receipt_path, _) = pkg_fetch_git_receipt(cache_official, official_pinned)
+        assert !std.sys.Fs.exists(official_tag_receipt_path)?
+        assert !std.sys.Fs.exists(official_ref_receipt_path)?
+
+        // Refresh trims heads/tags into sorted packed-refs while preserving colliding-case names.
+        let refreshed_refs = "# pack-refs with: peeled fully-peeled sorted \n"
+        refreshed_refs.push("${c2} refs/Heads/topic\n")
+        refreshed_refs.push("${c2} refs/Tags/topic\n")
+        refreshed_refs.push("${c1} refs/heads/main\n")
+        refreshed_refs.push("${c1} refs/tags/Fresh/one\n")
+        refreshed_refs.push("${c1} refs/tags/New/a\n")
+        refreshed_refs.push("${c4} refs/tags/V1-case\n")
+        refreshed_refs.push("${c3} refs/tags/fresh/two\n")
+        refreshed_refs.push("${c3} refs/tags/new/b\n")
+        refreshed_refs.push("${c1} refs/tags/v1-case\n")
+        std.sys.Fs.write_atomic("$source/packed-refs", std.bytes.of_str(refreshed_refs))?
+        assert !pkg_git_has_loose_refs(source)?
+        let c2_on_ref_after_refresh = pkg_git_commit_on_a_ref(cache, source_url, c2, false, .Allow)?
+        assert !c2_on_ref_after_refresh
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/New/a") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/new/b") == .Some(c3.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/New/b") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/Fresh/one") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/fresh/two") == .Some(c3.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/Fresh/two") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/v1-case") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/V1-case") == .Some(c4.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/Tags/topic") == .Some(c2.clone())
+        let c3_reachable_offline = pkg_git_commit_on_a_ref(cache, source_url, c3, true, .Allow)?
+        assert c3_reachable_offline
+        let c4_reachable_offline = pkg_git_commit_on_a_ref(cache, source_url, c4, true, .Allow)?
+        assert c4_reachable_offline
+        let c2_reachable_offline = pkg_git_commit_on_a_ref(cache, source_url, c2, true, .Allow)?
+        assert !c2_reachable_offline
+
+        let official_c2_after_refresh = pkg_git_commit_on_a_ref(cache_official, source_url, c2, false, .Allow)?
+        assert !official_c2_after_refresh
+        assert !pkg_git_has_loose_refs(official_mirror)?
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/Fresh/one") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/fresh/two") == .Some(c3.clone())
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/V1-case") == .Some(c4.clone())
+        assert pkg_git_local_exact_ref(official_mirror, "refs/Tags/topic") == .Some(c2.clone())
+        let official_fresh_wrong = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/Fresh/two", rev: c3.clone(), commit: c3.clone(), hash: got_official_raw.hash.clone() }
+        let pass_fresh_wrong_offline = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(pass_fresh_wrong_offline)
+        let official_fresh_wrong_offline_why = try {
+            let _ = pkg_fetch_in(cache_official, official_fresh_wrong, true, mut pass_fresh_wrong_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert official_fresh_wrong_offline_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        let official_fresh_wrong_online_why = try {
+            let _ = pkg_fetch_one(cache_official, official_fresh_wrong, true)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert official_fresh_wrong_online_why == "failed to resolve 'refs/tags/Fresh/two' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        assert !official_fresh_wrong_offline_why.contains(source)
+        assert !official_fresh_wrong_offline_why.contains(source_url)
+        assert !official_fresh_wrong_online_why.contains(source)
+        assert !official_fresh_wrong_online_why.contains(source_url)
+        let (official_fresh_upper_tag_receipt, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/Fresh/two", c3)
+        let (official_fresh_wrong_ref_receipt, _) = pkg_fetch_git_receipt(cache_official, official_fresh_wrong)
+        assert !std.sys.Fs.exists(official_fresh_upper_tag_receipt)?
+        assert !std.sys.Fs.exists(official_fresh_wrong_ref_receipt)?
+        let official_fresh_right = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/fresh/two", rev: c3.clone(), commit: c3.clone(), hash: got_official_raw.hash.clone() }
+        let pass_fresh_right_offline = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(pass_fresh_right_offline)
+        let got_official_fresh = pkg_fetch_in(cache_official, official_fresh_right, true, mut pass_fresh_right_offline)?
+        assert got_official_fresh.commit == c3
+        let (official_fresh_lower_tag_receipt, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/fresh/two", c3)
+        assert official_fresh_lower_tag_receipt != official_fresh_upper_tag_receipt
+        assert std.sys.Fs.exists(official_fresh_lower_tag_receipt)?
+        assert pkg_official_tag_receipt_matches(cache_official, official_fresh_right)
+        assert !std.sys.Fs.exists(official_fresh_upper_tag_receipt)?
+        assert !pkg_official_tag_receipt_matches(cache_official, official_fresh_wrong)
+        assert std.sys.Fs.exists(official_fresh_wrong_ref_receipt)?
+
+        // Direct cached ref updates evict directory/file conflicts and pack stray loose refs.
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/custom/loose", c1.clone()])?
+        assert pkg_git_has_loose_refs(mirror)?
+        pkg_git_update_cached_ref(mirror, "refs/custom/df/sub", c3)?
+        assert !pkg_git_has_loose_refs(mirror)?
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/loose") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") == .Some(c3.clone())
+        pkg_git_update_cached_ref(mirror, "refs/custom/df", c1)?
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") is .None
+        assert !pkg_git_has_loose_refs(mirror)?
+        pkg_git_update_cached_ref(mirror, "refs/custom/df/sub", c4)?
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/custom/df/sub") == .Some(c4.clone())
+        assert !pkg_git_has_loose_refs(mirror)?
+        let bad_update_ref_why = try {
+            pkg_git_update_cached_ref(mirror, "refs/tags/bad..name", c1)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert bad_update_ref_why == "unsafe or invalid Git ref update: refs/tags/bad..name"
+        let bad_update_sha_why = try {
+            pkg_git_update_cached_ref(mirror, "refs/custom/bad", "not-a-commit")?
+            ""
+        } catch { PkgFault { why } => why }
+        assert bad_update_sha_why == "unsafe or invalid Git ref update: refs/custom/bad"
+    }
+}
+
+test "ls-remote ref parser rejects malformed, duplicate, and conflicting refs" {
+    let url = "https://example.invalid/lib.git"
+    let oid_a = "1111111111111111111111111111111111111111"
+    let oid_b = "2222222222222222222222222222222222222222"
+    let oid_c = "3333333333333333333333333333333333333333"
+    let valid = "${oid_a}\trefs/tags/v1\n${oid_b}\trefs/tags/v1-rc1\r\n${oid_c}\trefs/heads/main\n"
+    let parsed = pkg_git_parse_ls_remote_refs(valid, url)?
+    assert parsed.len() == 3
+    assert parsed.get_cloned("refs/tags/v1") == .Some(oid_a.clone())
+    assert parsed.get_cloned("refs/tags/v1-rc1") == .Some(oid_b.clone())
+    assert parsed.get_cloned("refs/heads/main") == .Some(oid_c.clone())
+    assert parsed.get_cloned("refs/tags/v1-rc1\r") is .None
+    let empty = pkg_git_parse_ls_remote_refs("", url)?
+    assert empty.len() == 0
+    let duplicate = "${oid_a}\trefs/tags/v1\n${oid_b}\trefs/tags/v1\n"
+    let duplicate_why = try {
+        let _ = pkg_git_parse_ls_remote_refs(duplicate, url)?
+        ""
+    } catch { PkgFault { why } => why }
+    assert duplicate_why == "duplicate Git ref 'refs/tags/v1' advertised by $url"
+    let conflict = "${oid_a}\trefs/tags/v1\n${oid_b}\trefs/tags/v1-rc1\n${oid_c}\trefs/tags/v1/sub\n"
+    let conflict_why = try {
+        let _ = pkg_git_parse_ls_remote_refs(conflict, url)?
+        ""
+    } catch { PkgFault { why } => why }
+    assert conflict_why == "conflicting Git ref 'refs/tags/v1/sub' advertised by $url"
+    let conflict_reverse = "${oid_c}\trefs/tags/v1/sub\n${oid_b}\trefs/tags/v1-rc1\n${oid_a}\trefs/tags/v1\n"
+    let conflict_reverse_why = try {
+        let _ = pkg_git_parse_ls_remote_refs(conflict_reverse, url)?
+        ""
+    } catch { PkgFault { why } => why }
+    assert conflict_reverse_why == "conflicting Git ref 'refs/tags/v1' advertised by $url"
+    let malformed = [
+        "${oid_a}\trefs/Tags/topic\n",
+        "${oid_a}\trefs/Heads/topic\n",
+        "${oid_a}\trefs/pull/1/head\n",
+        "${oid_a}\trefs/tags\n",
+        "${oid_a}\trefs/heads\n",
+        "${oid_a}\trefs/tags/v1^{}\n",
+        "${oid_a}\tHEAD\n",
+        "ABCDEF0123456789ABCDEF0123456789ABCDEF01\trefs/tags/v1\n",
+        "abc123\trefs/tags/v1\n",
+        "${oid_a} refs/tags/v1\n",
+        "${oid_a}\trefs/tags/bad..name\n",
+    ]
+    for bad in malformed {
+        let why = try {
+            let _ = pkg_git_parse_ls_remote_refs(bad, url)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert why == "malformed Git ref advertisement from $url"
+    }
+}
+
 test "pkg lock and add enforce test_deps caps ceilings and root Grant caps bounds" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT"])

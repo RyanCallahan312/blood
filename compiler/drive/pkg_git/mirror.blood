@@ -419,11 +419,271 @@ priv fn pkg_git_check_no_redirect_override(mirror: str, url: str) needs { std.os
     }
 }
 
+priv const PKG_GIT_BATCH_CHECK_CHUNK: u64 = 64
+
+/// Whether any loose ref file exists under `mirror`'s `refs/` tree. Empty directories and a
+/// missing `refs/` directory count as packed-only.
+priv fn pkg_git_has_loose_refs(mirror: str) -> bool needs { std.sys.Fs } fails { PkgFault } {
+    let refs_dir = "$mirror/refs"
+    let .Some(root_st) = pkg_git_lstat_opt(refs_dir, "Git mirror refs directory")? else {
+        return false
+    }
+    if !(root_st.kind is .Dir) { return true }
+    let stack: Vec<str> = [refs_dir]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? break
+        let entries = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot list Git mirror refs $path: $kind" }
+        }
+        for entry in entries {
+            let path = "$dir/${entry.name}"
+            let .Some(st) = pkg_git_lstat_opt(path, "Git mirror ref")? else { continue }
+            if !(st.kind is .Dir) { return true }
+            stack.push(path)
+        }
+    }
+    false
+}
+
+/// Whether `name` conflicts with an existing ref in `refs` across a `/` component boundary in
+/// either direction.
+priv fn pkg_git_has_prefix_conflict(refs: std.BTreeMap<str, str>, name: str) -> bool {
+    let end = name.len()
+    let pos = 0
+    loop {
+        let slash = std.text.find_byte_in(name, pos, end, '/')
+        if slash >= end { break }
+        if refs.contains(name[0..slash].clone()) { return true }
+        pos = slash + 1
+    }
+    let lo = std.Bound<str>.Included("$name/")
+    let hi = std.Bound<str>.Excluded("${name}0")
+    if refs.range_cloned(lo, hi).len() > 0 { return true }
+    false
+}
+
+/// Read `packed-refs` under the exclusive mirror lock after migrating any legacy loose refs with
+/// `git pack-refs --all`, refusing a mirror that still has loose refs or malformed packed-refs.
+priv fn pkg_git_read_packed_refs_locked(mirror: str) -> std.BTreeMap<str, str> needs { std.sys.Fs, std.os.Libc } fails { PkgFault } {
+    if pkg_git_has_loose_refs(mirror)? {
+        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "pack-refs", "--all"], .None)?
+        if pkg_git_has_loose_refs(mirror)? {
+            fail PkgFault { why: "Git mirror $mirror retains unpacked loose refs" }
+        }
+    }
+    let path = "$mirror/packed-refs"
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, std.sys.MAX_CAPTURE_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return std.BTreeMap.new<str, str>() }
+            fail PkgFault { why: "cannot read Git mirror packed-refs $path: $kind" }
+        }
+    }
+    let text = try {
+        std.text.from_utf8(raw.into_vec())?
+    } catch {
+        std.Malformed => fail PkgFault { why: "Git mirror packed-refs is not valid UTF-8: $path" }
+    }
+    let refs = std.BTreeMap.new<str, str>()
+    for line in text.split("\n") {
+        if line == "" || line.starts_with("#") || line.starts_with("^") { continue }
+        let space = std.text.find_byte_in(line, 0, line.len(), ' ')
+        if space >= line.len() { fail PkgFault { why: "malformed Git mirror packed-refs entry in $path" } }
+        let oid = line[0..space]
+        let name = line[space + 1..line.len()]
+        if !pkg_git_is_commit_sha(oid) || !name.starts_with("refs/") || !pkg_git_ref_ok(name) {
+            fail PkgFault { why: "malformed Git mirror packed-refs entry in $path" }
+        }
+        if refs.contains(name.clone()) { fail PkgFault { why: "malformed Git mirror packed-refs entry in $path" } }
+        refs.insert(name.clone(), oid.clone())
+    }
+    refs
+}
+
+/// Atomically replace `mirror`'s `packed-refs` with `refs` in ASCII-sorted key order and a
+/// `sorted` trait header, leaving no loose refs.
+priv fn pkg_git_write_packed_refs_locked(mirror: str, mut refs: std.BTreeMap<str, str>) needs { std.sys.Fs } fails { PkgFault } {
+    let out = std.text.Builder.new()
+    out.push_str("# pack-refs with: sorted \n")
+    loop {
+        let .Some((name, oid)) = refs.pop_first() else { break }
+        out.push_str(oid)
+        out.push_str(" ")
+        out.push_str(name)
+        out.push_byte('\n')
+    }
+    let path = "$mirror/packed-refs"
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(out.finish()))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail PkgFault { why: "cannot write Git mirror packed-refs $path: $kind" }
+    }
+}
+
+/// Parse `git ls-remote --refs --heads --tags` output into exact branch and tag refs, rejecting
+/// malformed advertisements, duplicates, and directory/file conflicts regardless of line order.
+priv fn pkg_git_parse_ls_remote_refs(output: str, url: str) -> std.BTreeMap<str, str> fails { PkgFault } {
+    let refs = std.BTreeMap.new<str, str>()
+    for raw_line in output.split("\n") {
+        let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line }
+        if line == "" { continue }
+        let tab = std.text.find_byte_in(line, 0, line.len(), '\t')
+        if tab >= line.len() {
+            fail PkgFault { why: "malformed Git ref advertisement from $url" }
+        }
+        let oid = line[0..tab]
+        let name = line[tab + 1..line.len()]
+        let scoped = name.starts_with("refs/heads/") || name.starts_with("refs/tags/")
+        if !pkg_git_is_commit_sha(oid) || !scoped || !pkg_git_ref_ok(name) {
+            fail PkgFault { why: "malformed Git ref advertisement from $url" }
+        }
+        if refs.contains(name.clone()) {
+            fail PkgFault { why: "duplicate Git ref '$name' advertised by $url" }
+        }
+        if pkg_git_has_prefix_conflict(refs, name) {
+            fail PkgFault { why: "conflicting Git ref '$name' advertised by $url" }
+        }
+        refs.insert(name.clone(), oid.clone())
+    }
+    refs
+}
+
+/// Verify in bounded `cat-file --batch-check` chunks that every OID fetched for `url` exists in
+/// `mirror` as a commit, tag, tree, or blob.
+priv fn pkg_git_verify_objects_present(mirror: str, oids: Vec<str>, url: str) needs { std.os.Libc } fails { PkgFault } {
+    let pos = 0
+    while pos < oids.len() {
+        let end = if oids.len() - pos > PKG_GIT_BATCH_CHECK_CHUNK { pos + PKG_GIT_BATCH_CHECK_CHUNK } else { oids.len() }
+        let payload = ""
+        for i in pos..end {
+            payload.push(oids[i])
+            payload.push("\n")
+        }
+        let raw = pkg_cache_git_stdin_bytes(
+            ["--git-dir", mirror.clone(), "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            .None,
+            .None,
+            payload,
+        )?
+        let text = try {
+            std.text.from_utf8(raw)?
+        } catch {
+            std.Malformed => fail PkgFault { why: "Git object verification output from $url is not valid UTF-8" }
+        }
+        let lines = text.split("\n")
+        let final_newline = lines[lines.len() - 1] == ""
+        let count = if final_newline { lines.len() - 1 } else { lines.len() }
+        if count != end - pos {
+            fail PkgFault { why: "malformed Git object verification output from $url" }
+        }
+        for j in 0..count {
+            let raw_line = lines[j]
+            let line = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line }
+            let space = std.text.find_byte_in(line, 0, line.len(), ' ')
+            let want = oids[pos + j]
+            if space >= line.len() {
+                fail PkgFault { why: "Git ref object $want missing after fetching $url" }
+            }
+            let got_oid = line[0..space]
+            let kind = line[space + 1..line.len()]
+            let known_kind = kind == "commit" || kind == "tag" || kind == "tree" || kind == "blob"
+            if got_oid != want || !known_kind {
+                fail PkgFault { why: "Git ref object $want missing after fetching $url" }
+            }
+        }
+        pos = end
+    }
+}
+
+/// Refresh `mirror`'s branch and tag refs from `origin` under the exclusive mirror lock: advertise
+/// only `refs/heads/*` and `refs/tags/*`, fetch missing advertised OIDs in
+/// `PKG_GIT_PREFETCH_CHUNK` chunks without a partial-clone filter, verify them, and atomically
+/// replace `packed-refs` in sorted order while preserving non-branch/tag refs.
+priv fn pkg_git_refresh_refs_locked(mirror: str, url: str, proto: PkgGitProto) needs { std.sys.Fs, std.os.Libc } fails { PkgFault } {
+    let ls_out = pkg_cache_git_raw(
+        ["--git-dir", mirror.clone(), "ls-remote", "--refs", "--heads", "--tags", "--", "origin"],
+        proto,
+        .None,
+    )?
+    let remote = pkg_git_parse_ls_remote_refs(ls_out, url)?
+    let existing = pkg_git_read_packed_refs_locked(mirror)?
+    let old_scoped = std.BTreeMap.new<str, str>()
+    let next = std.BTreeMap.new<str, str>()
+    let existing_oids = Set.new<str>()
+    let seen_new = Set.new<str>()
+    let new_oids: Vec<str> = []
+    let to_fetch: Vec<str> = []
+    let changed = false
+    let has_heads = false
+    let has_tags = false
+    loop {
+        let .Some((name, oid)) = existing.pop_first() else { break }
+        let _ = existing_oids.insert(oid.clone())
+        if name.starts_with("refs/heads/") || name.starts_with("refs/tags/") {
+            old_scoped.insert(name.clone(), oid.clone())
+            if !remote.contains(name.clone()) { changed = true }
+        } else {
+            next.insert(name, oid)
+        }
+    }
+    loop {
+        let .Some((name, oid)) = remote.pop_first() else { break }
+        if name.starts_with("refs/heads/") { has_heads = true } else { has_tags = true }
+        let unchanged = old_scoped.get_view(name) is .Some(previous) && previous == oid
+        if !unchanged {
+            changed = true
+            if seen_new.insert(oid.clone()) {
+                new_oids.push(oid.clone())
+                if !existing_oids.contains_str(oid) {
+                    to_fetch.push(oid.clone())
+                }
+            }
+        }
+        next.insert(name, oid)
+    }
+    if has_heads && next.contains("refs/heads") {
+        let _ = next.remove("refs/heads")
+        changed = true
+    }
+    if has_tags && next.contains("refs/tags") {
+        let _ = next.remove("refs/tags")
+        changed = true
+    }
+    if to_fetch.len() > 0 {
+        let pos = 0
+        while pos < to_fetch.len() {
+            let end = if pos + PKG_GIT_PREFETCH_CHUNK < to_fetch.len() { pos + PKG_GIT_PREFETCH_CHUNK } else { to_fetch.len() }
+            let payload = ""
+            for i in pos..end {
+                payload.push(to_fetch[i])
+                payload.push("\n")
+            }
+            let _ = pkg_cache_git_stdin_bytes(
+                ["--git-dir", mirror.clone(), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--refmap=", "--stdin", "--", "origin"],
+                proto,
+                .None,
+                payload,
+            )?
+            pos = end
+        }
+    }
+    if new_oids.len() > 0 {
+        pkg_git_verify_objects_present(mirror, new_oids, url)?
+    }
+    if changed {
+        pkg_git_write_packed_refs_locked(mirror, mut next)?
+    }
+}
+
 /// Whether `sha` is reachable from a branch or tag of `url`. Checks the existing bare mirror
 /// under its shared lock first; when online and the commit is not on a branch or tag, clones or
-/// refreshes and prunes deleted refs within `refs/heads/*` and `refs/tags/*` under the exclusive
-/// mirror lock so directory/file renames inside those namespaces do not wedge the mirror, then
-/// re-checks before returning.
+/// refreshes and trims `refs/heads/*` and `refs/tags/*` into atomically replaced, sorted
+/// `packed-refs` with no loose refs, so exact-case lookups cannot alias on case-folded filesystems
+/// and directory/file renames inside those namespaces do not wedge the mirror, then re-checks
+/// before returning.
 priv fn pkg_git_commit_on_a_ref(
     cache: str,
     url: str,
@@ -447,18 +707,36 @@ priv fn pkg_git_commit_on_a_ref(
     if pkg_git_local_on_a_ref(mirror, sha)? is .Some { return true }
     pkg_git_verify_origin(mirror, url)?
     if proto is .Https { pkg_git_check_no_redirect_override(mirror, url)? }
-    let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--prune", "--no-tags", "--refmap=", "--", "origin", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], proto)?
+    pkg_git_refresh_refs_locked(mirror, url, proto)?
     pkg_git_local_on_a_ref(mirror, sha)? is .Some
 }
 
-priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc } fails { PkgFault } {
+/// Persist a resolved exact `refs/...` update into sorted `packed-refs` under the exclusive
+/// mirror lock, evicting any existing ancestor or descendant ref that would form a directory/file
+/// conflict. `HEAD` keeps its direct update.
+priv fn pkg_git_update_cached_ref(mirror: str, fetch_ref: str, sha: str) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     if fetch_ref == "HEAD" {
         let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", "--no-deref", "HEAD", sha.clone()], PkgGitProto.None)?
         return
     }
     if fetch_ref.starts_with("refs/") {
+        if !pkg_git_ref_ok(fetch_ref) || !pkg_git_is_commit_sha(sha) {
+            fail PkgFault { why: "unsafe or invalid Git ref update: $fetch_ref" }
+        }
+        let existing = pkg_git_read_packed_refs_locked(mirror)?
         if pkg_git_local_exact_ref(mirror, fetch_ref) is .Some(cur) && cur == sha { return }
-        let _ = pkg_cache_git(["--git-dir", mirror.clone(), "update-ref", fetch_ref.clone(), sha.clone()], PkgGitProto.None)?
+        let next = std.BTreeMap.new<str, str>()
+        loop {
+            let .Some((name, oid)) = existing.pop_first() else { break }
+            let ancestor = name.len() < fetch_ref.len()
+                && std.text.find_byte_in(fetch_ref, name.len(), name.len() + 1, '/') == name.len()
+            let descendant = name.starts_with("$fetch_ref/")
+            if !ancestor && !descendant {
+                next.insert(name, oid)
+            }
+        }
+        next.insert(fetch_ref.clone(), sha.clone())
+        pkg_git_write_packed_refs_locked(mirror, mut next)?
     }
 }
 

@@ -1,24 +1,8 @@
 /// Regression tests for fast batched pinned reads and targeted `show --callers` (#4057):
-/// zero-AST `DefContent` slot/sidecar scanning, repeated-call sync/frozen parity, lazy-vs-full
-/// caller parity across free functions, companions, traits, services, impls, private dots,
-/// multi-target queries, and superseded-pin refusal on batched `PinnedCheckout` reads.
+/// repeated-call sync/frozen parity, lazy-vs-full caller parity across free functions,
+/// companions, traits, services, impls, private dots, multi-target queries, already-bound batch
+/// loads, and superseded-pin refusal on batched `PinnedCheckout` reads.
 namespace blood.drive
-
-priv fn callers_test_form(
-    kinds: Vec<blood.query.SlotKind>,
-) -> Vec<u8> fails { blood.query.QueryFault, blood_core.Conflict } {
-    let slots = Vec.filled(kinds.len(), blood.SlotUse { iface: false, body: false, calls: true })
-    let sf = blood.ingest.SlotForm {
-        stem: blood.zero_hash(),
-        iface_stem: blood.zero_hash(),
-        canon: [],
-        uses: [],
-        slots,
-    }
-    let side = blood.query.FormSidecar { owner: .Ordinary, kinds: kinds.clone() }
-    let encoded = blood.query.encode_form(.Public, .User, .Ordinary, sf, side)?
-    blood.store_v2.indexed_form(move encoded, [])?
-}
 
 priv fn callers_frozen_inv(
     db: str, names: Vec<str>, scope: CallersScope, kind: CallersKind,
@@ -38,49 +22,6 @@ priv fn callers_check_clean(
     let inv = k2r_inv(db.clone(), .Check { names: [] })
     let res = qv2_run(inv, root, mut QueryStd {}, id, mut prof)?
     assert res.code == 0
-}
-
-test "packed_def_content_refs_any matches Follow, Pinned sidecar, and rejects corrupt blobs" {
-    let id_a = blood_core.DefId { hi: 11, lo: 22 }
-    let id_b = blood_core.DefId { hi: 33, lo: 44 }
-    let id_c = blood_core.DefId { hi: 55, lo: 66 }
-    let stem_p = blood.Hash { a: 1, b: 2, c: 3, d: 4 }
-    let stem_q = blood.Hash { a: 9, b: 8, c: 7, d: 6 }
-
-    let form_follow = callers_test_form([.Follow, .Follow])?
-    let raw_follow = blood_core.packed(blood_core.DefContent {
-        form: form_follow, slots: [id_a, id_b],
-    })
-    assert blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_b], [])?
-    assert !blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_c], [])?
-    assert !blood.query.packed_def_content_refs_any(raw_follow.view_of(), [id_c], [stem_p])?
-
-    let form_pin = callers_test_form([.Follow, .Pinned(stem_p)])?
-    let raw_pin = blood_core.packed(blood_core.DefContent { form: form_pin, slots: [id_a] })
-    assert blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_a], [])?
-    assert !blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [])?
-    assert blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [stem_p])?
-    assert !blood.query.packed_def_content_refs_any(raw_pin.view_of(), [id_c], [stem_q])?
-
-    // Mismatched `Follow` count when `n_kinds > n_follow` must fail with `Malformed`.
-    let raw_mismatch = blood_core.packed(blood_core.DefContent {
-        form: callers_test_form([.Follow, .Follow])?, slots: [id_a],
-    })
-    let mis_res = try blood.query.packed_def_content_refs_any(
-        raw_mismatch.view_of(), [id_c], [stem_p],
-    )
-    assert mis_res.is_err()
-
-    // Truncated blob and corrupt `FORM_VERSION` must fail with `Malformed`.
-    let trunc = raw_follow[0..raw_follow.len() - 1].to_vec()
-    assert (try blood.query.packed_def_content_refs_any(trunc.view_of(), [id_a], [])).is_err()
-    let bad_side = callers_test_form([.Follow])?
-    let (end, _) = blood.store_v2.form_buckets(bad_side.view_of())?
-    let side_sz = std.bytes.load_u32_le(bad_side.view_of(), end - 4).to_u64()
-    bad_side[end - 4 - side_sz] = 0xffu8
-    let raw_bad = blood_core.packed(blood_core.DefContent { form: bad_side, slots: [id_a] })
-    let bad_res = try blood.query.packed_def_content_refs_any(raw_bad.view_of(), [id_c], [stem_p])
-    assert bad_res.is_err()
 }
 
 test "frozen show --callers tracks repeated-call removal, stays lazy, and refuses stale pins" {
@@ -108,14 +49,8 @@ test "frozen show --callers tracks repeated-call removal, stays lazy, and refuse
         assert r2.text.contains("\"example.main\"")
 
         // Verify lazy open leaves `example.unrelated` unloaded on a direct non-dot query.
-        let lib = QueryStd {}
         let inv_tty = callers_frozen_inv(db, ["example.make"], .Direct, .Calls, .Tty)
-        let .Ok(prep) = k2_read_prepare(inv_tty, root, mut lib, id, mut prof) else {
-            assert false
-            return
-        }
-        let K2ReadPrep { prep: qp, ids, std_text } = move prep
-        let read = k2_read_open_with(move qp, move ids, k2_open_for(inv_tty.cmd), std_text)?
+        let read = k2r_lazy(inv_tty, root, id)?
         let res = k2_exec_show_callers(mut read, ["example.make"], false, .Calls, .Tty)
         assert res.code == 0
         assert res.text.contains("1 direct")
@@ -125,13 +60,7 @@ test "frozen show --callers tracks repeated-call removal, stays lazy, and refuse
         assert !unrel_loaded
 
         // Missing target must refuse without hydrating unrelated rows.
-        let lib_m = QueryStd {}
-        let .Ok(prep_m) = k2_read_prepare(inv_tty, root, mut lib_m, id, mut prof) else {
-            assert false
-            return
-        }
-        let K2ReadPrep { prep: qp_m, ids: ids_m, std_text: st_m } = move prep_m
-        let read_m = k2_read_open_with(move qp_m, move ids_m, .Lazy, st_m)?
+        let read_m = k2r_lazy(inv_tty, root, id)?
         let res_m = k2_exec_show_callers(mut read_m, ["example.no_such"], false, .Calls, .Tty)
         assert res_m.code == 2
         let any_loaded = for d in read_m.defs { if d.loaded { break true } } else { false }
@@ -222,13 +151,55 @@ test "fast callers matches full graph across kinds, services, impls, multi-targe
                 }
             }
         }
-        // Multi-target query where `free_b` calls `free_a`.
-        let m_inv = callers_frozen_inv(db, ["app.free_a", "app.free_b"], .Direct, .Calls, .Json)
+        // Multi-target query where `free_b` calls `free_a`, compared against `frev` directly.
+        let m_names: Vec<str> = ["app.free_a", "app.free_b"]
+        let m_inv = callers_frozen_inv(db, m_names, .Direct, .Calls, .Json)
         let m_got = qv2_read_run(m_inv, root, mut QueryStd {}, id, mut prof)
-        let m_want = k2_exec_show_callers(
-            mut full, ["app.free_a", "app.free_b"], false, .Calls, .Json,
-        )
+        let m_reps: Vec<CallersReport> = []
+        for sym in m_names {
+            let .Hit { idx } = k2_show_target(full, sym, .Json) else { assert false; return }
+            let disp = full.defs[idx].display.clone()
+            let hits = k2_caller_hits_with(full, frev, idx, .Direct, .Calls)
+            m_reps.push(CallersReport {
+                target: disp.clone(), binding: disp, scope: .Direct, kind: .Calls, callers: hits,
+            })
+        }
+        let m_want = render_callers_many(m_reps, [], "", .Json)
         assert m_got.code == 0
         assert m_got.text == m_want.text
+
+        // Batch-loading 72 unbound `pad_*` rows binds only those rows via `admit_inputs` without
+        // forcing a full-catalog `pin.entries()` (leaving `app.use_all` unbound and unloaded).
+        let lazy_pad = k2r_lazy(full_inv, root, id)?
+        let pad_rows: Vec<u64> = [
+            i for i in 0..lazy_pad.defs.len() if lazy_pad.defs[i].display.starts_with("app.pad_")
+        ]
+        assert pad_rows.len() == 72
+        k2_load(mut lazy_pad, pad_rows)?
+        let use_idx = for i in 0..lazy_pad.defs.len() {
+            if lazy_pad.defs[i].display == "app.use_all" { break i }
+        } else { assert false; return }
+        assert !lazy_pad.defs[use_idx].bound
+        assert !lazy_pad.defs[use_idx].loaded
+
+        // Already-bound slice exceeding `K2_BIND_ENTRIES_MIN` and catalog quarter-size must still
+        // skip `pin.entries()` because `k2_bind_rows` counts *unbound* rows, not `rows.len()`.
+        let lazy_b = k2r_lazy(full_inv, root, id)?
+        let pad_b: Vec<u64> = [
+            i for i in 0..lazy_b.defs.len() if lazy_b.defs[i].display.starts_with("app.pad_")
+        ]
+        k2_bind_ids(mut lazy_b, pad_b.view_of())
+        let need_len = K2_BIND_ENTRIES_MIN + lazy_b.defs.len()
+        let rep_b: Vec<u64> = Vec.with_capacity(need_len + pad_b.len())
+        while rep_b.len() < need_len {
+            for r in pad_b { rep_b.push(r) }
+        }
+        k2_bind_rows(mut lazy_b, rep_b.view_of())?
+        k2_load(mut lazy_b, pad_b)?
+        let use_idx_b = for i in 0..lazy_b.defs.len() {
+            if lazy_b.defs[i].display == "app.use_all" { break i }
+        } else { assert false; return }
+        assert !lazy_b.defs[use_idx_b].bound
+        assert !lazy_b.defs[use_idx_b].loaded
     }
 }

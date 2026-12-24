@@ -128,7 +128,7 @@ priv fn k2_add_row_edges(read: K2Read, mut g: K2UseGraph, fi: u64) {
 /// the source bound; calls, types and open dot candidates add their own bits. Unambiguous routed
 /// dot sites set `K2_USE_DOT`, while multi-target or unrouted-pinned candidate sets set only
 /// `K2_USE_DOT_CAND` and intercepted Tier-1 builtin sites set neither.
-fn k2_use_graph(read: K2Read) -> K2UseGraph {
+priv fn k2_use_graph(read: K2Read) -> K2UseGraph {
     let g = K2UseGraph {}
     for fi in 0..read.defs.len() { k2_add_row_edges(read, mut g, fi) }
     g
@@ -215,65 +215,23 @@ fn k2_caller_hits(read: K2Read, g: K2UseGraph, target: u64, scope: CallersScope,
     k2_caller_hits_with(read, k2_reverse(g), target, scope, kind)
 }
 
-/// Collect member names under which any row in `targets` can be reached by a public open dot call
-/// (matching [[k2_build_dot_index]]), loading only the targets' nominal owner rows if present.
-priv fn k2_target_dot_members(
-    mut read: K2Read, targets: [u64],
-) -> Set<str> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let members = Set.new<str>()
-    for t in targets {
-        match read.defs[t].def.kind {
-            .Trait { ops, .. } => {
-                for op in ops { let _ = members.insert(op.name.clone()) }
-                continue
-            }
-            .Service { ops, .. } => {
-                for op in ops { let _ = members.insert(op.name.clone()) }
-                continue
-            }
-            .Impl { ops, .. } => {
-                for op in ops { let _ = members.insert(op.name.clone()) }
-                continue
-            }
-            _ => ()
-        }
-        if read.defs[t].tag != "fn" || read.defs[t].private { continue }
-        let disp = read.defs[t].display.clone()
-        let .Some(dot_at) = k2_last_dot(disp) else { continue }
-        let owner = disp[0..dot_at].clone()
-        let member = disp[dot_at + 1..disp.len()].clone()
-        match blood.resolve.dot_owner_class(owner) {
-            blood.resolve.DotOwnerClass.Excluded => ()
-            blood.resolve.DotOwnerClass.Builtin => { let _ = members.insert(member) }
-            blood.resolve.DotOwnerClass.NominalCandidate => {
-                let nrows: Vec<u64> = match read.by_display.get_view_str(owner) {
-                    .Some(xs) => [ni for ni in xs.view_of()]
-                    .None => []
-                }
-                if nrows.len() == 0 { continue }
-                k2_load(mut read, nrows)?
-                let t_pkg = read.defs[t].name.pkg
-                for ni in nrows {
-                    let ntag = read.defs[ni].tag
-                    if ntag != "struct" && ntag != "enum" && ntag != "refined" && ntag != "trait" {
-                        continue
-                    }
-                    if !read.defs[ni].private && read.defs[ni].name.pkg == t_pkg {
-                        let _ = members.insert(member)
-                        break
-                    }
-                }
-            }
-        }
-    }
-    members
-}
+priv const K2_TARGET_SET_MIN: u64 = 16
 
-priv fn k2_row_slots_contain(slots: [blood_core.DefId], want: [blood_core.DefId]) -> bool {
-    for sid in slots {
-        for w in want { if sid == w { return true } }
+priv fn k2_row_slots_contain(
+    slots: [blood_core.DefId], want: [blood_core.DefId], want_set: Option<Set<blood_core.DefId>>,
+) -> bool {
+    match want_set {
+        .Some(s) => {
+            for sid in slots { if s.contains(sid) { return true } }
+            false
+        }
+        .None => {
+            for sid in slots {
+                for w in want { if sid == w { return true } }
+            }
+            false
+        }
     }
-    false
 }
 
 /// Build a caller use graph covering only edges needed for `targets` under `scope`, avoiding
@@ -295,14 +253,20 @@ priv fn k2_callers_graph(
         want_ids.push(read.defs[t].id)
         want_stems.push(read.defs[t].stem)
     }
+    let want_id_set: Option<Set<blood_core.DefId>> = if want_ids.len() >= K2_TARGET_SET_MIN {
+        let s = Set.with_capacity<blood_core.DefId>(want_ids.len())
+        for id in want_ids.view_of() { let _ = s.insert(id) }
+        .Some(move s)
+    } else { .None }
     let dot_members = k2_target_dot_members(mut read, targets.view_of())?
     if dot_members.len() > 0 {
         k2_load_all(mut read)?
         k2_ensure_dots_for_members(mut read, dot_members, target_set)
         let g = K2UseGraph {}
         for fi in 0..read.defs.len() {
-            let hit = k2_row_slots_contain(read.defs[fi].slots.view_of(), want_ids.view_of())
-                || k2_row_has_dot_for_targets(read, fi, target_set)
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
             if hit { k2_add_row_edges(read, mut g, fi) }
         }
         return g
@@ -311,15 +275,16 @@ priv fn k2_callers_graph(
     let unloaded_rows: Vec<u64> = []
     for fi in 0..read.defs.len() {
         if read.defs[fi].loaded {
-            let hit = k2_row_slots_contain(read.defs[fi].slots.view_of(), want_ids.view_of())
-                || k2_row_has_dot_for_targets(read, fi, target_set)
+            let hit = k2_row_slots_contain(
+                read.defs[fi].slots.view_of(), want_ids.view_of(), want_id_set,
+            ) || k2_row_has_dot_for_targets(read, fi, target_set)
             if hit { candidates.push(fi) }
         } else {
             unloaded_rows.push(fi)
         }
     }
     if unloaded_rows.len() > 0 {
-        k2_bind_all_ids(mut read)?
+        k2_bind_rows(mut read, unloaded_rows.view_of())?
         let scan_ids: Vec<blood_core.DefId> = Vec.with_capacity(unloaded_rows.len())
         let missing: u64 = 0
         for fi in unloaded_rows {
@@ -344,6 +309,7 @@ priv fn k2_callers_graph(
         }
         if to_load.len() > 0 { k2_load(mut read, to_load)? }
     }
+    candidates.sort_unstable()
     let dot_rows: Vec<u64> = []
     for fi in candidates {
         if !k2_row_dots_done(read, fi) && k2_row_has_dot_for_targets(read, fi, target_set) {
@@ -361,7 +327,7 @@ priv fn k2_callers_graph(
 
 /// `show --callers SYM...`: every target resolves first, then one use graph answers them all. One
 /// target keeps its own report and refusal; several print each report, then the misses (exit 2).
-fn k2_exec_show_callers(
+priv fn k2_exec_show_callers(
     mut read: K2Read, names: Vec<str>, all: bool, kind: CallersKind, fmt: blood.diag.RenderFormat,
 ) -> blood.diag.Rendered needs { std.sys.Fs } {
     if names.len() == 0 { return blood.diag.Rendered { text: "show --callers needs a SYM\n", code: 2u8 } }

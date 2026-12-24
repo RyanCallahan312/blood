@@ -206,7 +206,6 @@ priv fn FileWriter.append_row_group(mut w: FileWriter, columns: [Column]) fails 
 /// Write a row group, leaving `append_row_group` to undo it on failure.
 priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { Error } {
     let ordinal: u64 = w.meta.row_groups.len()
-    if ordinal > 32767 { fail .InvalidArgument { msg: "a file holds at most 32768 row groups" } }
     let rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
     let group_start: u64 = w.position()
     let chunks: Vec<ColumnChunk> = []
@@ -217,7 +216,7 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         let leaf = w.meta.leaves[i]
         let base: i64 = w.position().to_i64()
         let cipher = writer_cipher(w, ordinal, i)?
-        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch)?
+        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true)?
         let m = move chunk.meta
         m.data_page_offset += base
         if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
@@ -268,7 +267,8 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         file_offset: .Some(group_start.to_i64()),
         total_compressed_size: .Some(total_packed),
         sorting_columns: w.options.sorting_columns.clone(),
-        ordinal: .Some(ordinal.to_i16()),
+        // Only encryption needs the ordinal, and it has its own check.
+        ordinal: if ordinal <= 32767 { .Some(ordinal.to_i16()) } else { .None },
     })
 }
 

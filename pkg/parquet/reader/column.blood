@@ -450,6 +450,14 @@ priv fn decode_values(
 ) fails { Error } {
     if count == 0 { return }
     let max_bytes: u64 = limits.max_column_bytes
+    // The decoders bound byte columns themselves, where the size depends on the data.
+    let native: u64 = match out.phys_type {
+        .Boolean => 1,
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .ByteArray | .Int96 | .FixedLenByteArray => 0,
+    }
+    if native > 0 && count > max_bytes / native - std.num.min(max_bytes / native, out.len()) { fail .SizeLimit }
     match encoding {
         .Plain => decode_plain(src, count, max_bytes, mut out)?,
         .PlainDictionary | .RleDictionary => {

@@ -1,0 +1,36 @@
+namespace parquet
+
+test "the deprecated LZ4 codec reads all three framings" {
+    let plain: Vec<u8> = []
+    for i in 0..5000u64 { plain.push_byte((i % 23).to_u8()) }
+    let block = lz4.compress_block(plain)?
+    let hadoop: Vec<u8> = []
+    hadoop.push_u32_be(plain.len().to_u32())
+    hadoop.push_u32_be(block.len().to_u32())
+    hadoop.push_bytes(block)
+    let zstd = std.compress.zstd.DecompressScratch.new()
+    for page in [hadoop, lz4.compress_frame(plain), block] {
+        let out: Vec<u8> = []
+        decompress_page(.Lz4, page, plain.len(), plain.len(), mut zstd, mut out)?
+        assert out == plain
+        assert (try decompress_page(.Lz4, page.view_of()[0..page.len() - 1], plain.len(), plain.len(), mut zstd, mut out)) is .Err(_)
+    }
+}
+
+test "limits refuse large pages and row groups until the caller raises them" {
+    let c = Column { values: sample_values(.Int64, 0, 2000), num_rows: 2000 }
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int64)], WriteOptions {})?
+    w.write_row_group([move c])?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let small: Vec<Limits> = [
+        Limits { max_page_bytes: 1000 }, Limits { max_page_values: 1999 }, Limits { max_row_group_rows: 1999 },
+        Limits { max_chunk_values: 1999 }, Limits { max_column_bytes: 1000 },
+    ]
+    for limits in small {
+        assert (try read_column(file, meta, 0, 0, ReadOptions { limits })) is .Err(.SizeLimit)
+    }
+    assert read_column(file, meta, 0, 0, ReadOptions { limits: Limits { max_page_values: 2000, max_page_bytes: 20000 } })?.num_rows == 2000
+    assert read_column(file, meta, 0, 0, ReadOptions { limits: Limits.format_maximum() })?.num_rows == 2000
+    assert (try read_metadata(file, Limits { max_footer_bytes: 10 })) is .Err(_)
+}

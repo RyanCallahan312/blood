@@ -193,6 +193,7 @@ priv fn write_chunk(
     cipher: Option<ModuleCipher>,
     mut nonces: Nonces,
     mut scratch: CompressScratch,
+    allow_dictionary: bool,
 ) -> ChunkOutput fails { Error } {
     let column = options.for_column(leaf.dotted_path())
     let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
@@ -203,12 +204,13 @@ priv fn write_chunk(
     let coded: Encoding = if is_old_name { .PlainDictionary } else { .RleDictionary }
     let entry_encoding: Encoding = if is_old_name { .PlainDictionary } else { .Plain }
     let level_encoding: Encoding = if options.bit_packed_levels && options.page_version == .V1 { .BitPacked } else { .Rle }
-    let try_dictionary: bool = (column.dictionary || asks_dictionary) && leaf.phys_type != .Boolean && c.values.len() > 0
+    let try_dictionary: bool = allow_dictionary && (column.dictionary || asks_dictionary) && leaf.phys_type != .Boolean && c.values.len() > 0
     let dictionary = new_dictionary(leaf.phys_type, c.values.width)
     let data: Vec<u8> = []
     let uncompressed: u64 = 0
     let dictionary_pages: i32 = 0
     let other_pages: i32 = 0
+    let index_bytes: u64 = 0
     let total = Bounds {}
     let total_rep: Vec<i64> = Vec.filled(leaf.max_rep + 1, 0)
     let total_def: Vec<i64> = Vec.filled(leaf.max_def + 1, 0)
@@ -237,8 +239,8 @@ priv fn write_chunk(
                 values.push_byte(width.to_u8())
                 encode_rle(indices, width, mut values)
                 page_encoding = coded
-                // Drop a dictionary that already costs more than plain values would.
-                if first_page && !asks_dictionary && present > 0 && dictionary.size + values.len() >= plain_size(c.values, span.values) {
+                // Nearly every value being new means that a dictionary won't pay off later either.
+                if first_page && !asks_dictionary && dictionary.keys.len() >= present - present / 100 {
                     try_dictionary = false
                 }
             }
@@ -250,7 +252,12 @@ priv fn write_chunk(
         }
         first_page = false
         if page_encoding != coded { encode_values(encoding, c.values, span.values.start, span.values.end, mut values)? }
-        if page_encoding == coded { dictionary_pages += 1 } else { other_pages += 1 }
+        if page_encoding == coded {
+            dictionary_pages += 1
+            index_bytes += values.len()
+        } else {
+            other_pages += 1
+        }
         let rep: Vec<i64> = Vec.filled(leaf.max_rep + 1, 0)
         let def: Vec<i64> = Vec.filled(leaf.max_def + 1, 0)
         let is_v1: bool = options.page_version == .V1
@@ -353,6 +360,11 @@ priv fn write_chunk(
                 index.max_values.push([])
             }
         }
+    }
+    let all_values = RowRange { start: 0, end: c.values.len() }
+    if dictionary_pages > 0 && other_pages == 0 && !asks_dictionary && dictionary.size + index_bytes >= plain_size(c.values, all_values) {
+        // The dictionary made the chunk larger, so start again without it.
+        return write_chunk(c, leaf, options, cipher, mut nonces, mut scratch, false)?
     }
     let bytes: Vec<u8> = []
     let encodings: Vec<Encoding> = []

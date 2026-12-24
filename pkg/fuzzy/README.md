@@ -48,6 +48,9 @@ outside Unicode L | N; `_` is boundary), `^prefix`, `suffix$`, `^whole$`, `!foo`
 Trailing `$` strips from multi-byte terms before quote checks; paired quotes select boundary only when
 `len > 2` before exactness inversion (`''` literal `'`; `'foo'`/`!'foo'` boundary even under
 `Exact`/`!`); lone leading `'` flips default exactness (under `Exact`, `'foo` is fuzzy, while `!foo` stays inverse-exact and `!'foo` inverse-fuzzy). Only `\ ` decodes to ASCII space; `\t`, `\|`, and trailing `\` stay literal, while raw ASCII tab/newline/form-feed/CR separate terms.
+Like `fzf`, `rank_lines` trims leading Unicode `White_Space` for `^` and trailing for `$` unless the
+term itself starts or ends with whitespace (tie-breaking still uses the raw line length); `Anchor`
+helpers stay untrimmed.
 
 ## How it scores
 

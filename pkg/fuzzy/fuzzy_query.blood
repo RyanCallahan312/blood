@@ -1019,6 +1019,91 @@ priv fn term_order_by_tier(terms: [Term]) -> Vec<u64> {
     order
 }
 
+/// Which edges of a candidate line `rank_lines` trims before matching an anchored query term.
+@derive(Copy)
+priv enum EdgeTrim {
+    Keep,
+    Left,
+    Right,
+    Both,
+}
+
+/// ASCII subset of Unicode `White_Space` (including `\v`, which `std.text.is_ascii_space` omits).
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || (b >= 9u8 && b <= 13u8)
+}
+
+/// Byte width of a Unicode `White_Space` scalar starting at `bytes[at]` inside `bytes[..limit]`,
+/// or `None` for non-whitespace or invalid UTF-8.
+@inline
+priv fn ws_width_at(bytes: [u8], at: u64, limit: u64) -> Option<u64> {
+    if at >= limit { return .None }
+    let b: u8 = bytes[at]
+    if b < 128u8 {
+        return if is_ascii_ws(b) { .Some(1u64) } else { .None }
+    }
+    try {
+        let d: std.text.Decoded = std.bytes.decode_utf8_at(bytes, at)?
+        if d.len <= limit - at && std.text.is_whitespace(d.c) { .Some(d.len) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Byte width of a Unicode `White_Space` scalar ending at `bytes[hi]` inside `bytes[lo..hi]`,
+/// or `None` for non-whitespace or invalid UTF-8.
+@inline
+priv fn ws_width_before(bytes: [u8], lo: u64, hi: u64) -> Option<u64> {
+    if hi <= lo { return .None }
+    let last: u8 = bytes[hi - 1u64]
+    if last < 128u8 {
+        return if is_ascii_ws(last) { .Some(1u64) } else { .None }
+    }
+    if (last & 0xC0u8) != 0x80u8 { return .None }
+    let start: u64 = hi - 1u64
+    let back: u64 = 0u64
+    while start > lo && back < 3u64 && (bytes[start] & 0xC0u8) == 0x80u8 {
+        start -= 1u64
+        back += 1u64
+    }
+    try {
+        let d: std.text.Decoded = std.bytes.decode_utf8_at(bytes, start)?
+        if start + d.len == hi && std.text.is_whitespace(d.c) { .Some(d.len) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Edge trimming for a query term: trims leading Unicode `White_Space` for `Prefix`/`Whole` and
+/// trailing for `Suffix`/`Whole`, unless `needle` itself starts or ends with whitespace (matching
+/// `fzf`).
+@inline
+priv fn edge_trim_of(kind: TermKind, needle: [u8]) -> EdgeTrim {
+    let n: u64 = needle.len()
+    if n == 0u64 { return .Keep }
+    let left: bool = (kind is .Prefix || kind is .Whole) && (ws_width_at(needle, 0u64, n) is .None)
+    let right: bool = (kind is .Suffix || kind is .Whole)
+        && (ws_width_before(needle, 0u64, n) is .None)
+    if left && right { .Both }
+    else if left { .Left }
+    else if right { .Right }
+    else { .Keep }
+}
+
+/// Subslice of `line` with the edges selected by `trim` stripped of Unicode `White_Space`.
+@inline
+priv fn trim_anchor_line(line: [u8], trim: EdgeTrim) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = line.len()
+    if trim is .Left || trim is .Both {
+        while ws_width_at(line, lo, hi) is .Some(w) { lo += w }
+    }
+    if trim is .Right || trim is .Both {
+        while ws_width_before(line, lo, hi) is .Some(w) { hi -= w }
+    }
+    line[lo..hi]
+}
 /// Every term's score summed, or `None` when one of them rejects the line.
 /// Evaluates `terms` in `order` (cheaper anchored checks before fuzzy DP), rejects impossible
 /// minimum-length matches in `O(1)` before scanning `line`, and checks `line` ASCII-ness lazily
@@ -1031,7 +1116,14 @@ priv fn rank_one(mut m: Matcher, terms: [Term], order: [u64], mut preps: Vec<Ter
         let i: u64 = order[oi]
         let tp: TermPrep = preps[i]
         let tlen: u64 = terms[i].text.len()
-        if folded_min_len(tp, tlen) > line.len() {
+        let min_len: u64 = folded_min_len(tp, tlen)
+        if min_len > line.len() {
+            if terms[i].negate { continue }
+            return .None
+        }
+        let trim: EdgeTrim = edge_trim_of(terms[i].kind, terms[i].text)
+        let sub: [u8] = if trim is .Keep { line } else { trim_anchor_line(line, trim) }
+        if min_len > sub.len() {
             if terms[i].negate { continue }
             return .None
         }
@@ -1042,18 +1134,19 @@ priv fn rank_one(mut m: Matcher, terms: [Term], order: [u64], mut preps: Vec<Ter
         } else {
             match terms[i].kind {
                 TermKind.Prefix => {
-                    let ok: bool = anchor_region_ascii(line, tlen, Anchor.Prefix)
+                    let ok: bool = anchor_region_ascii(sub, tlen, Anchor.Prefix)
                     if !ok { ascii_state = 2u8 }
                     ok
                 },
                 TermKind.Suffix => {
-                    let ok: bool = anchor_region_ascii(line, tlen, Anchor.Suffix)
+                    let ok: bool = anchor_region_ascii(sub, tlen, Anchor.Suffix)
                     if !ok { ascii_state = 2u8 }
                     ok
                 },
-                TermKind.Whole => if line.len() == tlen {
-                    let ok: bool = std.bytes.is_ascii(line)
-                    ascii_state = if ok { 1u8 } else { 2u8 }
+                TermKind.Whole => if sub.len() == tlen {
+                    let ok: bool = std.bytes.is_ascii(sub)
+                    if !ok { ascii_state = 2u8 }
+                    else if sub.len() == line.len() { ascii_state = 1u8 }
                     ok
                 } else {
                     false
@@ -1066,7 +1159,7 @@ priv fn rank_one(mut m: Matcher, terms: [Term], order: [u64], mut preps: Vec<Ter
         }
         let old_al: u64 = tp.ascii_lps_len
         let old_ul: u64 = tp.uni_len
-        let sc: Option<i64> = term_score(mut m, terms[i], mut tp, line, line_ascii)
+        let sc: Option<i64> = term_score(mut m, terms[i], mut tp, sub, line_ascii)
         if tp.ascii_lps_len != old_al || tp.uni_len != old_ul {
             preps[i] = tp
         }
@@ -1216,7 +1309,9 @@ priv fn rank_ascii_single(
 /// The lines `query` keeps, best first: score descending, then the shorter line, then input
 /// order, cut to `limit` lines (`0` keeps every match), with plain terms substrings when
 /// `mode` is [[QueryMode.Exact]]. An empty query keeps every line, shorter first, which is what
-/// a picker shows before anyone types.
+/// a picker shows before anyone types. Like `fzf`, `^` and `$` terms skip leading/trailing Unicode
+/// `White_Space` on the anchored edge unless the term itself starts or ends with whitespace;
+/// tie-breaking still uses the raw line length.
 pub fn Matcher.rank_lines(mut m: Matcher, query: str, lines: [str], limit: u64, mode: QueryMode) -> Vec<Ranked> {
     m.q_lps.clear()
     m.q_nf.clear()
@@ -1255,12 +1350,16 @@ pub fn Matcher.rank_lines(mut m: Matcher, query: str, lines: [str], limit: u64, 
             TermKind.Exact => Anchor.Exact, TermKind.Boundary => Anchor.Boundary,
             TermKind.Prefix => Anchor.Prefix, TermKind.Suffix => Anchor.Suffix, _ => Anchor.Whole,
         }
+        let trim: EdgeTrim = edge_trim_of(tv[0u64].kind, needle)
         let no_lps: [u64; 0] = []; let no_nf: [u32; 0] = []; let n: u64 = needle.len()
         let is_fold_sub: bool = n > 0u64 && tp.is_ascii && tp.fold && !tp.invalid_utf8 && (anc is Anchor.Exact || anc is Anchor.Boundary)
         let is_edge: bool = n > 0u64 && tp.is_ascii && !tp.invalid_utf8 && (anc is Anchor.Prefix || anc is Anchor.Suffix)
         let is_suf: bool = anc is Anchor.Suffix
         for i in 0u64..lines.len() {
-            let line: [u8] = lines[i]; let l: u64 = line.len()
+            let raw: [u8] = lines[i]
+            let raw_len: u64 = raw.len()
+            let line: [u8] = if trim is .Keep { raw } else { trim_anchor_line(raw, trim) }
+            let l: u64 = line.len()
             let hit: Option<AnchorHit> = if is_edge {
                 if n > l { .None } else if tp.need_hay_ascii && !anchor_region_ascii(line, n, anc) {
                     anchor_hit_with(mut m, mut tp, needle, line, false, anc, true, no_lps, no_nf, no_lps)
@@ -1282,7 +1381,11 @@ pub fn Matcher.rank_lines(mut m: Matcher, query: str, lines: [str], limit: u64, 
                 anchor_hit_with(mut m, mut tp, needle, line, la, anc, true, no_lps, no_nf, no_lps)
             }
             if hit is .Some(hh) {
-                let cand: Scored = Scored { index: i, score: anchor_hit_score(line, hh, n), len: l }
+                let cand: Scored = Scored {
+                    index: i,
+                    score: anchor_hit_score(line, hh, n),
+                    len: raw_len,
+                }
                 if use_heap { push_top(mut kept, cand, limit) } else { kept.push(cand) }
             }
         }

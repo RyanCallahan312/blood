@@ -1290,9 +1290,9 @@ priv fn expr_can_return_subtype(q: Query, e: ExprId, depth: u32) -> bool {
     }
 }
 
-/// Whether `q`'s `ORDER BY` crosses a subtype-stripping sorter in SQLite 3.55.0.
-/// Single-table `ORDER BY rowid [ASC|DESC]` is already moved into `q.row_order` by
-/// `bind_query`; a single JSON TVF source emits rows naturally in ascending `rowid` order.
+/// Which scalar calls `expr_has_volatile_call` reports: `.RandomOnly` for
+/// per-row random-value pinning, or `.NonConst` (via `scalar_is_nonconst`) for
+/// statement-constant hoisting.
 @derive(Copy, Eq)
 priv enum CallVolatility { RandomOnly, NonConst }
 
@@ -1327,7 +1327,7 @@ priv fn order_term_is_const(q: Query, e: ExprId, depth: u32) -> bool {
         .Like(x) => order_term_is_const(q, x.operand, next) && order_term_is_const(q, x.pattern, next) &&
             (match x.escape { .Some(es) => order_term_is_const(q, es, next), .None => true }),
         .InList(x) => {
-            if x.count == 0 { return !expr_has_ep_func(q, x.operand, 0) || order_term_is_const(q, x.operand, next) }
+            if x.count == 0 { return !empty_in_has_ep_func(q, e) || order_term_is_const(q, x.operand, next) }
             if !expr_args_in_bounds(q.args.len(), x.first.to_u64(), x.count.to_u64()) { return false }
             if !order_term_is_const(q, x.operand, next) { return false }
             for k in 0..x.count.to_u64() {
@@ -1389,6 +1389,9 @@ priv fn unwrap_order_aliases(q: Query, oe: ExprId) -> (ExprId, u32, bool) {
     (cur, coll_count, all_bin)
 }
 
+/// Whether `q`'s `ORDER BY` crosses a subtype-stripping sorter in SQLite 3.55.0.
+/// Single-table `ORDER BY rowid [ASC|DESC]` is already moved into `q.row_order` by
+/// `bind_query`; a single JSON TVF source emits rows naturally in ascending `rowid` order.
 priv fn order_strips_tvf_subtype(q: Query, t: TableRef) -> bool {
     if q.order.len() == 0 { return false }
     if q.sources.len() != 1 || q.sources[0].tvf_kind is .None { return true }
@@ -1651,7 +1654,9 @@ priv fn expr_has_volatile_call(q: Query, e: ExprId, mode: CallVolatility, depth:
         .Like(lk) => expr_has_volatile_call(q, lk.operand, mode, next) || expr_has_volatile_call(q, lk.pattern, mode, next) ||
             (lk.escape is .Some(es) && expr_has_volatile_call(q, es, mode, next)),
         .InList(il) => {
-            if il.count == 0 { return false }
+            if il.count == 0 {
+                return mode is .NonConst && empty_in_has_ep_func(q, e) && expr_has_volatile_call(q, il.operand, mode, next)
+            }
             if !expr_args_in_bounds(q.args.len(), il.first.to_u64(), il.count.to_u64()) { return true }
             if expr_has_volatile_call(q, il.operand, mode, next) { return true }
             for k in 0..il.count.to_u64() { if expr_has_volatile_call(q, q.args[il.first.to_u64() + k], mode, next) { return true } }
@@ -1668,7 +1673,7 @@ priv fn expr_has_volatile_call(q: Query, e: ExprId, mode: CallVolatility, depth:
             false
         }
         .SetTest(x) => {
-            if x.kind is .RowListIn(_, 0) { return false }
+            if x.kind is .RowListIn(_, 0) && (mode is .RandomOnly || !empty_in_has_ep_func(q, e)) { return false }
             let .Some((base, n, visit_probe)) = set_test_children(q, x) else {
                 return if x.id == std.u32.MAX { expr_has_volatile_call(q, x.probe, mode, next) } else { true }
             }
@@ -2038,6 +2043,8 @@ priv fn expr_eval_class(q: Query, e: ExprId, allow_root_coll: bool, coll_drops_s
             combine_or_class(expr_eval_class(q, a, false, coll_drops_sub, next), expr_eval_class(q, b, false, coll_drops_sub, next)),
             has_coll, allow_root_coll, coll_drops_sub,
         ),
+        .IsNull(x) if !node.from_outer && expr_is_parse_nonnull_lit(q, x.operand, next) =>
+            apply_coll_class(if x.negated { .ConstTrue } else { .LitZero }, has_coll, allow_root_coll, coll_drops_sub),
         .InList(x) if x.count == 0 => empty_in_class(q, e, x.negated, has_coll, allow_root_coll, coll_drops_sub, next),
         .SetTest(x) => {
             if x.kind is .RowListIn(neg, 0) {
@@ -2113,7 +2120,14 @@ priv fn pin_absorbed_consts(mut q: Query, e: ExprId, mut pinned: Vec<(u32, ExprK
             let _ = pin_absorbed_consts(mut q, x, mut pinned, next)
             .Pure
         }
-        .IsNull(x) => { let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next); .Pure }
+        .IsNull(x) => {
+            if !node.from_outer && expr_is_parse_nonnull_lit(q, x.operand, next) {
+                apply_coll_class(if x.negated { .ConstTrue } else { .LitZero }, has_coll, false, true)
+            } else {
+                let _ = pin_absorbed_consts(mut q, x.operand, mut pinned, next)
+                .Pure
+            }
+        }
         .Bin(x) => {
             let _ = pin_absorbed_consts(mut q, x.lhs, mut pinned, next)
             let _ = pin_absorbed_consts(mut q, x.rhs, mut pinned, next)
@@ -2202,6 +2216,20 @@ priv fn eval_bool_rhs_first_sub(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> b
 @inline
 priv fn eval_bool_rhs_first(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> bool {
     q.subqueries.len() != 0 && eval_bool_rhs_first_sub(q, a, b, op)
+}
+
+/// Syntactic boolean absorption for an intact `.And` or `.Or` node when
+/// `RowView.absorb` is `.AbsorbConst` (immutable-`Query` pre-scan constant
+/// guards that cannot mutate `q` via `pin_absorbed_consts`). Reuses
+/// `expr_eval_class` with `allow_root_coll = true` so a `COLLATE` on the
+/// boolean node itself does not block absorption while a `COLLATE` on a child
+/// operand still does, matching SQLite 3.55.0.
+@cold
+priv fn eval_bool_absorbed(q: Query, e: ExprId) -> Option<Val> {
+    let c = expr_eval_class(q, e, true, false, 0)
+    if is_const_false(c) { .Some(.Int(0)) }
+    else if is_const_true(c) { .Some(.Int(1)) }
+    else { .None }
 }
 
 priv fn sub_needed_in_expr_mode(mut q: Query, row: RowView, e: ExprId, target: ExprId, mode: BetweenMode, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>, depth: u32) -> SubNeed fails { Error } {

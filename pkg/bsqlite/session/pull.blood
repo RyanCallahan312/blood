@@ -326,7 +326,8 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
     }
     let simple = !jp.query.stream && !jp.query.has_agg && jp.query.order.len() == 0 &&
         !jp.query.distinct && jp.query.offset == 0 && jp.query.limit is .None
-    let rejected = !eval_query_const_guards(jp.query, TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }, live)?
+    let t = TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }
+    let rejected = !eval_query_const_guards(jp.query, t, live)?
     let sink = Output.memory()
     let result = Outcome { plan: .Join, rows: 0, peak_rows: 0 }
     if simple && rejected {
@@ -373,7 +374,6 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
         } else {
             run_cached_join(mut s.pager, mut jp, schema, mut acc, mut sink)?
         }
-        let t: TableRef = TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }
         result = finish(jp.query, t, plan, Run { destination: .Typed, pull: true }, move acc, mut rel, mut sink)?
         if !(s.pager.stepped && s.pager.lease.access is .Reader) { watch_lease(s.pager)? }
         if rel.ordered.pos < rel.ordered.end || rel.rows.len() > 0 {

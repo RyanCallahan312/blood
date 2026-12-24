@@ -427,15 +427,15 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     let empty_ids: Vec<u64> = []
     if ids.len > 0 || t.root != 0 {
         let defer_const_err = mode.destination is .Typed && q.defer_key_err
-        let guard = match try check_query_const_guards(q, t, live_sql(p)) {
-            .Ok(g) => g,
+        let keep = match try check_query_const_guards(q, t, live_sql(p)) {
+            .Ok(ok) => ok,
             .Err(err) if defer_const_err && is_deferrable_sub_err(err) => {
                 rel.const_err = .Some(err)
                 return ss_none()
             }
             .Err(err) => fail err,
         }
-        if guard is .Rejected {
+        if !keep {
             if t.root != 0 {
                 let empty_acc = accumulator_with_key(q, mode.header, env.hash_key)
                 return finish(q, t, .TableScan, mode, move empty_acc, mut rel, mut out)?

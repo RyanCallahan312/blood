@@ -870,8 +870,9 @@ priv fn mode_call_lends(g: blood.cfg.Cfg, domains: BodyDomains, oracle: CalleeOr
                 if source.input() is Option.Some(input) && check_arg_binder(g, oracle, id, input.to_u64(), n_args) == blood.Binder.Move { continue }
                 // A `Held` input hands the result only what it held (a clone of a `T`,
                 // `own_entry_held`), never its storage: `let r = m.get(k)?` owns `r`.
-                // `Storage` beside it lends.
-                if source is blood.OriginSource.Held { continue }
+                // A copied read-only bound restricts element access, not result storage.
+                // `Storage` beside either source still lends.
+                if source is blood.OriginSource.Held { .. } | blood.OriginSource.CopiedReadOnly { continue }
                 return true
             }
         }

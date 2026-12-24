@@ -66,13 +66,15 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 - **Scripts and direction:** left-to-right `Latin` (`Latn`), `Common` (`Zyyy`), and `Inherited`
   (`Zinh`). `Script.Tag` spellings of those three ISO 15924 tags are normalized automatically;
   `Zzzz` and all other tags (including lowercase `latn`) fail closed.
-- **OpenType layout selection:** `GSUB` and `GPOS` versions 1.0 and 1.1 (non-zero
-  `featureVariationsOffset` fails closed with `UnsupportedVariation`), `ScriptList` lookup (`latn`,
-  `DFLT`, `dflt` for `Latin`; `DFLT`, `dflt`, `latn` for `Common` and `Inherited`), `LangSys`
-  selection with `defaultLangSys` fallback, `requiredFeatureIndex` (separate and cannot be
-  disabled), first-record-wins deduplication per tag in `LangSys.featureIndices`, one shared set of
-  18 default-on horizontal LTR features across both `GSUB` and `GPOS`, `Extension` unwrapping
-  (`GSUB` type 7, `GPOS` type 9), and ascending deduplicated `LookupList` execution.
+- **OpenType layout selection:** `GSUB` and `GPOS` versions 1.0 and 1.1 (an in-bounds non-zero
+  `featureVariationsOffset` fails closed with `UnsupportedVariation`, while out-of-bounds offsets or
+  truncated 8-byte `FeatureVariations` headers fail first with `OffsetOverflow` or `Truncated`),
+  `ScriptList` lookup (`latn`, `DFLT`, `dflt` for `Latin`; `DFLT`, `dflt`, `latn` for `Common` and
+  `Inherited`), `LangSys` selection (requested tag, then `dflt`, then `defaultLangSys`),
+  `requiredFeatureIndex` (separate and cannot be disabled), first-record-wins deduplication per tag
+  in `LangSys.featureIndices`, one shared set of 18 default-on horizontal LTR features across both
+  `GSUB` and `GPOS`, `Extension` unwrapping (`GSUB` type 7, `GPOS` type 9), and ascending
+  deduplicated `LookupList` execution.
 - **Positioning:** `GPOS` `PairPos` formats 1 and 2 (`Coverage` and `ClassDef` formats 1 and 2,
   with contiguous format-2 `startCoverageIndex`, matching `pairSetCount`, and strictly ascending
   `PairSet` `secondGlyph` validation; signed `xPlacement`, `yPlacement`, and `xAdvance`
@@ -80,8 +82,14 @@ provide { shape.Shaper.Fixed(600, 1000) } {
   zero Device offsets; and first-subtable-wins). `Glyph.Flag.UnsafeToBreak` is set on the second
   glyph for any non-zero horizontal adjustment; when `valueFormat2 != 0` skips the second glyph, it
   is always set on the second glyph and (if present) the following third glyph, even when both
-  `ValueRecord`s are all zeros. Legacy `kern` runs via `font.Face.kern_advance` when `kern` is
-  enabled and the selected `GPOS` `LangSys` has no `kern` feature; if `GDEF` provides a
+  `ValueRecord`s are all zeros. Legacy `kern` fallback runs when `kern` is enabled and the selected
+  `GPOS` `LangSys.featureIndices` has no `kern` feature (a required-only `kern` does not suppress
+  it). It checks `font.Face.kern_status` first, failing closed with `UnsupportedFeature(kern)` when
+  `.Unsupported` (such as Apple `kern` v1, cross-stream or minimum subtables, non-zero subtable
+  versions, non-format-0 subtables, truncation, unsorted or duplicate pairs, or more than 64
+  subtables), and otherwise delegates to `font.Face.kern_advance` (OpenType v0, subtable v0, format
+  0, additive and override subtables, `i16`-saturated, applied to the first glyph's `x_advance`,
+  with `UnsafeToBreak` set when the combined adjustment is non-zero). If `GDEF` provides a
   `GlyphClassDef`, any class-3 mark glyph in the run fails closed with `UnsupportedFeature(kern)`,
   while without `GDEF` legacy `kern` does not synthesize Unicode mark classes (consistent with
   precomposed-only input).
@@ -90,13 +98,13 @@ provide { shape.Shaper.Fixed(600, 1000) } {
   Latin under `mark`/`mkmk`) still succeed. `PairPos` `lookupFlag` ignore and mark-filtering bits
   consult `GDEF` `GlyphClassDef` (failing closed when `GDEF` lacks one or when any glyph in the run
   has an ignored class). `U+2044` fails closed when `frac`, `numr`, or `dnom` is present in
-  `LangSys` and not disabled. On non-empty runs, AAT `morx` and `mort` (regardless of `GSUB`
-  presence), `kerx` (when `kern` is enabled unless both `GSUB` has at least one lookup and the
-  selected `GPOS` `LangSys` has a `kern` feature), and `trak` (when `size_points > 0` and not
-  disabled) fail closed.
+  `LangSys` and not disabled. On non-empty runs, AAT `morx`, `mort`, `kerx`, and `trak` fail closed
+  unconditionally with `UnsupportedFeature` whenever present, regardless of `GSUB`, `GPOS`, or
+  `STAT` tables, `size_points`, or feature overrides (including `kern=0` and `trak=0`).
 - **Printable-ASCII fast path:** eligible cached plans lazily build a flat table for `0x20..=0x7E`
   that produces identical glyph output and flags to the general path when both paths succeed,
-  allocating the `95 x 95` `i16` kern matrix only when at least one ASCII pair is non-zero.
+  retaining the `95 x 95` `i16` kern matrix only when the plan is eligible and at least one ASCII
+  pair is non-zero.
 
 ## Non-goals
 
@@ -106,8 +114,10 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 - No `GSUB` substitution execution, `GPOS` mark/cursive/contextual positioning, or non-zero Device
   table adjustments.
 - No variable-font instancing (non-empty `coordinates` fail closed via
-  `font.Face.with_coordinates`, and non-zero v1.1 `featureVariationsOffset` fails closed with
-  `font.Error.Kind.UnsupportedVariation`).
+  `font.Face.with_coordinates`, and an in-bounds non-zero v1.1 `featureVariationsOffset` fails
+  closed with `font.Error.Kind.UnsupportedVariation`, while out-of-bounds offsets or truncated
+  8-byte `FeatureVariations` headers fail first with `font.Error.Kind.OffsetOverflow` or
+  `font.Error.Kind.Truncated`).
 
 ## Errors and limits
 

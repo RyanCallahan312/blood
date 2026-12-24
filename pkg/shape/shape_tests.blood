@@ -8,6 +8,7 @@ priv const TEST_TAG_HMTX: u32 = 0x686D_7478
 priv const TEST_TAG_CMAP: u32 = 0x636D_6170
 priv const TEST_TAG_LOCA: u32 = 0x6C6F_6361
 priv const TEST_TAG_GLYF: u32 = 0x676C_7966
+priv const TEST_TAG_STAT: u32 = 0x5354_4154
 priv const TEST_TAG_ZZZZ: u32 = 0x5A7A_7A7A
 priv const TEST_TAG_ARAB: u32 = 0x4172_6162
 priv const TEST_TAG_TRK: u32 = 0x5452_4B20
@@ -1927,6 +1928,141 @@ test "selects ScriptList and LangSys with default fallbacks on GPOS v1.1" {
     assert out.glyphs[0].x_advance == 578
 }
 
+test "falls back to named lowercase dflt LangSys before defaultLangSys" {
+    let glyph_a = ascii_gid('A')
+    let glyph_v = ascii_gid('V')
+    let glyph_f = ascii_gid('f')
+    let no_indices: [u16] = []
+    let index_0: [u16; 1] = [0]
+    let index_1: [u16; 1] = [1]
+    let f_only: [u16; 1] = [glyph_f]
+    let gpos_latn = build_script_table(
+        .Some(build_lang_sys(NO_REQUIRED_FEATURE, no_indices)),
+        [
+            TableEntry {
+                tag: TEST_TAG_TRK,
+                body: build_lang_sys(NO_REQUIRED_FEATURE, index_1[0..1]),
+            },
+            TableEntry {
+                tag: TAG_OT_DFLT_LOWER,
+                body: build_lang_sys(NO_REQUIRED_FEATURE, index_0[0..1]),
+            },
+        ],
+    )
+    let gpos = build_layout_table(
+        0,
+        [TableEntry { tag: TAG_OT_LATN, body: move gpos_latn }],
+        [
+            TableEntry { tag: TAG_KERN, body: build_feature_table(index_0[0..1]) },
+            TableEntry { tag: TAG_KERN, body: build_feature_table(index_1[0..1]) },
+        ],
+        [
+            build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -60)]),
+            build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -120)]),
+        ],
+    )
+    let gsub_latn = build_script_table(
+        .Some(build_lang_sys(NO_REQUIRED_FEATURE, no_indices)),
+        [
+            TableEntry {
+                tag: TEST_TAG_TRK,
+                body: build_lang_sys(NO_REQUIRED_FEATURE, no_indices),
+            },
+            TableEntry {
+                tag: TAG_OT_DFLT_LOWER,
+                body: build_lang_sys(NO_REQUIRED_FEATURE, index_0[0..1]),
+            },
+        ],
+    )
+    let gsub = build_layout_table(
+        0,
+        [TableEntry { tag: TAG_OT_LATN, body: move gsub_latn }],
+        [TableEntry { tag: TAG_LIGA, body: build_feature_table(index_0[0..1]) }],
+        [build_lookup(
+            GSUB_LOOKUP_LIGATURE,
+            0,
+            [build_coverage_subtable(1, build_coverage_format1(f_only[0..1]))],
+        )],
+    )
+    let bytes = build_font([
+        TableEntry { tag: TAG_GSUB, body: move gsub },
+        TableEntry { tag: TAG_GPOS, body: move gpos },
+    ])
+    let face = font.Face.from_bytes(bytes.view_of())?
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let av: [u8] = "AV"
+    let fi: [u8] = "fi"
+    let liga_tag = font.Tag.from_u32(TAG_LIGA)
+    let engine = Engine.new()
+    let out = Buffer.new()
+    let sentinel = sentinel_buffer()
+
+    // Absent, unmatched, and explicit dflt language tags select named dflt before defaultLangSys.
+    let fallback_languages: [Option<font.Tag>; 3] = [
+        .None,
+        .Some(font.Tag.from_u32(TEST_TAG_SMCP)),
+        .Some(font.Tag.from_u32(TAG_OT_DFLT_LOWER)),
+    ]
+    let checked: u64 = 0
+    for language in fallback_languages {
+        let kern_request = Request {
+            face: face_id,
+            text: av,
+            start: 0,
+            end: 2,
+            coordinates: no_coordinates,
+            features: no_features,
+            language,
+        }
+        engine.shape_into(face, kern_request, mut out)?
+        assert out.glyphs[0].x_advance == 540
+        assert out.glyphs[1].flags.contains(.UnsafeToBreak)
+
+        let liga_request = Request {
+            face: face_id,
+            text: fi,
+            start: 0,
+            end: 2,
+            coordinates: no_coordinates,
+            features: no_features,
+            language,
+        }
+        assert shape_error(mut engine, face, liga_request, mut sentinel)
+            == .Some(.UnsupportedFeature(liga_tag))
+        assert sentinel_intact(sentinel)
+        checked += 1
+    }
+    assert checked == 3
+
+    // An explicit matching TRK tag wins over named dflt in both GPOS and GSUB.
+    let trk_tag = font.Tag.from_u32(TEST_TAG_TRK)
+    let trk_kern = Request {
+        face: face_id,
+        text: av,
+        start: 0,
+        end: 2,
+        coordinates: no_coordinates,
+        features: no_features,
+        language: .Some(trk_tag),
+    }
+    engine.shape_into(face, trk_kern, mut out)?
+    assert out.glyphs[0].x_advance == 480
+
+    let trk_liga = Request {
+        face: face_id,
+        text: fi,
+        start: 0,
+        end: 2,
+        coordinates: no_coordinates,
+        features: no_features,
+        language: .Some(trk_tag),
+    }
+    engine.shape_into(face, trk_liga, mut out)?
+    assert out.len() == 2
+}
+
 test "falls back to latn for Common and Inherited when DFLT is absent" {
     let glyph_a = ascii_gid('A')
     let glyph_v = ascii_gid('V')
@@ -2289,6 +2425,206 @@ test "falls back to legacy kern when GPOS lacks a kern feature" {
     assert sentinel_intact(sentinel)
 }
 
+test "combines required-only GPOS kern with legacy kern fallback" {
+    let glyph_a = ascii_gid('A')
+    let glyph_v = ascii_gid('V')
+    let index_0: [u16; 1] = [0]
+    let gpos = build_single_script_layout(
+        TAG_OT_LATN,
+        0,
+        [TableEntry { tag: TAG_KERN, body: build_feature_table(index_0[0..1]) }],
+        [build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -40)])],
+    )
+    let legacy_pairs: [(u16, u16, i16); 1] = [(glyph_a, glyph_v, -80)]
+    let bytes = build_font([
+        TableEntry { tag: TAG_GPOS, body: move gpos },
+        TableEntry { tag: TAG_KERN, body: build_legacy_kern(legacy_pairs[0..1]) },
+    ])
+    let face = font.Face.from_bytes(bytes.view_of())?
+    let engine = Engine.new()
+    let out = Buffer.new()
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let av: [u8] = "AV"
+
+    engine.shape_into(face, plain_request(face_id, av, no_coordinates, no_features), mut out)?
+    assert out.glyphs[0].x_advance == 480
+    assert out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert matches_general_path(mut engine, face, face_id, av, 0, 2, no_features)?
+
+    let kern_off: [Feature; 1] = [Feature { tag: font.Tag.from_u32(TAG_KERN), value: 0 }]
+    engine.shape_into(face, plain_request(face_id, av, no_coordinates, kern_off[0..1]), mut out)?
+    assert out.glyphs[0].x_advance == 560
+    assert out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert matches_general_path(mut engine, face, face_id, av, 0, 2, kern_off[0..1])?
+}
+
+priv fn build_kern_v0_single(
+    subtable_version: u16,
+    coverage: u16,
+    pairs: [(u16, u16, i16)],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(subtable_version)
+    out.push_u16_be((14 + pairs.len() * 6).to_u16())
+    out.push_u16_be(coverage)
+    out.push_u16_be(pairs.len().to_u16())
+    out.push_u16_be(if pairs.is_empty() { 0 } else { 6 })
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    for pair in pairs {
+        out.push_u16_be(pair.0)
+        out.push_u16_be(pair.1)
+        out.push_u16_be(pair.2.to_u16())
+    }
+    out.into_vec()
+}
+
+priv fn build_apple_kern_v1(left: u16, right: u16, value: i16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x0001_0000)
+    out.push_u32_be(1)
+    out.push_u32_be(22)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(1)
+    out.push_u16_be(6)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(left)
+    out.push_u16_be(right)
+    out.push_u16_be(value.to_u16())
+    out.into_vec()
+}
+
+test "fails closed on unsupported active legacy kern tables" {
+    let glyph_a = ascii_gid('A')
+    let glyph_v = ascii_gid('V')
+    let kern_tag = font.Tag.from_u32(TAG_KERN)
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let kern_off: [Feature; 1] = [Feature { tag: kern_tag, value: 0 }]
+    let av: [u8] = "AV"
+    let one_pair: [(u16, u16, i16); 1] = [(glyph_a, glyph_v, -80)]
+    let unsorted_pairs: [(u16, u16, i16); 2] = [(glyph_v, glyph_a, -80), (glyph_a, glyph_v, -40)]
+    let unsupported: [Vec<u8>; 6] = [
+        build_apple_kern_v1(glyph_a, glyph_v, -80),
+        build_kern_v0_single(0, 0x0005, one_pair[0..1]),
+        build_kern_v0_single(0, 0x0003, one_pair[0..1]),
+        build_kern_v0_single(1, 0x0001, one_pair[0..1]),
+        build_kern_v0_single(0, 0x0201, one_pair[0..1]),
+        build_kern_v0_single(0, 0x0001, unsorted_pairs[0..2]),
+    ]
+    for body in move unsupported {
+        let bytes = build_font([TableEntry { tag: TAG_KERN, body: move body }])
+        let face = font.Face.from_bytes(bytes.view_of())?
+        let engine = Engine.new()
+        let sentinel = sentinel_buffer()
+        let request = plain_request(face_id, av, no_coordinates, no_features)
+        assert shape_error(mut engine, face, request, mut sentinel)
+            == .Some(.UnsupportedFeature(kern_tag))
+        assert sentinel_intact(sentinel)
+        assert engine.plans.is_empty()
+
+        let out = Buffer.new()
+        let disabled = plain_request(face_id, av, no_coordinates, kern_off[0..1])
+        engine.shape_into(face, disabled, mut out)?
+        assert out.glyphs[0].x_advance == 600
+    }
+
+    // Ordinary GPOS kern suppresses legacy kern, so an unsupported kern table is not active.
+    let index_0: [u16; 1] = [0]
+    let gpos_kern = build_single_script_layout(
+        TAG_OT_LATN,
+        NO_REQUIRED_FEATURE,
+        [TableEntry { tag: TAG_KERN, body: build_feature_table(index_0[0..1]) }],
+        [build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -40)])],
+    )
+    let suppressed_bytes = build_font([
+        TableEntry { tag: TAG_GPOS, body: move gpos_kern },
+        TableEntry { tag: TAG_KERN, body: build_apple_kern_v1(glyph_a, glyph_v, -80) },
+    ])
+    let suppressed_face = font.Face.from_bytes(suppressed_bytes.view_of())?
+    let engine = Engine.new()
+    let out = Buffer.new()
+    engine.shape_into(
+        suppressed_face, plain_request(face_id, av, no_coordinates, no_features), mut out,
+    )?
+    assert out.glyphs[0].x_advance == 560
+
+    // Required-only GPOS kern and GPOS dist still activate legacy kern when kern is enabled.
+    let gpos_required = build_single_script_layout(
+        TAG_OT_LATN,
+        0,
+        [TableEntry { tag: TAG_KERN, body: build_feature_table(index_0[0..1]) }],
+        [build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -40)])],
+    )
+    let required_bytes = build_font([
+        TableEntry { tag: TAG_GPOS, body: move gpos_required },
+        TableEntry { tag: TAG_KERN, body: build_apple_kern_v1(glyph_a, glyph_v, -80) },
+    ])
+    let required_face = font.Face.from_bytes(required_bytes.view_of())?
+    engine.clear()
+    let sentinel = sentinel_buffer()
+    assert shape_error(
+        mut engine,
+        required_face,
+        plain_request(face_id, av, no_coordinates, no_features),
+        mut sentinel,
+    ) == .Some(.UnsupportedFeature(kern_tag))
+    assert sentinel_intact(sentinel)
+
+    let gpos_dist = build_single_script_layout(
+        TAG_OT_LATN,
+        NO_REQUIRED_FEATURE,
+        [TableEntry { tag: TAG_DIST, body: build_feature_table(index_0[0..1]) }],
+        [build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -40)])],
+    )
+    let dist_bytes = build_font([
+        TableEntry { tag: TAG_GPOS, body: move gpos_dist },
+        TableEntry { tag: TAG_KERN, body: build_apple_kern_v1(glyph_a, glyph_v, -80) },
+    ])
+    let dist_face = font.Face.from_bytes(dist_bytes.view_of())?
+    engine.clear()
+    assert shape_error(
+        mut engine,
+        dist_face,
+        plain_request(face_id, av, no_coordinates, no_features),
+        mut sentinel,
+    ) == .Some(.UnsupportedFeature(kern_tag))
+    assert sentinel_intact(sentinel)
+    engine.shape_into(
+        dist_face, plain_request(face_id, av, no_coordinates, kern_off[0..1]), mut out,
+    )?
+    assert out.glyphs[0].x_advance == 560
+
+    // Vertical-only and empty 0-pair format-0 kern tables remain supported.
+    let empty_pairs: [(u16, u16, i16); 0] = []
+    let vertical_bytes = build_font([
+        TableEntry { tag: TAG_KERN, body: build_kern_v0_single(0, 0x0000, one_pair[0..1]) },
+    ])
+    let vertical_face = font.Face.from_bytes(vertical_bytes.view_of())?
+    engine.clear()
+    engine.shape_into(
+        vertical_face, plain_request(face_id, av, no_coordinates, no_features), mut out,
+    )?
+    assert out.glyphs[0].x_advance == 600
+
+    let empty_bytes = build_font([
+        TableEntry { tag: TAG_KERN, body: build_kern_v0_single(0, 0x0001, empty_pairs[0..0]) },
+    ])
+    let empty_face = font.Face.from_bytes(empty_bytes.view_of())?
+    engine.clear()
+    engine.shape_into(
+        empty_face, plain_request(face_id, av, no_coordinates, no_features), mut out,
+    )?
+    assert out.glyphs[0].x_advance == 600
+}
+
 test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
     let glyph_a = ascii_gid('A')
     let glyph_v = ascii_gid('V')
@@ -2362,7 +2698,7 @@ test "fails closed on legacy kern when GDEF classifies a glyph as a mark" {
     assert sentinel_intact(sentinel)
 }
 
-test "rejects AAT kerx unless GSUB has lookups and GPOS has kern" {
+test "rejects AAT kerx unconditionally on non-empty runs" {
     let glyph_a = ascii_gid('A')
     let glyph_v = ascii_gid('V')
     let glyph_f = ascii_gid('f')
@@ -2375,64 +2711,35 @@ test "rejects AAT kerx unless GSUB has lookups and GPOS has kern" {
     let request = plain_request(face_id, av, no_coordinates, no_features)
     let disabled_request = plain_request(face_id, av, no_coordinates, kern_off[0..1])
     let engine = Engine.new()
-    let out = Buffer.new()
     let sentinel = sentinel_buffer()
 
-    // kerx alone fails closed when kern is enabled and succeeds when kern=0.
+    // kerx alone fails closed both with default features and with kern=0.
     let alone_bytes = build_font_one(TAG_KERX, Vec.filled<u8>(4, 0))
     let alone_face = font.Face.from_bytes(alone_bytes.view_of())?
     assert shape_error(mut engine, alone_face, request, mut sentinel)
         == .Some(.UnsupportedFeature(kerx_tag))
     assert sentinel_intact(sentinel)
-    engine.shape_into(alone_face, disabled_request, mut out)?
-    assert out.len() == 2
-
-    // kerx + GPOS kern without GSUB fails closed when kern is enabled.
-    let no_gsub_bytes = build_font([
-        TableEntry {
-            tag: TAG_GPOS,
-            body: build_gpos_kern_layout(TAG_OT_LATN, 0, glyph_a, glyph_v, -40),
-        },
-        TableEntry { tag: TAG_KERX, body: Vec.filled<u8>(4, 0) },
-    ])
-    let no_gsub_face = font.Face.from_bytes(no_gsub_bytes.view_of())?
-    engine.clear()
-    assert shape_error(mut engine, no_gsub_face, request, mut sentinel)
-        == .Some(.UnsupportedFeature(kerx_tag))
-    assert sentinel_intact(sentinel)
-    engine.shape_into(no_gsub_face, disabled_request, mut out)?
-    assert out.glyphs[0].x_advance == 600
-
-    // kerx + empty GSUB (zero lookups) + GPOS kern also fails closed.
-    let empty_gsub_bytes = build_font([
-        TableEntry { tag: TAG_GSUB, body: build_layout_table(0, [], [], []) },
-        TableEntry {
-            tag: TAG_GPOS,
-            body: build_gpos_kern_layout(TAG_OT_LATN, 0, glyph_a, glyph_v, -40),
-        },
-        TableEntry { tag: TAG_KERX, body: Vec.filled<u8>(4, 0) },
-    ])
-    let empty_gsub_face = font.Face.from_bytes(empty_gsub_bytes.view_of())?
-    engine.clear()
-    assert shape_error(mut engine, empty_gsub_face, request, mut sentinel)
+    assert shape_error(mut engine, alone_face, disabled_request, mut sentinel)
         == .Some(.UnsupportedFeature(kerx_tag))
     assert sentinel_intact(sentinel)
 
-    // kerx + GSUB (with at least one lookup) without GPOS kern fails closed.
-    let no_gpos_bytes = build_font([
-        TableEntry {
-            tag: TAG_GSUB,
-            body: build_gsub_coverage_layout(TAG_OT_LATN, TAG_LIGA, GSUB_LOOKUP_LIGATURE, glyph_f),
-        },
+    // kerx + GPOS dist without GSUB fails closed even under kern=0.
+    let gpos_dist = build_single_feature_layout(
+        TAG_OT_LATN,
+        TAG_DIST,
+        build_lookup(GPOS_LOOKUP_PAIR, 0, [build_pair_pos_single(glyph_a, glyph_v, -40)]),
+    )
+    let dist_bytes = build_font([
+        TableEntry { tag: TAG_GPOS, body: move gpos_dist },
         TableEntry { tag: TAG_KERX, body: Vec.filled<u8>(4, 0) },
     ])
-    let no_gpos_face = font.Face.from_bytes(no_gpos_bytes.view_of())?
+    let dist_face = font.Face.from_bytes(dist_bytes.view_of())?
     engine.clear()
-    assert shape_error(mut engine, no_gpos_face, request, mut sentinel)
+    assert shape_error(mut engine, dist_face, disabled_request, mut sentinel)
         == .Some(.UnsupportedFeature(kerx_tag))
     assert sentinel_intact(sentinel)
 
-    // kerx + GSUB (with at least one lookup) + GPOS kern applies GPOS kern.
+    // kerx + GSUB (with a lookup) + GPOS kern also fails closed.
     let full_bytes = build_font([
         TableEntry {
             tag: TAG_GSUB,
@@ -2446,9 +2753,9 @@ test "rejects AAT kerx unless GSUB has lookups and GPOS has kern" {
     ])
     let full_face = font.Face.from_bytes(full_bytes.view_of())?
     engine.clear()
-    engine.shape_into(full_face, request, mut out)?
-    assert out.glyphs[0].x_advance == 560
-    assert out.glyphs[1].flags.contains(.UnsafeToBreak)
+    assert shape_error(mut engine, full_face, request, mut sentinel)
+        == .Some(.UnsupportedFeature(kerx_tag))
+    assert sentinel_intact(sentinel)
 }
 
 test "rejects AAT morx and mort even when GSUB is present" {
@@ -2486,20 +2793,25 @@ test "rejects AAT morx and mort even when GSUB is present" {
     assert checked == 2
 }
 
-test "rejects AAT trak only at positive point size when enabled" {
-    let bytes = build_font_one(TAG_TRAK, Vec.filled<u8>(4, 0))
-    let face = font.Face.from_bytes(bytes.view_of())?
-    let engine = Engine.new()
-    let out = Buffer.new()
-    let sentinel = sentinel_buffer()
+test "rejects AAT trak unconditionally on non-empty runs" {
+    let trak_tag = font.Tag.from_u32(TAG_TRAK)
+    let trak_off: [Feature; 1] = [Feature { tag: trak_tag, value: 0 }]
     let face_id = face_id_from(0)?
     let no_coordinates: [i16] = []
     let no_features: [Feature] = []
     let av: [u8] = "AV"
+    let engine = Engine.new()
+    let sentinel = sentinel_buffer()
 
-    engine.shape_into(face, plain_request(face_id, av, no_coordinates, no_features), mut out)?
-    assert out.len() == 2
-
+    let zero_request = Request {
+        face: face_id,
+        text: av,
+        start: 0,
+        end: 2,
+        coordinates: no_coordinates,
+        features: no_features,
+        size_points: 0.0,
+    }
     let sized_request = Request {
         face: face_id,
         text: av,
@@ -2509,11 +2821,6 @@ test "rejects AAT trak only at positive point size when enabled" {
         features: no_features,
         size_points: 12.0,
     }
-    assert shape_error(mut engine, face, sized_request, mut sentinel)
-        == .Some(.UnsupportedFeature(font.Tag.from_u32(TAG_TRAK)))
-    assert sentinel_intact(sentinel)
-
-    let trak_off: [Feature; 1] = [Feature { tag: font.Tag.from_u32(TAG_TRAK), value: 0 }]
     let disabled_request = Request {
         face: face_id,
         text: av,
@@ -2523,8 +2830,40 @@ test "rejects AAT trak only at positive point size when enabled" {
         features: trak_off[0..1],
         size_points: 12.0,
     }
-    engine.shape_into(face, disabled_request, mut out)?
-    assert out.len() == 2
+    let zero_disabled_request = Request {
+        face: face_id,
+        text: av,
+        start: 0,
+        end: 2,
+        coordinates: no_coordinates,
+        features: trak_off[0..1],
+        size_points: 0.0,
+    }
+
+    let bytes = build_font_one(TAG_TRAK, Vec.filled<u8>(4, 0))
+    let face = font.Face.from_bytes(bytes.view_of())?
+    assert shape_error(mut engine, face, zero_request, mut sentinel)
+        == .Some(.UnsupportedFeature(trak_tag))
+    assert sentinel_intact(sentinel)
+    assert shape_error(mut engine, face, sized_request, mut sentinel)
+        == .Some(.UnsupportedFeature(trak_tag))
+    assert sentinel_intact(sentinel)
+    assert shape_error(mut engine, face, disabled_request, mut sentinel)
+        == .Some(.UnsupportedFeature(trak_tag))
+    assert sentinel_intact(sentinel)
+
+    let stat_bytes = build_font([
+        TableEntry { tag: TEST_TAG_STAT, body: Vec.filled<u8>(4, 0) },
+        TableEntry { tag: TAG_TRAK, body: Vec.filled<u8>(4, 0) },
+    ])
+    let stat_face = font.Face.from_bytes(stat_bytes.view_of())?
+    engine.clear()
+    assert shape_error(mut engine, stat_face, zero_request, mut sentinel)
+        == .Some(.UnsupportedFeature(trak_tag))
+    assert sentinel_intact(sentinel)
+    assert shape_error(mut engine, stat_face, zero_disabled_request, mut sentinel)
+        == .Some(.UnsupportedFeature(trak_tag))
+    assert sentinel_intact(sentinel)
 }
 
 test "gates GSUB features by coverage and lets later overrides win" {
@@ -3019,6 +3358,26 @@ test "rejects malformed GSUB, GPOS, and GDEF headers without modifying output" {
         checked += 1
     }
     assert checked == 12
+}
+
+test "rejects truncated LookupList offset array even when ScriptList is empty" {
+    let words: [u16; 8] = [1, 0, 10, 12, 14, 0, 0, 1]
+    let gsub = std.bytes.Bytes.new()
+    for word in words {
+        gsub.push_u16_be(word)
+    }
+    let bytes = build_font_one(TAG_GSUB, gsub.into_vec())
+    let face = font.Face.from_bytes(bytes.view_of())?
+    let face_id = face_id_from(0)?
+    let no_coordinates: [i16] = []
+    let no_features: [Feature] = []
+    let av: [u8] = "AV"
+    let request = plain_request(face_id, av, no_coordinates, no_features)
+    let engine = Engine.new()
+    let sentinel = sentinel_buffer()
+    let error = shape_error(mut engine, face, request, mut sentinel)
+    assert error is .Some(.Font(font.Error { kind: .Truncated, .. }))
+    assert sentinel_intact(sentinel)
 }
 
 test "rejects malformed Coverage and ClassDef tables without modifying output" {

@@ -134,7 +134,7 @@ pub struct Request {
     /// OpenType feature overrides; later entries for the same tag win.
     pub features: [Feature],
     pub script: Script = .Latin,
-    /// Optional OpenType four-byte `LangSys` tag; falls back to `defaultLangSys` when absent.
+    /// Optional OpenType four-byte `LangSys` tag; falls back to `dflt`, then `defaultLangSys`.
     pub language: Option<font.Tag> = .None,
     pub direction: Direction = .LeftToRight,
     /// Reserved for optical sizing, AAT `trak`, and host bridges; must be finite and `>= 0.0`.
@@ -211,7 +211,7 @@ pub service Shaper {
 
 /// Pure-Blood `Shaper` layer owning a `font.Store` and a cached `Engine` behind a mutex.
 pub layer Shaper.Pure(move store: font.Store): Shaper {
-    let state: std.sync.Shared<std.sync.Mutex<PureState>> = PureState.new(move store)
+    let state: std.sync.Shared<std.sync.Mutex<PureState>> = PureState.new_shared(move store)
 
     fn metrics(face: font.FaceId, coordinates: [i16]) -> font.Face.Metrics fails { Error } {
         pure_metrics(state, face, coordinates)?
@@ -242,9 +242,10 @@ pub layer Shaper.Fixed(advance: i32, units_per_em: u16): Shaper {
 /// Stateful shaping engine caching up to 64 OpenType plans and lazy ASCII tables.
 ///
 /// `Request.face` must identify one immutable `font.Face` (as `font.Store` guarantees). Call
-/// `Engine.clear` when switching `font.Store` instances; a bounded face signature over
-/// table-directory metadata (up to 256 entries) and up to the first 54 bytes of `head` is also part
-/// of the cache key as defense in depth.
+/// `Engine.clear` when switching `font.Store` instances; a bounded `std.hash.Fnv64` face signature
+/// over glyph count, `units_per_em`, up to the first 54 bytes of `head`, and the presence and byte
+/// length of `head`, `GSUB`, `GPOS`, `GDEF`, `kern`, `morx`, `mort`, `kerx`, and `trak` is also
+/// part of the cache key as defense in depth.
 pub struct Engine {
     priv plans: Vec<CachedPlan>,
     priv scratch_features: Vec<Feature>,
@@ -470,8 +471,9 @@ priv fn hash_table_signature(
     if limit > 0 { hasher.update(bytes[0..limit]) }
 }
 
-/// Computes a bounded face signature over table-directory metadata (up to 256 entries) and up to
-/// the first 54 bytes of `head`.
+/// Computes a bounded `std.hash.Fnv64` face signature over glyph count, `units_per_em`, up to the
+/// first 54 bytes of `head`, and the presence and byte length of `head`, `GSUB`, `GPOS`, `GDEF`,
+/// `kern`, `morx`, `mort`, `kerx`, and `trak`.
 priv fn compute_face_signature(face: font.Face) -> u64 {
     let hasher = std.hash.Fnv64.new()
     let header_bytes: [u8; 4] = [0; 4]
@@ -595,9 +597,6 @@ priv fn engine_shape_into(
     canonicalize_features_into(request.features, mut engine.scratch_features)
     let signature = compute_face_signature(face)
     let slot = ensure_plan(mut engine, face, request.face, signature, run.script, request.language)?
-    if engine.plans[slot].plan.trak_active && request.size_points > 0.0 {
-        fail .UnsupportedFeature(font.Tag.from_u32(TAG_TRAK))
-    }
     let fraction_slash = match non_empty {
         .PrintableAscii => {
             if engine.plans[slot].ascii is .Unbuilt {
@@ -633,7 +632,9 @@ priv fn engine_shape_into(
     }
 }
 
-priv fn PureState.new(move store: font.Store) -> std.sync.Shared<std.sync.Mutex<PureState>> {
+/// Wraps a new `PureState` in a shared mutex because `layer` bindings reject non-closed nested
+/// calls (`layer_step`).
+priv fn PureState.new_shared(move store: font.Store) -> std.sync.Shared<std.sync.Mutex<PureState>> {
     std.sync.Shared.new_mutex<PureState>(PureState { store: move store, engine: Engine.new() })
 }
 

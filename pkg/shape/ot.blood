@@ -38,6 +38,7 @@ priv const TAG_MKMK: u32 = 0x6D6B_6D6B
 priv const LATIN_SCRIPT_TAGS: [u32; 3] = [TAG_OT_LATN, TAG_OT_DFLT, TAG_OT_DFLT_LOWER]
 priv const DEFAULT_SCRIPT_TAGS: [u32; 3] = [TAG_OT_DFLT, TAG_OT_DFLT_LOWER, TAG_OT_LATN]
 priv const FRACTION_FEATURES: [u32; 3] = [TAG_FRAC, TAG_NUMR, TAG_DNOM]
+priv const UNSUPPORTED_AAT_TAGS: [u32; 4] = [TAG_MORX, TAG_MORT, TAG_KERX, TAG_TRAK]
 priv const DEFAULT_FEATURES: [u32; 18] = [
     TAG_RVRN, TAG_LTRA, TAG_LTRM, TAG_RAND, TAG_ABVM, TAG_BLWM,
     TAG_CCMP, TAG_LOCL, TAG_MARK, TAG_MKMK, TAG_RLIG, TAG_CALT,
@@ -107,9 +108,6 @@ priv enum LayoutTable { Gsub, Gpos }
 priv struct LayoutHeader { priv script_list: u32, priv feature_list: u32, priv lookup_list: u32 }
 
 @derive(Copy)
-priv struct LayoutSummary { priv has_kern_feature: bool, priv has_lookups: bool }
-
-@derive(Copy)
 priv enum CoverageRef {
     Format1 { offset: u32, count: u16 },
     Format2 { offset: u32, count: u16 },
@@ -171,6 +169,14 @@ priv struct ValueRecord {
 }
 
 @derive(Copy)
+priv struct PairSetSlice {
+    priv records: u64,
+    priv count: u64,
+    priv size_1: u64,
+    priv stride: u64,
+}
+
+@derive(Copy)
 priv struct PairMatch { priv first: ValueRecord, priv second: ValueRecord, priv step: u64 }
 
 /// Ordered by `(tag, slot, offset)` so sorting picks the first `LangSys` record per feature tag.
@@ -182,7 +188,12 @@ priv struct FeatureSlot { priv tag: u32, priv slot: u16, priv offset: u32 }
 priv struct LookupRef { priv index: u16, priv order: u32, priv feature_tag: u32 }
 
 @derive(Copy)
-priv struct PlanBudget { priv lookups_left: u64, priv subtables_left: u64, priv work_left: u64 }
+priv struct PlanBudget {
+    priv lookups_left: u64,
+    priv subtables_left: u64,
+    priv work_left: u64,
+    priv has_gpos_kern: bool,
+}
 
 priv struct FeatureSelection {
     priv lookups: Vec<LookupRef>,
@@ -199,7 +210,6 @@ priv struct Plan {
     priv fraction_feature: Option<u32>,
     priv ignored_class_mask: u8,
     priv use_legacy_kern: bool,
-    priv trak_active: bool,
 }
 
 @inline
@@ -376,9 +386,14 @@ priv fn select_lang_sys_offset(
     let records = script_offset + 4
     require_span(total, records, count * TAG_RECORD_LEN)?
     if language is .Some(lang_tag) {
-        let found = find_tag_record_offset(table, script_offset, records, count, lang_tag.to_u32())?
-        if found is .Some(offset) { return .Some(offset) }
+        let raw = lang_tag.to_u32()
+        if raw != TAG_OT_DFLT_LOWER {
+            let found = find_tag_record_offset(table, script_offset, records, count, raw)?
+            if found is .Some(offset) { return .Some(offset) }
+        }
     }
+    let fallback = find_tag_record_offset(table, script_offset, records, count, TAG_OT_DFLT_LOWER)?
+    if fallback is .Some(offset) { return .Some(offset) }
     if default_relative == 0 { return .None }
     if default_relative > total - script_offset { fail font_error(.OffsetOverflow, script_offset) }
     .Some(script_offset + default_relative)
@@ -481,7 +496,6 @@ priv fn select_features(
         let (tag, offset) = read_feature_record(
             table, list_offset, feature_count, required, lang_sys_offset + 2,
         )?
-        if tag == TAG_KERN { has_kern = true }
         if is_fraction_feature(tag) { record_fraction_tag(mut fraction_feature, tag) }
         push_feature_lookups(mut lookups, table, offset, tag, mut work_left)?
     }
@@ -848,6 +862,26 @@ priv fn ignored_classes_for_flag(lookup_flag: u16) -> u8 {
     mask
 }
 
+@inline
+priv fn read_pair_set(
+    table: [u8],
+    subtable_offset: u64,
+    slot: u64,
+    value_format_1: u16,
+    value_format_2: u16,
+) -> PairSetSlice fails { Error } {
+    let total = table.len()
+    let pointer_at = subtable_offset + PAIR_POS_FORMAT1_HEADER_LEN + slot * 2
+    let set_offset = read_required_offset16(table, subtable_offset, pointer_at)?
+    require_offset_span(total, set_offset, 2, pointer_at)?
+    let count = std.bytes.load_u16_be(table, set_offset).to_u64()
+    let size_1 = value_record_size(value_format_1)
+    let stride = 2 + size_1 + value_record_size(value_format_2)
+    let records = set_offset + 2
+    require_span(total, records, count * stride)?
+    PairSetSlice { records, count, size_1, stride }
+}
+
 priv fn validate_pair_sets(
     table: [u8],
     subtable_offset: u64,
@@ -856,22 +890,16 @@ priv fn validate_pair_sets(
     value_format_2: u16,
     mut work_left: u64,
 ) fails { Error } {
-    let total = table.len()
     let set_count = pair_set_count.to_u64()
     charge_work(mut work_left, set_count)?
-    let stride = 2 + value_record_size(value_format_1) + value_record_size(value_format_2)
-    let offsets_at = subtable_offset + PAIR_POS_FORMAT1_HEADER_LEN
     for slot in 0..set_count {
-        let pointer_at = offsets_at + slot * 2
-        let set_offset = read_required_offset16(table, subtable_offset, pointer_at)?
-        require_offset_span(total, set_offset, 2, pointer_at)?
-        let pair_count = std.bytes.load_u16_be(table, set_offset).to_u64()
-        let records = set_offset + 2
-        require_span(total, records, pair_count * stride)?
-        charge_work(mut work_left, pair_count)?
+        let pair_set = read_pair_set(
+            table, subtable_offset, slot, value_format_1, value_format_2,
+        )?
+        charge_work(mut work_left, pair_set.count)?
         let previous: u16 = 0
-        for index in 0..pair_count {
-            let record_at = records + index * stride
+        for index in 0..pair_set.count {
+            let record_at = pair_set.records + index * pair_set.stride
             let second = std.bytes.load_u16_be(table, record_at)
             if index > 0 && second <= previous { fail font_error(.InvalidTable, record_at) }
             previous = second
@@ -1022,29 +1050,26 @@ priv fn plan_layout_table(
     script: Script,
     language: Option<font.Tag>,
     features: [Feature],
-) -> LayoutSummary fails { Error } {
+) fails { Error } {
     let header = parse_layout_header(table)?
-    let lookup_count: u64 = if header.lookup_list != 0 {
-        std.bytes.load_u16_be(table, header.lookup_list.to_u64()).to_u64()
-    } else {
-        0
+    let list_offset = header.lookup_list.to_u64()
+    let lookup_count: u64 = 0
+    if header.lookup_list != 0 {
+        lookup_count = std.bytes.load_u16_be(table, list_offset).to_u64()
+        require_span(table.len(), list_offset + 2, lookup_count * 2)?
     }
-    let has_lookups = lookup_count > 0
-    let empty_summary = LayoutSummary { has_kern_feature: false, has_lookups }
-    if header.script_list == 0 { return empty_summary }
+    if header.script_list == 0 { return }
     let .Some(script_offset) = select_script_offset(table, header.script_list.to_u64(), script)?
-        else { return empty_summary }
+        else { return }
     let .Some(lang_sys_offset) = select_lang_sys_offset(table, script_offset, language)?
-        else { return empty_summary }
+        else { return }
     let selection = select_features(table, header, lang_sys_offset, features, mut budget.work_left)?
     if selection.fraction_feature is .Some(tag) {
         record_fraction_tag(mut plan.fraction_feature, tag)
     }
-    let summary = LayoutSummary { has_kern_feature: selection.has_kern, has_lookups }
-    if selection.lookups.is_empty() { return summary }
+    if kind is .Gpos && selection.has_kern { budget.has_gpos_kern = true }
+    if selection.lookups.is_empty() { return }
     if header.lookup_list == 0 { fail font_error(.InvalidTable, 8) }
-    let list_offset = header.lookup_list.to_u64()
-    require_span(table.len(), list_offset + 2, lookup_count * 2)?
     let subtable_offsets: Vec<u32> = Vec.new()
     for entry in selection.lookups {
         push_planned_lookup(
@@ -1052,7 +1077,6 @@ priv fn plan_layout_table(
             list_offset, lookup_count, entry,
         )?
     }
-    summary
 }
 
 priv fn build_plan(
@@ -1061,22 +1085,20 @@ priv fn build_plan(
     language: Option<font.Tag>,
     features: [Feature],
 ) -> Plan fails { Error } {
-    if face.table_bytes(font.Tag.from_u32(TAG_MORX)) is .Some {
-        fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORX))
-    }
-    if face.table_bytes(font.Tag.from_u32(TAG_MORT)) is .Some {
-        fail .UnsupportedFeature(font.Tag.from_u32(TAG_MORT))
+    for raw in UNSUPPORTED_AAT_TAGS {
+        let tag = font.Tag.from_u32(raw)
+        if face.table_bytes(tag) is .Some { fail .UnsupportedFeature(tag) }
     }
     let budget = PlanBudget {
         lookups_left: MAX_LOOKUPS.to_u64(),
         subtables_left: MAX_SUBTABLES.to_u64(),
         work_left: MAX_PLAN_WORK,
+        has_gpos_kern: false,
     }
     let gdef_class_def: Option<ClassDefRef> = match face.table_bytes(font.Tag.from_u32(TAG_GDEF)) {
         .Some(gdef) => parse_gdef_class_def(gdef, mut budget.work_left)?,
         .None => .None,
     }
-    let has_trak = face.table_bytes(font.Tag.from_u32(TAG_TRAK)) is .Some
     let plan = Plan {
         guards: Vec.new(),
         pair_lookups: Vec.new(),
@@ -1086,33 +1108,22 @@ priv fn build_plan(
         fraction_feature: .None,
         ignored_class_mask: 0,
         use_legacy_kern: false,
-        trak_active: has_trak && !is_feature_disabled(features, TAG_TRAK),
     }
-    let absent_summary = LayoutSummary { has_kern_feature: false, has_lookups: false }
-    let gsub_summary = match face.table_bytes(font.Tag.from_u32(TAG_GSUB)) {
-        .Some(gsub) => {
-            plan_layout_table(mut plan, mut budget, gsub, .Gsub, script, language, features)?
-        }
-        .None => absent_summary,
+    if face.table_bytes(font.Tag.from_u32(TAG_GSUB)) is .Some(gsub) {
+        plan_layout_table(mut plan, mut budget, gsub, .Gsub, script, language, features)?
     }
-    let gpos_summary = match face.table_bytes(font.Tag.from_u32(TAG_GPOS)) {
-        .Some(gpos) => {
-            plan_layout_table(mut plan, mut budget, gpos, .Gpos, script, language, features)?
-        }
-        .None => absent_summary,
+    if face.table_bytes(font.Tag.from_u32(TAG_GPOS)) is .Some(gpos) {
+        plan_layout_table(mut plan, mut budget, gpos, .Gpos, script, language, features)?
     }
-    if !is_feature_disabled(features, TAG_KERN) {
-        let has_gpos_kern = gpos_summary.has_kern_feature
-        let has_kerx = face.table_bytes(font.Tag.from_u32(TAG_KERX)) is .Some
-        if has_kerx && !(gsub_summary.has_lookups && has_gpos_kern) {
-            fail .UnsupportedFeature(font.Tag.from_u32(TAG_KERX))
+    if !is_feature_disabled(features, TAG_KERN) && !budget.has_gpos_kern {
+        plan.use_legacy_kern = match face.kern_status() {
+            .Absent => false,
+            .Supported => true,
+            .Unsupported => fail .UnsupportedFeature(font.Tag.from_u32(TAG_KERN)),
         }
-        if !has_gpos_kern {
-            plan.use_legacy_kern = face.table_bytes(font.Tag.from_u32(TAG_KERN)) is .Some
-            if plan.use_legacy_kern && plan.gdef_class_def is .Some {
-                let mark_bit = gdef_class_bit(GDEF_CLASS_MARK)
-                plan.ignored_class_mask = plan.ignored_class_mask | mark_bit
-            }
+        if plan.use_legacy_kern && plan.gdef_class_def is .Some {
+            let mark_bit = gdef_class_bit(GDEF_CLASS_MARK)
+            plan.ignored_class_mask = plan.ignored_class_mask | mark_bit
         }
     }
     plan
@@ -1175,28 +1186,23 @@ priv fn match_pair_subtable(
     left: u16,
     right: u16,
 ) -> Option<PairMatch> fails { Error } {
-    let total = gpos.len()
     match subtable {
         .Format1 { subtable_offset, coverage, value_format_1, value_format_2, pair_set_count } => {
             let .Some(slot) = coverage_index(gpos, coverage, left) else { return .None }
             if slot >= pair_set_count { return .None }
-            let base = subtable_offset.to_u64()
-            let pointer_at = base + PAIR_POS_FORMAT1_HEADER_LEN + slot.to_u64() * 2
-            let set_offset = read_required_offset16(gpos, base, pointer_at)?
-            require_offset_span(total, set_offset, 2, pointer_at)?
-            let pair_count = std.bytes.load_u16_be(gpos, set_offset).to_u64()
-            let size_1 = value_record_size(value_format_1)
-            let stride = 2 + size_1 + value_record_size(value_format_2)
-            let records = set_offset + 2
-            require_span(total, records, pair_count * stride)?
-            let position = partition_point_index(pair_count, { index =>
+            let pair_set = read_pair_set(
+                gpos, subtable_offset.to_u64(), slot.to_u64(), value_format_1, value_format_2,
+            )?
+            let records = pair_set.records
+            let stride = pair_set.stride
+            let position = partition_point_index(pair_set.count, { index =>
                 std.bytes.load_u16_be(gpos, records + index * stride) < right
             })
-            if position >= pair_count { return .None }
+            if position >= pair_set.count { return .None }
             let record_at = records + position * stride
             if std.bytes.load_u16_be(gpos, record_at) != right { return .None }
             .Some(read_pair_match(
-                gpos, record_at + 2, size_1, value_format_1, value_format_2, feature_tag,
+                gpos, record_at + 2, pair_set.size_1, value_format_1, value_format_2, feature_tag,
             )?)
         }
         .Format2 {
@@ -1212,7 +1218,7 @@ priv fn match_pair_subtable(
             let cell_index = class_1.to_u64() * class_2_count.to_u64() + class_2.to_u64()
             let cell_at = subtable_offset.to_u64() + PAIR_POS_FORMAT2_HEADER_LEN +
                 cell_index * cell_size
-            require_span(total, cell_at, cell_size)?
+            require_span(gpos.len(), cell_at, cell_size)?
             .Some(read_pair_match(
                 gpos, cell_at, size_1, value_format_1, value_format_2, feature_tag,
             )?)

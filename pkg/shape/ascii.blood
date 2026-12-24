@@ -4,10 +4,10 @@
 /// output and flags to `shape_general_into` whenever both paths succeed. Any condition that could
 /// diverge in output (covered unsupported lookup, ignored `GDEF` glyph class including class-3
 /// marks under legacy `kern`, `value_format_2 != 0`, non-`X_ADVANCE` or Device fields, canceling
-/// non-zero adjustments that still require `UnsafeToBreak`, `i16` overflow, or malformed `PairSet`
-/// data) marks the plan `Ineligible` so the general path runs unchanged. Because `MAX_SHAPE_WORK`
-/// counts actual general-path probes, a huge printable-ASCII run with many disjoint non-ASCII
-/// guards can succeed on this flat table while hitting `LimitExceeded` on the general path.
+/// non-zero adjustments that still require `UnsafeToBreak`, or `i16` overflow) marks the plan
+/// `Ineligible` so the general path runs unchanged. Because `MAX_SHAPE_WORK` counts actual
+/// general-path probes, a huge printable-ASCII run with many disjoint non-ASCII guards can succeed
+/// on this flat table while hitting `LimitExceeded` on the general path.
 namespace shape
 
 priv const ASCII_FIRST: u8 = 0x20

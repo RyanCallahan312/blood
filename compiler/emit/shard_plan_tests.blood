@@ -2861,16 +2861,16 @@ test "emit_row_stamps_impl matches domain digests and serial order across cold, 
 
 test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags, and reject stale v4 plan-stamps" {
     let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
-    let c_a = blood.link.UnitId.Content { hash: ed_hash(931001u64) }
-    let c_b = blood.link.UnitId.Content { hash: ed_hash(931002u64) }
-    let rt_a = blood.link.UnitId.Content { hash: ed_hash(932001u64) }
-    let rt_b = blood.link.UnitId.Content { hash: ed_hash(932002u64) }
-    let k_a = blood.link.UnitId.Content { hash: ed_hash(933001u64) }
-    let k_b = blood.link.UnitId.Content { hash: ed_hash(933002u64) }
+    let c_a = blood.link.unit_id_content(ed_hash(931001u64))
+    let c_b = blood.link.unit_id_content(ed_hash(931002u64))
+    let rt_a = blood.link.unit_id_content(ed_hash(932001u64))
+    let rt_b = blood.link.unit_id_content(ed_hash(932002u64))
+    let k_a = blood.link.unit_id_content(ed_hash(933001u64))
+    let k_b = blood.link.unit_id_content(ed_hash(933002u64))
     let l_a = blood.link.layout_id_content(ed_hash(934001u64))
     let l_b = blood.link.layout_id_content(ed_hash(934002u64))
-    let u_a = blood.link.UnitId.Content { hash: ed_hash(935001u64) }
-    let u_b = blood.link.UnitId.Content { hash: ed_hash(935002u64) }
+    let u_a = blood.link.unit_id_content(ed_hash(935001u64))
+    let u_b = blood.link.unit_id_content(ed_hash(935002u64))
     let dl_a = blood.link.layout_id_content(ed_hash(936001u64))
     let dl_b = blood.link.layout_id_content(ed_hash(936002u64))
     let q_a = compiler.BirLineage { hi: 0x11u64, lo: 0x22u64 }
@@ -2901,8 +2901,8 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
             FrozenConstEntry { id: k_b, slice: blood.link.UnitConstSlice { id: k_b, ..kslice0 } },
         ],
         nominals: [
-            blood.link.NominalLayout.Struct { id: l_a, fields: [], field_ranges: [], types: [compiler.BirTypeNode.Unit], defs: [] },
-            blood.link.NominalLayout.Struct { id: l_b, fields: [], field_ranges: [], types: [compiler.BirTypeNode.Unit], defs: [] },
+            .Struct { id: l_a, fields: [], field_ranges: [], types: [.Unit], defs: [] },
+            .Struct { id: l_b, fields: [], field_ranges: [], types: [.Unit], defs: [] },
         ],
         labels: [(c_a, "slot.c_a"), (c_b, "slot.c_b"), (rt_a, "slot.rt_a"), (rt_b, "slot.rt_b")],
         ..base.clone()
@@ -2910,57 +2910,57 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
     let dep = emit_shard_dep_index(table)
     let shared_nc = emit_refs_cache()
     let order_cases: Vec<(Vec<Option<blood.link.DefRef>>, Vec<Option<blood.link.DefRef>>)> = [
-        ([.Some(.Unit { id: c_a }), .Some(.Unit { id: c_b })], [.Some(.Unit { id: c_b }), .Some(.Unit { id: c_a })]),
-        ([.Some(.Unit { id: rt_a }), .Some(.Unit { id: rt_b })], [.Some(.Unit { id: rt_b }), .Some(.Unit { id: rt_a })]),
-        ([.Some(.Unit { id: k_a }), .Some(.Unit { id: k_b })], [.Some(.Unit { id: k_b }), .Some(.Unit { id: k_a })]),
-        ([.Some(.Layout { id: l_a }), .Some(.Layout { id: l_b })], [.Some(.Layout { id: l_b }), .Some(.Layout { id: l_a })]),
-        ([.Some(.Unit { id: u_a }), .Some(.Unit { id: u_b })], [.Some(.Unit { id: u_b }), .Some(.Unit { id: u_a })]),
-        ([.Some(.Layout { id: dl_a }), .Some(.Layout { id: dl_b })], [.Some(.Layout { id: dl_b }), .Some(.Layout { id: dl_a })]),
-        ([.Some(.Quote { lin: q_a }), .Some(.Quote { lin: q_b })], [.Some(.Quote { lin: q_b }), .Some(.Quote { lin: q_a })]),
-        ([.Some(.Unit { id: c_a }), .Some(.Unit { id: k_a })], [.Some(.Unit { id: k_a }), .Some(.Unit { id: c_a })]),
-        ([.Some(.Unit { id: c_a }), .Some(.Layout { id: l_a })], [.Some(.Layout { id: l_a }), .Some(.Unit { id: c_a })]),
-        ([.Some(.Unit { id: rt_a }), .Some(.Unit { id: c_a })], [.Some(.Unit { id: c_a }), .Some(.Unit { id: rt_a })]),
+        ([.Some(.Unit(c_a)), .Some(.Unit(c_b))], [.Some(.Unit(c_b)), .Some(.Unit(c_a))]),
+        ([.Some(.Unit(rt_a)), .Some(.Unit(rt_b))], [.Some(.Unit(rt_b)), .Some(.Unit(rt_a))]),
+        ([.Some(.Unit(k_a)), .Some(.Unit(k_b))], [.Some(.Unit(k_b)), .Some(.Unit(k_a))]),
+        ([.Some(.Layout(l_a)), .Some(.Layout(l_b))], [.Some(.Layout(l_b)), .Some(.Layout(l_a))]),
+        ([.Some(.Unit(u_a)), .Some(.Unit(u_b))], [.Some(.Unit(u_b)), .Some(.Unit(u_a))]),
+        ([.Some(.Layout(dl_a)), .Some(.Layout(dl_b))], [.Some(.Layout(dl_b)), .Some(.Layout(dl_a))]),
+        ([.Some(.Quote(q_a)), .Some(.Quote(q_b))], [.Some(.Quote(q_b)), .Some(.Quote(q_a))]),
+        ([.Some(.Unit(c_a)), .Some(.Unit(k_a))], [.Some(.Unit(k_a)), .Some(.Unit(c_a))]),
+        ([.Some(.Unit(c_a)), .Some(.Layout(l_a))], [.Some(.Layout(l_a)), .Some(.Unit(c_a))]),
+        ([.Some(.Unit(rt_a)), .Some(.Unit(c_a))], [.Some(.Unit(c_a)), .Some(.Unit(rt_a))]),
     ]
-    let stamp_id = blood.link.UnitId.Content { hash: ed_hash(993001u64) }
+    let stamp_id = blood.link.unit_id_content(ed_hash(993001u64))
     let stamp_hash = ed_hash(993002u64)
     for (ab, ba) in order_cases {
-        let d_ab = emit_unit_refs_digest_with(ab.clone(), dep, mut shared_nc)
-        let d_ba = emit_unit_refs_digest_with(ba.clone(), dep, mut shared_nc)
+        let d_ab = emit_unit_refs_digest_with(ab, dep, mut shared_nc)
+        let d_ba = emit_unit_refs_digest_with(ba, dep, mut shared_nc)
         assert !d_ab.eq(d_ba)
         let fresh_ab = emit_refs_cache(); let fresh_ba = emit_refs_cache()
-        let f_ab = emit_unit_refs_digest_with(ab.clone(), dep, mut fresh_ab)
-        let f_ba = emit_unit_refs_digest_with(ba.clone(), dep, mut fresh_ba)
-        assert d_ab.eq(f_ab) && f_ab.eq(ed_ref_unit_refs_digest(ab.clone(), dep))
-        assert d_ba.eq(f_ba) && f_ba.eq(ed_ref_unit_refs_digest(ba.clone(), dep))
+        let f_ab = emit_unit_refs_digest_with(ab, dep, mut fresh_ab)
+        let f_ba = emit_unit_refs_digest_with(ba, dep, mut fresh_ba)
+        assert d_ab.eq(f_ab) && f_ab.eq(ed_ref_unit_refs_digest(ab, dep))
+        assert d_ba.eq(f_ba) && f_ba.eq(ed_ref_unit_refs_digest(ba, dep))
         let nc_ab = emit_refs_cache(); let nc_ba = emit_refs_cache()
-        let rs_ab = emit_row_stamp(dep, stamp_id, stamp_hash, ab.clone(), mut nc_ab)
-        let rs_ba = emit_row_stamp(dep, stamp_id, stamp_hash, ba.clone(), mut nc_ba)
+        let rs_ab = emit_row_stamp(dep, stamp_id, stamp_hash, ab, mut nc_ab)
+        let rs_ba = emit_row_stamp(dep, stamp_id, stamp_hash, ba, mut nc_ba)
         assert !rs_ab.eq(rs_ba)
     }
     let unit_patterns: Vec<Vec<Option<blood.link.DefRef>>> = [
         [],
         [.None],
         [.None, .None],
-        [.Some(.Unit { id: c_a })],
-        [.None, .Some(.Unit { id: c_a })],
-        [.Some(.Unit { id: c_a }), .None],
-        [.Some(.Unit { id: c_a }), .Some(.Unit { id: c_a })],
+        [.Some(.Unit(c_a))],
+        [.None, .Some(.Unit(c_a))],
+        [.Some(.Unit(c_a)), .None],
+        [.Some(.Unit(c_a)), .Some(.Unit(c_a))],
     ]
     let layout_patterns: Vec<Vec<Option<blood.link.DefRef>>> = [
         [],
         [.None],
         [.None, .None],
-        [.Some(.Layout { id: l_a })],
-        [.None, .Some(.Layout { id: l_a })],
-        [.Some(.Layout { id: l_a }), .None],
-        [.Some(.Layout { id: l_a }), .Some(.Layout { id: l_a })],
+        [.Some(.Layout(l_a))],
+        [.None, .Some(.Layout(l_a))],
+        [.Some(.Layout(l_a)), .None],
+        [.Some(.Layout(l_a)), .Some(.Layout(l_a))],
     ]
     for patterns in [unit_patterns, layout_patterns] {
         let got: Vec<blood.Hash> = []
         for refs in patterns {
             let fresh = emit_refs_cache()
-            let d = emit_unit_refs_digest_with(refs.clone(), dep, mut shared_nc)
-            assert d.eq(emit_unit_refs_digest_with(refs.clone(), dep, mut fresh))
+            let d = emit_unit_refs_digest_with(refs, dep, mut shared_nc)
+            assert d.eq(emit_unit_refs_digest_with(refs, dep, mut fresh))
             assert d.eq(ed_ref_unit_refs_digest(refs, dep))
             got.push(d)
         }
@@ -2984,14 +2984,14 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
         nom_dig: dup_dig, nom_edges: dup_edges, noms: dup_clos,
     }
     let dup_nc = emit_refs_cache()
-    let dup_ab = emit_unit_refs_digest_with([.Some(.Layout { id: dup_a }), .Some(.Layout { id: dup_b })], dup_dep, mut dup_nc)
-    let dup_ba = emit_unit_refs_digest_with([.Some(.Layout { id: dup_b }), .Some(.Layout { id: dup_a })], dup_dep, mut dup_nc)
+    let dup_ab = emit_unit_refs_digest_with([.Some(.Layout(dup_a)), .Some(.Layout(dup_b))], dup_dep, mut dup_nc)
+    let dup_ba = emit_unit_refs_digest_with([.Some(.Layout(dup_b)), .Some(.Layout(dup_a))], dup_dep, mut dup_nc)
     assert !dup_ab.eq(dup_ba)
 
     let lbl_map = Map.new<blood.link.UnitId, str>()
-    let lbl_empty_id = blood.link.UnitId.Content { hash: ed_hash(994101u64) }
-    let lbl_some_id = blood.link.UnitId.Content { hash: ed_hash(994102u64) }
-    let lbl_absent_id = blood.link.UnitId.Content { hash: ed_hash(994103u64) }
+    let lbl_empty_id = blood.link.unit_id_content(ed_hash(994101u64))
+    let lbl_some_id = blood.link.unit_id_content(ed_hash(994102u64))
+    let lbl_absent_id = blood.link.unit_id_content(ed_hash(994103u64))
     lbl_map.insert(lbl_empty_id, "")
     lbl_map.insert(lbl_some_id, "x")
     let rdig_zero_a = blood.Hash { a: 0u64, b: 5u64, c: 6u64, d: 7u64 }
@@ -3017,7 +3017,7 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
     let kks = dep.const_dig.keys_view(); let kvs = dep.const_dig.values_view()
     for i in 0u64..kks.len() { consts.push((kks[i], kvs[i])) }
     let stamp_unit = DirectFnUnit { id: stamp_id, unit: blood.Unit { hash: stamp_hash, strings: [], types: [], refs: [], body: [], type_args: [] }, refs: [], ..ed_dummy_fn_unit("fn_slot_stamp", 8u64) }
-    let cold_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit { id: c_a }), .Some(.Unit { id: c_b })]
+    let cold_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit(c_a)), .Some(.Unit(c_b))]
     let cold_units: Vec<DirectFnUnit> = [DirectFnUnit { refs: cold_refs.clone(), ..stamp_unit.clone() }]
     let (cold_stamps, cold_rows, cold_missed) = emit_row_stamps_impl(dep, cold_units.view_of(), Map.new(), Set.new(), true, 1u64)
     assert cold_missed && cold_stamps.len() == 1u64 && cold_rows.len() == 1u64
@@ -3029,9 +3029,9 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
     let (res_warm, save_warm) = emit_plan_stamps_resolve(dep, table, cold_units.view_of(), 1u64, .Some(cached_warm))
     assert save_warm is .None && res_warm.len() == 1u64 && res_warm[0].eq(cold_stamps[0])
     let swap_cases: Vec<(Vec<Option<blood.link.DefRef>>, Vec<Option<blood.link.DefRef>>)> = [
-        (cold_refs.clone(), [.Some(.Unit { id: c_b }), .Some(.Unit { id: c_a })]),
-        ([.Some(.Layout { id: l_a }), .Some(.Layout { id: l_b })], [.Some(.Layout { id: l_b }), .Some(.Layout { id: l_a })]),
-        ([.Some(.Unit { id: rt_a }), .Some(.Unit { id: rt_b })], [.Some(.Unit { id: rt_b }), .Some(.Unit { id: rt_a })]),
+        (cold_refs.clone(), [.Some(.Unit(c_b)), .Some(.Unit(c_a))]),
+        ([.Some(.Layout(l_a)), .Some(.Layout(l_b))], [.Some(.Layout(l_b)), .Some(.Layout(l_a))]),
+        ([.Some(.Unit(rt_a)), .Some(.Unit(rt_b))], [.Some(.Unit(rt_b)), .Some(.Unit(rt_a))]),
     ]
     for (before_refs, after_refs) in swap_cases {
         let before_units: Vec<DirectFnUnit> = [DirectFnUnit { refs: before_refs.clone(), ..stamp_unit.clone() }]
@@ -3045,34 +3045,34 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
         let after_units: Vec<DirectFnUnit> = [DirectFnUnit { refs: after_refs.clone(), ..stamp_unit.clone() }]
         let (st_after, _, miss_after) = emit_row_stamps_impl(dep, after_units.view_of(), held_before, Set.new(), true, 1u64)
         let nc_after = emit_refs_cache()
-        let cold_after = emit_row_stamp(dep, stamp_id, stamp_hash, after_refs.clone(), mut nc_after)
+        let cold_after = emit_row_stamp(dep, stamp_id, stamp_hash, after_refs, mut nc_after)
         assert miss_after && st_after.len() == 1u64 && st_after[0].eq(cold_after) && !st_after[0].eq(st_before[0])
         let (res_after, save_after) = emit_plan_stamps_resolve(dep, table, after_units.view_of(), 1u64, .Some(cached_before))
         assert save_after is .Some && res_after.len() == 1u64 && res_after[0].eq(cold_after)
     }
-    let extra_callee_id = blood.link.UnitId.Content { hash: ed_hash(994201u64) }
+    let extra_callee_id = blood.link.unit_id_content(ed_hash(994201u64))
     let extra_nom_id = blood.link.layout_id_content(ed_hash(994202u64))
     let extra_callees = table.callees.clone()
     extra_callees.push(FrozenCalleeEntry { id: extra_callee_id, abi: blood.link.CalleeAbi { id: extra_callee_id, ..base.callees[0].abi.clone() }, failure: .None })
     let extra_nominals = table.nominals.clone()
-    extra_nominals.push(blood.link.NominalLayout.Struct { id: extra_nom_id, fields: [], field_ranges: [], types: [compiler.BirTypeNode.Unit], defs: [] })
+    extra_nominals.push(.Struct { id: extra_nom_id, fields: [], field_ranges: [], types: [.Unit], defs: [] })
     let extra_dep = emit_shard_dep_index(EmitFrozenTable { callees: extra_callees, nominals: extra_nominals, ..table.clone() })
-    let probe_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit { id: c_a }), .Some(.Layout { id: l_a })]
+    let probe_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit(c_a)), .Some(.Layout(l_a))]
     let probe_nc_a = emit_refs_cache(); let probe_nc_b = emit_refs_cache()
     assert emit_unit_refs_digest_with(probe_refs, dep, mut probe_nc_a).eq(emit_unit_refs_digest_with(probe_refs, extra_dep, mut probe_nc_b))
     let probe_nc_c = emit_refs_cache()
     assert emit_unit_refs_digest_with(probe_refs, extra_dep, mut probe_nc_c).eq(ed_ref_unit_refs_digest(probe_refs, extra_dep))
-    let dual_id = blood.link.UnitId.Content { hash: ed_hash(995001u64) }
+    let dual_id = blood.link.unit_id_content(ed_hash(995001u64))
     let dual_dep = emit_shard_dep_index(EmitFrozenTable {
         callees: [FrozenCalleeEntry { id: dual_id, abi: blood.link.CalleeAbi { id: dual_id, ..base.callees[0].abi.clone() }, failure: .None }],
         consts: [FrozenConstEntry { id: dual_id, slice: blood.link.UnitConstSlice { id: dual_id, ..base.consts[0].slice.clone() } }],
         ..base.clone()
     })
-    let dual_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit { id: dual_id }), .Some(.Unit { id: dual_id })]
+    let dual_refs: Vec<Option<blood.link.DefRef>> = [.Some(.Unit(dual_id)), .Some(.Unit(dual_id))]
     let dual_nc = emit_refs_cache()
     assert emit_unit_refs_digest_with(dual_refs, dual_dep, mut dual_nc).eq(ed_ref_unit_refs_digest(dual_refs, dual_dep))
 
-    let ps = emit_plan_cache_path("/objs", "plan-stamps", EMIT_PLAN_STAMPS_DOMAIN, blood.query.RootSpec.Main { entry: blood.ingest.Lineage { hi: 1u64, lo: 1u64 } }, compiler.EntryAbi.Library, .Release)
+    let ps = emit_plan_cache_path("/objs", "plan-stamps", EMIT_PLAN_STAMPS_DOMAIN, .Main(blood.ingest.Lineage { hi: 1u64, lo: 1u64 }), .Library, .Release)
     assert ps.ends_with(".v5")
     provide { std.os.Libc } {
         let dir = ed_scratch("spt-ref-slots")?
@@ -3080,12 +3080,12 @@ test "emit_unit_refs_digest_with and member stamps preserve ref-slot order, tags
         let secret: [u8; 32] = [0x5Cu8; 32]
         let cur_cs = CachedPlanStamps { nom_key: emit_dep_nom_key(dep), callees: callees.clone(), consts: consts.clone(), rows: [cold_rows[0]] }
         let old_magic: [u8; 4] = [0x45u8, 0x50u8, 0x53u8, 0x34u8]
-        let old_body = blood.codec.pack(cur_cs.clone())
+        let old_body = blood.codec.pack(cur_cs)
         let old_path = "$dir/plan-stamps-old.v4"
         let old_mac = emit_plan_cache_mac(old_magic, "k2.emit.plan-stamps.v4", emit_plan_cache_basename(old_path), old_body.view_of(), secret)
         let old_raw: Vec<u8> = Vec.with_capacity_u8(EMIT_PLAN_CACHE_HEADER_BYTES + old_body.len())
         old_raw.push_bytes(old_magic); old_raw.push_bytes(old_mac); old_raw.push_bytes(old_body.view_of())
-        std.os.replace_file(old_path, old_raw.view_of(), std.os.Durability.RenameOnly)?
+        std.os.replace_file(old_path, old_raw.view_of(), .RenameOnly)?
         assert emit_plan_stamps_load(old_path, secret) is .None
         let new_path = "$dir/plan-stamps-new.v5"
         let hint = emit_plan_stamps_pack_hint(cur_cs)

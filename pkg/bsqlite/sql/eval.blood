@@ -260,7 +260,7 @@ priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -
         .Bin(x) => eval_bin(q, row, x, mut tmp)?,
         .And(x, y) => {
             if row.absorb is .AbsorbConst && eval_bool_absorbed(q, e) is .Some(v) { return v }
-            let (first, second) = match eval_bool_plan(q, x, y, .And) {
+            let (first, second) = match eval_bool_plan(q, e, x, y, .And) {
                 .Absorb(v) => return v,
                 .RightFirst => (y, x),
                 .LeftFirst => (x, y),
@@ -272,7 +272,7 @@ priv fn eval_expr(q: Query, row: RowView, e: ExprId, mut tmp: std.bytes.Bytes) -
         }
         .Or(x, y) => {
             if row.absorb is .AbsorbConst && eval_bool_absorbed(q, e) is .Some(v) { return v }
-            let (first, second) = match eval_bool_plan(q, x, y, .Or) {
+            let (first, second) = match eval_bool_plan(q, e, x, y, .Or) {
                 .Absorb(v) => return v,
                 .RightFirst => (y, x),
                 .LeftFirst => (x, y),

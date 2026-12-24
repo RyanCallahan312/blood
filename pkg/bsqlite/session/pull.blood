@@ -196,7 +196,7 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
     c.walk.range = range
     let forced = q.sources[0].hint is .Force
     if range.lo > range.hi { c.resume = .End }
-    else if c.remaining > 0 && !eval_query_const_guards(q, t, live_sql(p))? { c.resume = .End }
+    else if c.remaining > 0 && !(eval_query_const_guards(q, t, live_sql(p))? is .Keep) { c.resume = .End }
     else if !forced && range.lo == range.hi { c.resume = .Point(range.lo) }
     else if c.rowids.len() > 0 { c.at = 0; c.resume = .Rowids }
     else if src.index is .Some(plan) && (forced || q.row_order is .None) {
@@ -327,7 +327,7 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
     let simple = !jp.query.stream && !jp.query.has_agg && jp.query.order.len() == 0 &&
         !jp.query.distinct && jp.query.offset == 0 && jp.query.limit is .None
     let t = TableRef { cols: jp.cols.view_of(), rowid_alias: .None, root: 0 }
-    let rejected = !eval_query_const_guards(jp.query, t, live)?
+    let rejected = !(eval_query_const_guards(jp.query, t, live)? is .Keep)
     let sink = Output.memory()
     let result = Outcome { plan: .Join, rows: 0, peak_rows: 0 }
     if simple && rejected {

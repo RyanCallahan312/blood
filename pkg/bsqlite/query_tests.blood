@@ -3655,7 +3655,7 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert (try db.query("SELECT count(*) FROM th HAVING likely(NOT (NULL OR abs(-9223372036854775808)))")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT count(*) FROM th HAVING (NOT (NULL OR abs(-9223372036854775808))) COLLATE binary")) is .Err(.IntegerOverflow)
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY (SELECT 1) + flag HAVING (((SELECT 1) + flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
-        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -1 IS NULL")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -(-1) IS NULL")) is .Err(.IntegerOverflow)
         // Grouped HAVING pushdown of COLLATE-wrapped / grouped terms matches sqlite3ExprIsConstantOrGroupBy.
         assert tp_exec_err(mut db, "CREATE TABLE tht(k TEXT COLLATE NOCASE, v INT); INSERT INTO tht VALUES ('a', -9223372036854775808); CREATE TABLE ths(k TEXT, v INT); INSERT INTO ths VALUES ('a', -9223372036854775808); CREATE TABLE thn(k, v INT); INSERT INTO thn VALUES (1, -9223372036854775808);") == "OK"
         assert (try db.query("SELECT 1 FROM te GROUP BY x HAVING (x AND abs(-9223372036854775808)) COLLATE binary")) is .Err(.IntegerOverflow)
@@ -3710,6 +3710,146 @@ test "conditional AND and OR short-circuit Unknown via mark_cond_expr polarity" 
         assert tp_rows(mut db, "SELECT 1 FROM te WHERE (x, 1) IN ()") == ""
         assert tp_rows(mut db, "SELECT count(*) FROM te HAVING (1, abs(1)) IN ()") == ""
         assert tp_rows(mut db, "SELECT (1, abs(1)) IN ()") == "0"
+        // Multi-parameter query_params keeps parameter provenance (never folded as parse-time literal IS [NOT] NULL).
+        assert (try db.query_params("SELECT 1 FROM th WHERE NOT (abs(-9223372036854775808) OR (? IS NOT NULL)) AND ? = 1", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert (try db.query_params("SELECT 1 FROM th WHERE (abs(-9223372036854775808) AND (? IS NULL)) = 1 AND ? = 1", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING ? IS NULL AND ? = 1", [.Int(1), .Int(1)])?.rows.len() == 0
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING -? IS NULL AND ? = 1", [.Int(1), .Int(1)])?.rows.len() == 0
+        assert db.query_params("SELECT (SELECT value FROM json_each(t.j)) OR (? IS NOT NULL) FROM (SELECT 'bad' j) t WHERE ? = 1", [.Int(1), .Int(1)])?.rows.len() == 1
+        assert (try db.query_params("SELECT (SELECT value FROM json_each(t.j)) OR (? IS NOT NULL) FROM (SELECT 'bad' j) t WHERE ? = 1", [.Null, .Int(1)])) is .Err(.Sql)
+        assert (try db.query_params("SELECT (SELECT 1 FROM th t2 WHERE t2.v = th.v) + (abs(v) AND (? IS NULL)) FROM th WHERE ? = 1", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert (try db.query_params("SELECT 1 FROM th WHERE (SELECT 1 FROM th t2 WHERE t2.v = th.v) = 1 AND (abs(v) OR (? IS NOT NULL)) AND ? = 1", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        // GROUP BY expression matching preserves parameter vs literal, slot identity, operand order, and ignores root COLLATE.
+        assert (try db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag + 1 HAVING ((flag + ?) AND 1 = 0) COLLATE binary", [.Int(1)])) is .Err(.IntegerOverflow)
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag + ?1 HAVING ((flag + ?1) AND 1 = 0) COLLATE binary", [.Int(1)])?.rows.len() == 0
+        assert (try db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag + ?1 HAVING ((flag + ?2) AND 1 = 0) COLLATE binary", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert (try db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag + ? HAVING ((flag + ?) AND 1 = 0) COLLATE binary", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert (try db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag = 1 HAVING ((flag = ?) AND 1 = 0) COLLATE binary", [.Int(1)])) is .Err(.IntegerOverflow)
+        assert db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag = ?1 HAVING ((flag = ?1) AND 1 = 0) COLLATE binary", [.Int(1)])?.rows.len() == 0
+        assert (try db.query_params("SELECT sum(abs(v)) FROM th GROUP BY flag = ?1 HAVING ((flag = ?2) AND 1 = 0) COLLATE binary", [.Int(1), .Int(1)])) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag = 1 HAVING ((1 = flag) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag = 1 HAVING ((flag = 1) AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY flag + 1 HAVING ((flag + 1) COLLATE nocase AND 1 = 0) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT sum(abs(v)) FROM th GROUP BY (flag + 1) COLLATE binary HAVING ((flag + 1) AND 1 = 0) COLLATE binary") == ""
+        assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY (flag + 1) COLLATE nocase HAVING ((flag + 1) AND 1 = 0) COLLATE binary")) is .Err(.IntegerOverflow)
+        let pgb_same = db.prepare("SELECT sum(abs(v)) FROM th GROUP BY flag + ?1 HAVING ((flag + ?1) AND 1 = 0) COLLATE binary")?
+        let pgb_same_run = try {
+            pgb_same.bind(1, .Int(1))?
+            assert pgb_same.step(mut db)? == .Done
+        }
+        checked_finish(move pgb_same, mut db)?
+        if pgb_same_run is .Err(e) { fail e }
+        let pgb_diff = db.prepare("SELECT sum(abs(v)) FROM th GROUP BY flag + ?1 HAVING ((flag + ?2) AND 1 = 0) COLLATE binary")?
+        let pgb_diff_run = try {
+            pgb_diff.bind(1, .Int(1))?
+            pgb_diff.bind(2, .Int(1))?
+            assert (try pgb_diff.step(mut db)) is .Err(.IntegerOverflow)
+        }
+        assert (try checked_finish(move pgb_diff, mut db)) is .Err(.IntegerOverflow)
+        if pgb_diff_run is .Err(e) { fail e }
+        // Prepared physical join HAVING pushdown agrees between bind (.Extension) and step (resolved .Lit) across rebind.
+        let pjh = db.prepare("SELECT 1 FROM th JOIN tu ON 1 GROUP BY th.flag HAVING likely(NOT (? OR abs(-9223372036854775808)))")?
+        let pjh_run = try {
+            pjh.bind(1, .Null)?
+            assert pjh.step(mut db)? == .Done
+            pjh.reset(mut db)?
+            pjh.bind(1, .Int(0))?
+            assert (try pjh.step(mut db)) is .Err(.IntegerOverflow)
+            assert (try pjh.reset(mut db)) is .Err(.IntegerOverflow)
+            pjh.bind(1, .Null)?
+            assert pjh.step(mut db)? == .Done
+        }
+        checked_finish(move pjh, mut db)?
+        if pjh_run is .Err(e) { fail e }
+        let pjh_gb = db.prepare("SELECT 1 FROM th JOIN tu ON 1 GROUP BY th.flag + ?1 HAVING likely((th.flag + ?1) AND NOT (?2 OR abs(-9223372036854775808)))")?
+        let pjh_gb_run = try {
+            pjh_gb.bind(1, .Int(1))?
+            pjh_gb.bind(2, .Null)?
+            assert pjh_gb.step(mut db)? == .Done
+            pjh_gb.reset(mut db)?
+            pjh_gb.bind(2, .Int(0))?
+            assert (try pjh_gb.step(mut db)) is .Err(.IntegerOverflow)
+        }
+        assert (try checked_finish(move pjh_gb, mut db)) is .Err(.IntegerOverflow)
+        if pjh_gb_run is .Err(e) { fail e }
+        match try db.prepare("SELECT 1 FROM th GROUP BY flag HAVING (? AND (1, abs(1)) IN ()) COLLATE binary") {
+            .Ok(st) => { checked_finish(move st, mut db)?; assert false }
+            .Err(e) => assert e is .Sql,
+        }
+        // Nested scalar empty IN () carrying EP_HasFunc exposes inner empty row IN () during split validation.
+        for bad_nested_in in [
+            "SELECT 1 FROM te WHERE ((x, abs(1)) IN ()) IN () LIMIT 0",
+            "SELECT 1 FROM te WHERE (((x, abs(1)) IN ()) IN ()) IN () LIMIT 0",
+            "SELECT 1 FROM te WHERE (1 AND (x, abs(1)) IN ()) IN () LIMIT 0",
+            "SELECT 1 FROM te WHERE (likely((x, abs(1)) IN ())) IN () LIMIT 0",
+            "SELECT 1 FROM te WHERE ((x, abs(1)) IN ()) IN () COLLATE binary LIMIT 0",
+            "SELECT 1 FROM th GROUP BY flag HAVING (((1, abs(1)) IN ()) IN ()) COLLATE binary",
+        ] {
+            assert (try db.query(bad_nested_in)) is .Err(.Sql)
+        }
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE ((x, abs(1)) IN ()) NOT IN () LIMIT 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE (((x, abs(1)) IN ()) IN ()) OR 0 LIMIT 0") == ""
+        assert tp_rows(mut db, "SELECT 1 FROM te WHERE (abs(-9223372036854775808) AND 0) IN ()") == ""
+        // Hoisted constant-guard errors in eagerly executed child subqueries defer until consumed (retaining shape checks and existsToJoin).
+        assert tp_exec_err(mut db, "CREATE TABLE ou(id INT, f INT); INSERT INTO ou VALUES (1, NULL), (2, 0); CREATE TABLE oue(id INT); CREATE TABLE tdu(id INT); INSERT INTO tdu VALUES (1); CREATE TABLE eu(v INT);") == "OK"
+        assert tp_rows(mut db, "SELECT CASE WHEN id = 99 THEN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) END FROM ou ORDER BY id") == "NULL;NULL"
+        assert tp_rows(mut db, "SELECT CASE WHEN id = 99 THEN EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) END FROM ou ORDER BY id") == "NULL;NULL"
+        assert tp_rows(mut db, "SELECT CASE WHEN id = 99 THEN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0 UNION SELECT 1) END FROM ou ORDER BY id") == "NULL;NULL"
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND id IN (SELECT v FROM eu WHERE eu.v = ou.id AND abs(-9223372036854775808) > 0)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND (id, id) IN (SELECT v, v FROM eu WHERE abs(-9223372036854775808) > 0)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND (SELECT 1 FROM (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0))") == ""
+        assert tp_rows(mut db, "SELECT (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) FROM oue") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE NOT EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0)") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0 LIMIT 1)") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0) LIMIT 1 OFFSET 1") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE (EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0)) COLLATE binary") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE likely(EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0))") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0) AND (1 = 0)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) LIMIT 0") == ""
+        assert tp_exec_err(mut db, "DELETE FROM oue WHERE EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0)") == "OK"
+        assert (try db.query("SELECT id FROM oue WHERE EXISTS (SELECT 1 FROM tdu WHERE abs(-9223372036854775808) > 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE id = 99 AND EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE id = 99 AND EXISTS (SELECT 1 FROM eu WHERE eu.v = ou.id AND abs(-9223372036854775808) > 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE id = 99 AND EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) AND (1, 2) = (1, 1)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE id = 1 AND id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT CASE WHEN id = 1 THEN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) END FROM ou")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT CASE WHEN id = 99 THEN (SELECT v, v FROM eu WHERE abs(-9223372036854775808) > 0) END FROM ou")) is .Err(.Unsupported)
+        assert (try db.query("SELECT CASE WHEN id = 99 THEN (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0 UNION SELECT 2, 3) END FROM ou")) is .Err(.Unsupported)
+        assert (try db.query("SELECT CASE WHEN id = 99 THEN (SELECT 1 UNION ALL SELECT v FROM eu WHERE abs(-9223372036854775808) > 0 UNION ALL SELECT 2, 3) END FROM ou")) is .Err(.Unsupported)
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND EXISTS (SELECT 1 FROM tdu WHERE 1 = 0) AND EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0)") == ""
+        assert (try db.query("SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) GROUP BY id HAVING 1 = 0")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM tdu WHERE 1 = 0) GROUP BY id HAVING abs(-9223372036854775808) > 0") == ""
+        assert (try db.query("SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM tdu WHERE 1 = 0) AND abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM tdu WHERE (1, 2) = (1, 1)) AND EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM tdu WHERE (1, 2) = (1, 1)) GROUP BY id HAVING abs(-9223372036854775808) > 0")) is .Err(.IntegerOverflow)
+        assert tp_exec_err(mut db, "CREATE TABLE eu2(v INT);") == "OK"
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM eu2 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0))") == ""
+        assert tp_rows(mut db, "SELECT id FROM oue WHERE NOT EXISTS (SELECT 1 FROM eu2 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0))") == ""
+        assert (try db.query("SELECT id FROM ou WHERE NOT EXISTS (SELECT 1 FROM eu2 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0))")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE EXISTS (SELECT 1 FROM eu2 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) LIMIT 1)")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND EXISTS (SELECT 1 FROM (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) d WHERE d.v = ou.id)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id = 99 AND id IN (SELECT d.v FROM (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) d WHERE d.v = ou.id)") == ""
+        assert tp_rows(mut db, "SELECT 1 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) AND 1 = 0") == ""
+        assert (try db.query("SELECT 1 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0) AND (SELECT 0)")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT 1 WHERE EXISTS (SELECT 1 FROM eu WHERE abs(-9223372036854775808) > 0 LIMIT 1) AND 1 = 0")) is .Err(.IntegerOverflow)
+        // Top-level WHERE/ON AND preserves source order for bare positive IN and uncorrelated DeferredErr (TERM_VARSELECT).
+        assert (try db.query("SELECT id FROM ou WHERE id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id) AND ou.f")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE likely(id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id)) AND ou.f")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE (id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id)) COLLATE binary AND ou.f")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE (id = 1 AND id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id)) AND ou.f")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE ou.f AND id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id)") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE id NOT IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id) AND ou.f") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE (id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id) = 1) AND ou.f") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE (id IN (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0 ORDER BY id) AND ou.f) OR ou.id = 99") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE (id = 1 AND (SELECT id FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0)) AND ou.f") == ""
+        assert tp_rows(mut db, "SELECT id FROM ou WHERE NOT EXISTS (SELECT 1 FROM tdu WHERE tdu.id = ou.id AND abs(-9223372036854775808) > 0) AND ou.f") == ""
+        assert (try db.query("SELECT id FROM ou WHERE id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND ou.f")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE id NOT IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND ou.f")) is .Err(.IntegerOverflow)
+        assert (try db.query("SELECT id FROM ou WHERE (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND ou.f")) is .Err(.IntegerOverflow)
+        assert tp_rows(mut db, "SELECT id FROM ou GROUP BY id HAVING id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND ou.f") == ""
+        assert tp_rows(mut db, "SELECT ou.id FROM ou LEFT JOIN tdu ON ou.id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND 0 ORDER BY ou.id") == "1;2"
+        assert (try db.query("SELECT ou.id FROM ou LEFT JOIN tdu ON ou.id IN (SELECT v FROM eu WHERE abs(-9223372036854775808) > 0) AND (1 = 0)")) is .Err(.IntegerOverflow)
         assert tp_exec_err(mut db, "DELETE FROM th WHERE likely(flag AND abs(v))") == "OK"
         assert tp_rows(mut db, "SELECT count(*) FROM th") == "1"
         assert (try db.query("SELECT sum(abs(v)) FROM th GROUP BY flag HAVING 0 AND 1 = 0")) is .Err(.IntegerOverflow)

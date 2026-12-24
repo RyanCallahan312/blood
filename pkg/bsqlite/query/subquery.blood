@@ -1956,28 +1956,19 @@ priv fn plain_const_class(q: Query, e: ExprId) -> Option<ExprEvalClass> {
     }
 }
 
-/// True when `e` is a bound parameter site recorded in `q.parameter` (single
-/// parameter in `query_params`) or `q.operands` (prepared statements).
-priv fn is_bound_operand(q: Query, e: ExprId) -> bool {
-    if q.parameter is .Some(pe) && pe.raw == e.raw { return true }
-    for op in q.operands {
-        if op.node.raw == e.raw { return true }
-    }
-    false
-}
-
 /// True when `e` is a parse-time non-NULL literal (or a parse-time
 /// `sqlite3ExprInt32` fold) under unary `+`/`-` without `COLLATE`, matching
-/// SQLite 3.55.0's `sqlite3PExprIsNull`. Bound `?` sites stay `false` because
-/// they are `TK_VARIABLE` at parse time.
+/// SQLite 3.55.0's `sqlite3PExprIsNull`. Bound `?` sites (including
+/// multi-parameter `query_params` and resolved prepared operands) stay `false`
+/// because they are `TK_VARIABLE` at parse time.
 priv fn expr_is_parse_nonnull_lit(q: Query, e: ExprId, depth: u32) -> bool {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return false }
     let node = q.exprs[e.raw]
-    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) || is_bound_operand(q, e) {
+    if node.from_outer || node.collate is .Some || expr_is_sub_target(q, e) {
         return false
     }
     match node.kind {
-        .Lit(v) => !(v is .Null),
+        .Lit(v) => !(v is .Null) && !is_bound_operand(q, e),
         .Positive(inner) | .Neg(inner) => expr_is_parse_nonnull_lit(q, inner, depth + 1),
         .IsNull | .InList | .SetTest | .And => expr_parse_folded_bool(q, e, depth + 1) is .Some,
         _ => false,
@@ -2275,8 +2266,83 @@ priv fn bool_eval_plan(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
     .LeftFirst
 }
 
+priv fn is_where_top_node(q: Query, root: ExprId, target: ExprId, depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || root.raw.to_u64() >= q.exprs.len() { return false }
+    if root == target { return true }
+    let next = depth + 1
+    match q.exprs[root.raw].kind {
+        .And(l, r) => is_where_top_node(q, l, target, next) || is_where_top_node(q, r, target, next),
+        .Alias(inner) if !expr_is_sub_target(q, root) => is_where_top_node(q, inner, target, next),
+        .Call => match likely_inner(q, root) {
+            .Some(inner) => is_where_top_node(q, inner, target, next),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+/// True when `e` is a top-level `WHERE` or `JOIN ... ON` node split into
+/// separate `WhereTerm`s by SQLite 3.55.0's `sqlite3WhereSplit` (subquery-bearing
+/// `HAVING` terms are never pushed into `WHERE`).
+priv fn is_where_top_and(q: Query, e: ExprId) -> bool {
+    if filter_uses_where_split(q) && const_guard_filter(q) is .Some(fe) && is_where_top_node(q, fe, e, 0) {
+        return true
+    }
+    for src in q.sources {
+        if src.on is .Some(oe) && is_where_top_node(q, oe, e, 0) { return true }
+    }
+    false
+}
+
+/// Returns `(has_varselect, has_eager_deferred)` across the split `WhereTerm`
+/// conjuncts of `e`, matching SQLite 3.55.0's `TERM_VARSELECT` in `exprAnalyze`:
+/// only correlated subqueries defer to loop pass 3, and a bare positive `TK_IN`
+/// (`Membership(_, false)` with `row_op == 0`) leaves `TERM_VARSELECT` unset
+/// (whereas `NOT IN`, `Scalar`, `EXISTS`, and `IN` wrapped in another operator
+/// such as `= 1` set it). Flattened `sub.exists_join` children also defer past
+/// a non-subquery RHS so `FROM`-less `SELECT 1 WHERE EXISTS (...) AND 1 = 0`
+/// matches SQLite's appended `pSubWhere` order (queries with `FROM` already
+/// replay `exists_join` in `eval_query_const_guards`).
+priv fn where_conjunct_varselect(q: Query, e: ExprId, depth: u32) -> (bool, bool) {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return (false, false) }
+    let next = depth + 1
+    match q.exprs[e.raw].kind {
+        .And(l, r) => {
+            let (lv, le) = where_conjunct_varselect(q, l, next)
+            let (rv, re) = where_conjunct_varselect(q, r, next)
+            return (lv || rv, le || re)
+        }
+        .Alias(inner) if !expr_is_sub_target(q, e) => return where_conjunct_varselect(q, inner, next),
+        .Call => {
+            if likely_inner(q, e) is .Some(inner) {
+                return where_conjunct_varselect(q, inner, next)
+            }
+        }
+        _ => (),
+    }
+    if find_sub_by_target(q, e) is .Some(si) {
+        let sub = q.subqueries[si]
+        if sub.kind is .Membership(_, false) && sub.row_op == 0 {
+            let is_def = q.exprs[e.raw].kind is .SetTest(st) && st.kind is .DeferredErr
+            return (false, is_def)
+        }
+    }
+    let has_var = false
+    let has_eager = false
+    for sub in q.subqueries {
+        if sub.target.raw.to_u64() < q.exprs.len() && expr_reaches(q, e, sub.target, 0) {
+            if sub.correlated || sub.per_row || sub.exists_join {
+                has_var = true
+            } else if q.exprs[sub.target.raw].kind is .SetTest(st) && st.kind is .DeferredErr {
+                has_eager = true
+            }
+        }
+    }
+    (has_var, !has_var && has_eager)
+}
+
 @cold
-priv fn eval_bool_plan_deferred(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
+priv fn eval_bool_plan_deferred(q: Query, e: ExprId, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
     let has_deferred = for sub in q.subqueries {
         if sub.target.raw.to_u64() < q.exprs.len() &&
             q.exprs[sub.target.raw].kind is .SetTest(st) &&
@@ -2286,17 +2352,24 @@ priv fn eval_bool_plan_deferred(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> B
         }
     } else { false }
     if !has_deferred { return .LeftFirst }
-    bool_eval_plan(q, a, b, op)
+    let plan = bool_eval_plan(q, a, b, op)
+    if plan is .RightFirst && op is .And && is_where_top_and(q, e) {
+        let (has_var, has_eager) = where_conjunct_varselect(q, a, 0)
+        if !has_var || has_eager { return .LeftFirst }
+    }
+    plan
 }
 
 /// Absorb-before-reorder plan for `eval_expr` when `q.has_deferred_err` is set
 /// and `a` reaches a `TestKind.DeferredErr` subquery. Queries without a bound
-/// `DeferredErr` skip the subquery scan in one byte check; already-folded
+/// `DeferredErr` skip the subquery scan in one byte check; top-level `WHERE`/`ON`
+/// `.And` keeps source order unless `a` defers via `TERM_VARSELECT` (preserving
+/// bare positive `IN` and uncorrelated subquery order); already-folded
 /// uncorrelated subqueries stay in source order so top-level
 /// `WHERE (SELECT 0) AND abs(v) > 0` still short-circuits before `abs(v)`.
 @inline
-priv fn eval_bool_plan(q: Query, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
-    if q.has_deferred_err { eval_bool_plan_deferred(q, a, b, op) } else { .LeftFirst }
+priv fn eval_bool_plan(q: Query, e: ExprId, a: ExprId, b: ExprId, op: BoolOp) -> BoolPlan {
+    if q.has_deferred_err { eval_bool_plan_deferred(q, e, a, b, op) } else { .LeftFirst }
 }
 
 /// Syntactic boolean absorption for an intact `.And` or `.Or` node when

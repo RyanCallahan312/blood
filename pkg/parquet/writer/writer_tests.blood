@@ -187,6 +187,14 @@ test "columns that contradict the schema are refused" {
     w.write_batch([Column { values: move values, max_def: 1, def_levels: [1, 0, 1], num_rows: 3 }])?
 }
 
+test "an encoding that a column can't use is refused before anything is written" {
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int32)]
+    let wrong = WriteOptions { column: ColumnOptions { encoding: .Some(.DeltaByteArray) } }
+    assert (try FileWriter.new(schema.clone(), move wrong)) is .Err(.InvalidArgument(_))
+    let only_there = WriteOptions { column: ColumnOptions { encoding: .Some(.DeltaByteArray) }, columns: [("c", ColumnOptions { encoding: .Some(.DeltaBinaryPacked) })] }
+    let _ = FileWriter.new(move schema, move only_there)?
+}
+
 test "a bloom filter holds every value written" {
     let options = WriteOptions { column: ColumnOptions { bloom_filter_fpp: .Some(0.01) } }
     let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .ByteArray)], move options)?

@@ -149,6 +149,14 @@ pub fn FileWriter.write_batch(mut w: FileWriter, columns: [Column]) fails { Erro
     }
 }
 
+/// Add rows given as nested arrays, one for each top-level field in schema order. Their `node` numbers
+/// are ignored.
+pub fn FileWriter.write_table(mut w: FileWriter, columns: Vec<Array>, num_rows: u64) fails { Error } {
+    let tree = SchemaTree.from_metadata(w.meta)?
+    let leaves = shred(w.meta, tree, columns, num_rows)?
+    w.write_batch(leaves)?
+}
+
 /// Write the rows `write_batch` still holds as a row group.
 pub fn FileWriter.flush(mut w: FileWriter) fails { Error } {
     if w.buffered.is_empty() { return }

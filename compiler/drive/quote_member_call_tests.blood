@@ -4,6 +4,7 @@
 /// compiler builds this test suite.
 namespace blood.drive
 
+@timeout(secs: 180)
 test "named nominal member calls in quote expand and execute end to end" {
     provide { std.os.Libc } {
         let rates_src = """

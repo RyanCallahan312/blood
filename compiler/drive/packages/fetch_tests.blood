@@ -6225,7 +6225,7 @@ test "official package locked to refs/tags/* must match tag target commit, handl
             blood.drive_core.host_setenv("BLOOD_GIT", wrapper)
             let fetched = pkg_fetch_in(cache, got_light, true, mut pass_on)?
             assert git_cache_probe_read_err(probe_err)? == ""
-            assert git_cache_probe_matches_exact(git_cache_read_file(probe_log)?, ["show-ref", "rev-parse"], "SHARED")
+            assert git_cache_probe_matches_exact(git_cache_read_file(probe_log)?, ["for-each-ref", "rev-parse"], "SHARED")
             fetched
         }
         assert got_shared.commit == c1
@@ -6834,45 +6834,83 @@ test "offline full-ref lookup ignores doubled-prefix refs and peels annotated ta
         let got_ann_fresh = pkg_fetch_in(cache, ann_selector, true, mut pass_off)?
         assert got_ann_fresh.commit == c1
 
+        // Pack a lowercase tag, then add loose mixed-case and nested refs so case-insensitive
+        // filesystems cannot alias a loose ref onto a missing or differently-cased packed ref.
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/tags/v1.0.0-case", c1.clone()])?
+        let _ = pf_git(["--git-dir", mirror.clone(), "pack-refs", "--all"])?
+        assert !std.sys.Fs.exists("$mirror/refs/tags/v1.0.0-case")?
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/tags/V1.0.0-case", c2.clone()])?
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/tags/v1.0.0-Mix", c1.clone()])?
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/heads/Main-Mix", c1.clone()])?
+        let _ = pf_git(["--git-dir", mirror.clone(), "update-ref", "refs/tags/Nested/Sub", c2.clone()])?
+        assert std.sys.Fs.exists("$mirror/refs/tags/V1.0.0-case")?
+        assert std.sys.Fs.exists("$mirror/refs/tags/v1.0.0-Mix")?
+        assert std.sys.Fs.exists("$mirror/refs/heads/Main-Mix")?
+        assert std.sys.Fs.exists("$mirror/refs/tags/Nested/Sub")?
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/v1.0.0-case") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/V1.0.0-case") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/v1.0.0-Mix") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/v1.0.0-mix") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/V1.0.0-Mix") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/heads/Main-Mix") == .Some(c1.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/heads/main-mix") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/Nested") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/Nested/Sub") == .Some(c2.clone())
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/nested/Sub") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/Nested/sub") is .None
+        assert pkg_git_local_exact_ref(mirror, "refs/tags/v1.0.0-*") is .None
+        let wrong_case_tag = blood.drive_core.LockedDep { name: "lib", url: repo_url.clone(), ref: "refs/tags/v1.0.0-mix", rev: "refs/tags/v1.0.0-mix", hash: "" }
+        let wrong_case_tag_why = try {
+            let _ = pkg_fetch_in(cache, wrong_case_tag, true, mut pass_off)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert wrong_case_tag_why.contains("unavailable offline")
+        let wrong_case_branch = blood.drive_core.LockedDep { name: "lib", url: repo_url.clone(), ref: "refs/heads/main-mix", rev: "refs/heads/main-mix", hash: "" }
+        let wrong_case_branch_why = try {
+            let _ = pkg_fetch_in(cache, wrong_case_branch, true, mut pass_off)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert wrong_case_branch_why.contains("unavailable offline")
+
         let official = "$root/official.git"
         let official_url = local_file_url(official)
         let _ = pf_git(["init", "--bare", "--", official.clone()])?
         let _ = pkg_cache_git(["--git-dir", official.clone(), "fetch", "--no-tags", "--", repo_url.clone(), "refs/heads/main:refs/heads/main", "refs/refs/tags/absent:refs/refs/tags/v0.0.2"], .File)?
         assert pkg_git_local_exact_ref(official, "refs/refs/tags/v0.0.2") is .Some
         assert pkg_git_local_exact_ref(official, "refs/tags/v0.0.2") is .None
-        let cache_off = "$root/cache-official"
+        let cache_official = "$root/cache-official"
         blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", official_url)
         let pass_official = PkgCheckouts {}
         defer pkg_checkouts_drop(pass_official)
-        let got_official_raw = pkg_fetch_in(cache_off, blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: "refs/refs/tags/v0.0.2", hash: "" }, true, mut pass_official)?
+        let got_official_raw = pkg_fetch_in(cache_official, blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: "refs/refs/tags/v0.0.2", hash: "" }, true, mut pass_official)?
         assert got_official_raw.commit == c2
-        let off_mirror = pkg_git_mirror_dir(cache_off, official_url)
-        let doubled = pkg_git_local_exact_ref(off_mirror, "refs/refs/tags/v0.0.2")
+        let official_mirror = pkg_git_mirror_dir(cache_official, official_url)
+        let doubled = pkg_git_local_exact_ref(official_mirror, "refs/refs/tags/v0.0.2")
         assert doubled is .Some
         if doubled is .Some(sha) { assert sha == c2 }
-        assert pkg_git_local_exact_ref(off_mirror, "refs/tags/v0.0.2") is .None
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/v0.0.2") is .None
         let official_pinned = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v0.0.2", rev: c2.clone(), commit: c2.clone(), hash: got_official_raw.hash.clone() }
         assert pkg_fetch_url(PKG_OFFICIAL_REPO_URL) == official_url
-        let (official_tag_receipt_path, _) = pkg_official_tag_receipt(cache_off, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.2", c2)
-        let (official_ref_receipt_path, _) = pkg_fetch_git_receipt(cache_off, official_pinned)
+        let (official_tag_receipt_path, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.2", c2)
+        let (official_ref_receipt_path, _) = pkg_fetch_git_receipt(cache_official, official_pinned)
         let legacy_parts: Vec<str> = [official_url.clone(), "refs/tags/v0.0.2", c2.clone()]
         let legacy_raw = blood.codec.pack(legacy_parts)
         let legacy_id = blood.digest("blood.pkg.tag.v1", legacy_raw.view_of()).hex()
-        let legacy_tag_path = "$cache_off/.tag-$legacy_id"
+        let legacy_tag_path = "$cache_official/.tag-$legacy_id"
         assert legacy_tag_path != official_tag_receipt_path
         std.sys.Fs.write_atomic(legacy_tag_path, std.bytes.of_str(legacy_id))?
-        assert !pkg_official_tag_receipt_matches(cache_off, official_pinned)
+        assert !pkg_official_tag_receipt_matches(cache_official, official_pinned)
         let pass_official_off = PkgCheckouts { offline: true }
         defer pkg_checkouts_drop(pass_official_off)
         let official_off_why = try {
-            let _ = pkg_fetch_in(cache_off, official_pinned, true, mut pass_official_off)?
+            let _ = pkg_fetch_in(cache_official, official_pinned, true, mut pass_official_off)?
             ""
         } catch { PkgFault { why } => why }
         assert official_off_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
         assert !official_off_why.contains(official)
         assert !official_off_why.contains(official_url)
         let official_on_why = try {
-            let _ = pkg_fetch_one(cache_off, official_pinned, true)?
+            let _ = pkg_fetch_one(cache_official, official_pinned, true)?
             ""
         } catch { PkgFault { why } => why }
         assert official_on_why == "failed to resolve 'refs/tags/v0.0.2' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
@@ -6882,11 +6920,54 @@ test "offline full-ref lookup ignores doubled-prefix refs and peels annotated ta
         assert !std.sys.Fs.exists(official_ref_receipt_path)?
 
         let _ = pf_git(["--git-dir", official.clone(), "update-ref", "refs/tags/v0.0.2", c2.clone()])?
-        let got_official_exact = pkg_fetch_one(cache_off, official_pinned, true)?
+        let got_official_exact = pkg_fetch_one(cache_official, official_pinned, true)?
         assert got_official_exact.commit == c2
         assert std.sys.Fs.exists(official_tag_receipt_path)?
         assert std.sys.Fs.exists(official_ref_receipt_path)?
-        assert pkg_official_tag_receipt_matches(cache_off, official_pinned)
+        assert pkg_official_tag_receipt_matches(cache_official, official_pinned)
+
+        // A loose mixed-case official tag in the mirror must not satisfy a differently-cased pin
+        // or mint either a .tag-* or ref-class .git-* receipt.
+        let got_official_c1 = pkg_fetch_one(cache_official, blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, rev: c1.clone(), hash: "" }, true)?
+        assert got_official_c1.commit == c1
+        let _ = pf_git(["--git-dir", official.clone(), "update-ref", "refs/tags/v0.0.1-Mix", c1.clone()])?
+        let _ = pf_git(["--git-dir", official_mirror.clone(), "update-ref", "refs/tags/v0.0.1-Mix", c1.clone()])?
+        assert std.sys.Fs.exists("$official_mirror/refs/tags/v0.0.1-Mix")?
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/v0.0.1-mix") is .None
+        assert pkg_git_local_exact_ref(official_mirror, "refs/tags/V0.0.1-Mix") is .None
+        let official_mixed_wrong = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v0.0.1-mix", rev: c1.clone(), commit: c1.clone(), hash: got_official_c1.hash.clone() }
+        let official_mixed_exact = blood.drive_core.LockedDep { name: "core", url: PKG_OFFICIAL_REPO_URL, ref: "refs/tags/v0.0.1-Mix", rev: c1.clone(), commit: c1.clone(), hash: got_official_c1.hash.clone() }
+        let (mixed_wrong_tag_path, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.1-mix", c1)
+        let (mixed_exact_tag_path, _) = pkg_official_tag_receipt(cache_official, PKG_OFFICIAL_REPO_URL, "refs/tags/v0.0.1-Mix", c1)
+        let (mixed_ref_receipt_path, _) = pkg_fetch_git_receipt(cache_official, official_mixed_wrong)
+        assert mixed_wrong_tag_path != mixed_exact_tag_path
+        assert !std.sys.Fs.exists(mixed_ref_receipt_path)?
+        let pass_mixed_offline = PkgCheckouts { offline: true }
+        defer pkg_checkouts_drop(pass_mixed_offline)
+        let mixed_wrong_offline_why = try {
+            let _ = pkg_fetch_in(cache_official, official_mixed_wrong, true, mut pass_mixed_offline)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert mixed_wrong_offline_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        assert !mixed_wrong_offline_why.contains(official)
+        assert !mixed_wrong_offline_why.contains(official_url)
+        let mixed_wrong_online_why = try {
+            let _ = pkg_fetch_one(cache_official, official_mixed_wrong, true)?
+            ""
+        } catch { PkgFault { why } => why }
+        assert mixed_wrong_online_why == "failed to resolve 'refs/tags/v0.0.1-mix' from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+        assert !mixed_wrong_online_why.contains(official)
+        assert !mixed_wrong_online_why.contains(official_url)
+        assert !std.sys.Fs.exists(mixed_wrong_tag_path)?
+        assert !std.sys.Fs.exists(mixed_exact_tag_path)?
+        assert !std.sys.Fs.exists(mixed_ref_receipt_path)?
+        let got_official_mixed = pkg_fetch_one(cache_official, official_mixed_exact, true)?
+        assert got_official_mixed.commit == c1
+        assert std.sys.Fs.exists(mixed_exact_tag_path)?
+        assert std.sys.Fs.exists(mixed_ref_receipt_path)?
+        assert pkg_official_tag_receipt_matches(cache_official, official_mixed_exact)
+        assert !std.sys.Fs.exists(mixed_wrong_tag_path)?
+        assert !pkg_official_tag_receipt_matches(cache_official, official_mixed_wrong)
     }
 }
 
@@ -6956,8 +7037,8 @@ fi
         assert off_why == "Git revision unavailable offline for ${PKG_OFFICIAL_OVERRIDE_LABEL}"
         assert !off_why.contains(official)
         assert !off_why.contains(official_url)
-        let (off_receipt, _) = pkg_fetch_git_receipt(cache_official, official_lock)
-        assert !std.sys.Fs.exists(off_receipt)?
+        let (official_receipt, _) = pkg_fetch_git_receipt(cache_official, official_lock)
+        assert !std.sys.Fs.exists(official_receipt)?
         blood.drive_core.host_setenv("BLOOD_GIT", "")
     }
 }

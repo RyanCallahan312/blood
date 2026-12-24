@@ -241,16 +241,18 @@ priv fn pkg_git_local_commit(mirror: str, spec: str) -> Option<str> needs { std.
     if pkg_git_is_commit_sha(out) { .Some(out) } else { .None }
 }
 
-/// Resolves an exact `refs/...` name in `mirror` without Git's `rev-parse` prefix expansion
-/// (so `refs/tags/x` cannot fall back to `refs/refs/tags/x`), then peels it to a commit.
+/// Resolves an exact `refs/...` name in `mirror` by enumerating Git's stored ref name and OID
+/// and requiring a byte-for-byte match (avoiding both `rev-parse` prefix expansion and
+/// case-insensitive filesystem aliasing of loose refs under `show-ref --verify`), then peels it
+/// to a commit.
 priv fn pkg_git_local_exact_ref(mirror: str, full_ref: str) -> Option<str> needs { std.os.Libc } {
-    if !full_ref.starts_with("refs/") { return .None }
-    let oid = try {
-        pkg_cache_git(["--git-dir", mirror.clone(), "show-ref", "--verify", "--hash", "--", full_ref.clone()], .None)?
+    if !full_ref.starts_with("refs/") || !pkg_git_ref_ok(full_ref) { return .None }
+    let out = try {
+        pkg_cache_git(["--git-dir", mirror.clone(), "for-each-ref", "--count=1", "--sort=refname", "--format=%(objectname)%09%(refname)", "--", full_ref.clone()], .None)?
     } catch {
         PkgFault => return .None
     }
-    if !pkg_git_is_commit_sha(oid) { return .None }
+    let .Some((_, oid)) = pkg_git_parse_ls_remote(out, full_ref) else { return .None }
     pkg_git_local_commit(mirror, oid)
 }
 

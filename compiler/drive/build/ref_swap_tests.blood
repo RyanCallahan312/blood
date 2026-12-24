@@ -14,23 +14,15 @@ priv fn SwapBuildMode.command(mode: SwapBuildMode, entry: str, out: str) -> Comm
     }
 }
 
-priv fn ref_swap_env_keys() -> Vec<str> {
+priv fn ref_swap_isolate_env(cache_dir: str) -> Vec<(str, Option<str>)> needs { std.os.Libc } {
     let keys: Vec<str> = []
     for k in BP_QUIET_KNOBS { keys.push(k.clone()) }
     keys.push("BLOOD_OBJ_CACHE")
     keys.push("BLOOD_DEV_BACKEND")
     keys.push("BLOOD_QUERY_V2_COLD")
     keys.push("BLOOD_CACHE_DIR")
-    keys
-}
-
-priv fn ref_swap_isolate_env(cache_dir: str) -> Vec<(str, Option<str>)> needs { std.os.Libc } {
-    let keys = ref_swap_env_keys()
     let saved = bp_save_env(keys)
-    for k in BP_QUIET_KNOBS { bp_unsetenv(k) }
-    bp_unsetenv("BLOOD_OBJ_CACHE")
-    bp_unsetenv("BLOOD_DEV_BACKEND")
-    bp_unsetenv("BLOOD_QUERY_V2_COLD")
+    for k in keys { bp_unsetenv(k) }
     blood.drive_core.host_setenv("BLOOD_CACHE_DIR", cache_dir)
     saved
 }

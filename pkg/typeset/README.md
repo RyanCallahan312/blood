@@ -137,26 +137,24 @@ scroll_y = scroll_y.saturating_add(delta)
   `UnsafeToConcat`. Emitted `Layout.Glyph.flags` reflects the original or reshaped slices and can
   differ from conservative whole-line shaping flags (for example, when a `PairPos`
   `valueFormat2 != 0` skip flag would cross a splice boundary). If a reshaped left slice overflows,
-  the line backs off
-  to the best earlier legal break (preferring soft breaks, else the last grapheme-aligned break) on
-  the unsplit remainder, failing `Error.LimitExceeded` after more than `MAX_RESHAPE_PASSES` backoffs
-  on one line. Each greedy reshape pass is also bounded to
+  the line backs off to the best earlier legal break (preferring soft breaks, else the last
+  grapheme-aligned break) on the unsplit remainder, failing `Error.LimitExceeded` after more than
+  `MAX_RESHAPE_PASSES` backoffs on one line. Each greedy reshape pass is also bounded to
   `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` work units and each `layout_into` call to
   `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` work units (counting shaped bytes plus retained-tail atom
   and glyph copies), failing `Error.LimitExceeded` with `out` untouched if exceeded. Under
-  `Balanced`,
-  known-fallback segments (`max_width <= 0` or an original negative-advance atom) dispatch straight
-  to exact `Greedy`, and segments whose pure baseline and chosen target have no `UnsafeToBreak`
-  edges or lookahead probes skip reshaping. Remaining segments compute the exact reshaped `Greedy`
-  baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes (probing the pure
-  hint first when below `max_width`, then `hint - 1` once accepted, or starting at `max_width - 1`
-  when the hint equals `max_width`, so tight hints exit early), accepting a candidate only
-  when it keeps the exact line count and does not worsen overflow against the original `max_width`
-  and `bands`, and falling back to the exact `Greedy` baseline if reshaping the baseline or a probed
-  candidate produces a negative-advance atom. `Greedy` (and `Balanced` on known-fallback or
-  pure-safe segments) skips suffix reshaping when `max_lines` stops emission; genuinely balanced
-  segments that require reshaping may reshape beyond `max_lines` to evaluate the whole segment.
-  `layout_into` guarantees `out.status() == .Complete` on success.
+  `Balanced`, known-fallback segments (`max_width <= 0` or an original negative-advance atom)
+  dispatch straight to exact `Greedy`, and segments whose pure baseline and chosen target have no
+  `UnsafeToBreak` edges or lookahead probes skip reshaping. Remaining segments compute the exact
+  reshaped `Greedy` baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes
+  (probing the pure hint first when below `max_width`, then `hint - 1` once accepted, or starting at
+  `max_width - 1` when the hint equals `max_width`, so tight hints exit early), accepting a
+  candidate only when it keeps the exact line count and does not worsen overflow against the
+  original `max_width` and `bands`, and falling back to the exact `Greedy` baseline if reshaping the
+  baseline or a probed candidate produces a negative-advance atom. `Greedy` (and `Balanced` on
+  known-fallback or pure-safe segments) skips suffix reshaping when `max_lines` stops emission;
+  genuinely balanced segments that require reshaping may reshape beyond `max_lines` to evaluate the
+  whole segment. `layout_into` guarantees `out.status() == .Complete` on success.
 - **Galley:** stores a 16-byte entry per paragraph with a 4-byte `Option<std.NonMaxU32>` slot into
   a dense `Vec<Layout>` (zero `Layout` allocations for unmeasured paragraphs) plus a 1-based Fenwick
   tree built in `O(N)`. `visible_range` returns in `O(log N)` the tightest contiguous `Range`

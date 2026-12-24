@@ -1337,3 +1337,35 @@ test "ci_pkg_fallback_targets and ci_scope_format_kv" {
     let kv: str = ci_scope_format_kv(ci_classify_scope(["compiler/own/check.blood"]))
     assert kv.contains("compiler=true\n") && kv.contains("own_full=true\n") && kv.contains("docs_only=false\n")
 }
+
+test "ci_pkg_parse_receipt accepts runtime Skipped observations on exit 0 and keeps exit 2 strict" {
+    let ok_skip_json = "{\"ok\":true,\"picked\":2,\"passed\":1,\"failed\":0,\"skipped\":1,\"exit_code\":0,\"choices\":[{\"name\":\"pkg.ok\",\"refusal\":\"\",\"observation\":{\"stop\":\"Complete\"}},{\"name\":\"pkg.need_docker\",\"refusal\":\"\",\"observation\":{\"stop\":\"Skipped\",\"detail\":\"no Docker daemon\"}}],\"refusals\":[]}"
+    let .Ok(ok_skip) = ci_pkg_parse_receipt(ok_skip_json, false) else { assert false; return }
+    assert ok_skip.ok && ok_skip.passed == 1 && ok_skip.failed == 0 && ok_skip.skipped == 1 && ok_skip.refusal_skipped == 0
+    assert ok_skip.rows.len() == 2 && ok_skip.rows[1].outcome == .Skip && ok_skip.rows[1].said == "no Docker daemon"
+    assert ci_pkg_check_batch_exit(0, ok_skip, .ExecHead) is .Ok
+    assert ci_pkg_check_batch_exit(2, ok_skip, .ExecHead) is .Err
+
+    // Declared skipped count may exceed runtime skips (pre-run exclusions) but never be lower.
+    let with_excl_json = "{\"ok\":true,\"picked\":1,\"passed\":0,\"failed\":0,\"skipped\":3,\"exit_code\":0,\"choices\":[{\"name\":\"pkg.s\",\"refusal\":\"\",\"observation\":{\"stop\":\"Skipped\",\"detail\":\"missing tool\"}}],\"refusals\":[]}"
+    assert ci_pkg_parse_receipt(with_excl_json, false) is .Ok
+    let low_skip_json = "{\"ok\":true,\"picked\":1,\"passed\":0,\"failed\":0,\"skipped\":0,\"exit_code\":0,\"choices\":[{\"name\":\"pkg.s\",\"refusal\":\"\",\"observation\":{\"stop\":\"Skipped\",\"detail\":\"missing tool\"}}],\"refusals\":[]}"
+    assert ci_pkg_parse_receipt(low_skip_json, false) is .Err
+
+    // A runtime skip alone cannot justify ok=false or exit 2.
+    let bad_false_json = "{\"ok\":false,\"picked\":1,\"passed\":0,\"failed\":0,\"skipped\":1,\"exit_code\":2,\"choices\":[{\"name\":\"pkg.s\",\"refusal\":\"\",\"observation\":{\"stop\":\"Skipped\",\"detail\":\"missing tool\"}}],\"refusals\":[]}"
+    assert ci_pkg_parse_receipt(bad_false_json, false) is .Err
+
+    // A missing-lib refusal alongside a runtime skip still permits exit 2 and merges counts cleanly.
+    let mixed_json = "{\"ok\":false,\"picked\":1,\"passed\":0,\"failed\":0,\"skipped\":1,\"exit_code\":2,\"choices\":[{\"name\":\"pkg.s\",\"refusal\":\"\",\"observation\":{\"stop\":\"Skipped\",\"detail\":\"missing tool\"}}],\"refusals\":[{\"name\":\"pkg.blas\",\"why\":\"cannot find -lopenblas\"}]}"
+    let .Ok(mixed) = ci_pkg_parse_receipt(mixed_json, false) else { assert false; return }
+    assert mixed.skipped == 2 && mixed.refusal_skipped == 1
+    assert ci_pkg_check_batch_exit(2, mixed, .ExecHead) is .Ok
+    let merged = ci_pkg_empty_receipt()
+    ci_pkg_merge_receipt(mut merged, ok_skip)
+    ci_pkg_merge_receipt(mut merged, mixed)
+    assert merged.skipped == 3 && merged.refusal_skipped == 1 && !merged.ok
+
+    let forged = CiPkgReceipt { ok: false, exit_code: .Some(2), ..ok_skip }
+    assert ci_pkg_check_batch_exit(2, forged, .ExecHead) is .Err
+}

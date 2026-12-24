@@ -40,8 +40,9 @@ provide { shape.Shaper.Fixed(600, 1000) } {
 ```
 
 Use `break_into` directly when you want a pure (`needs {}`) re-break on resize; if it returns
-`Layout.Status.NeedsReshape`, call `layout_into` with `shape.Shaper` to reshape and refit only the
-runs split at `shape.Glyph.Flag.UnsafeToBreak`.
+`Layout.Status.NeedsReshape` (an emitted break or a provisional `Greedy`/`Balanced` fit decision
+depends on `shape.Glyph.Flag.UnsafeToBreak`), call `layout_into` with `shape.Shaper` to reshape and
+refit only the affected slices.
 
 For long documents, build a `Galley` and fill visible paragraphs in any order while preserving
 scroll position (the host owns scheduling; `Galley` does not use `std.tasks`):
@@ -94,11 +95,16 @@ scroll_y = scroll_y.saturating_add(delta)
   `InlineBox` (never immediately before `' '` or `'\t'`, never immediately adjacent to `U+00A0`,
   and never inside a `Keep.Together` span). Emergency breaks split at the last fitting
   grapheme-aligned cluster and always emit at least one full grapheme cluster or box per line.
-  `Balanced` runs `Greedy` per hard-break segment and binary-searches the smallest target width
-  `<= max_width` (at most 63 steps in `break_into`, zero heap allocations) that keeps the exact
-  greedy line count without increasing overflow count or maximum overflow against the original
-  `max_width` and `bands`, then aligns against the original `max_width` and `bands`. Segments
-  containing any negative-advance atom fall back to `Greedy`. `Balanced` selects its target width
+  `Balanced` runs `Greedy` per hard-break segment and performs a bounded binary search for a
+  narrower qualifying target width in `0..=max_width` that keeps the exact greedy line count without
+  increasing overflow count or maximum overflow against the original `max_width` and `bands`, with
+  no global-minimum guarantee (under varying `LineBand` indents, the combined line-count and
+  overflow predicate can be non-monotone), then aligns against the original `max_width` and `bands`.
+  `break_into` (and hint selection) runs a pure full-range binary search (at most 63 steps, zero
+  heap allocations), whereas `layout_into` runs at most `MAX_RESHAPE_PASSES` exact-reshape probes
+  when a segment requires reshaping. `Balanced` falls back to exact `Greedy` when `max_width <= 0`,
+  when the original segment has a negative-advance atom, or when exact reshaping of the baseline or
+  a probed candidate produces a negative-advance atom. Otherwise `Balanced` selects its target width
   over the whole hard-break segment even when `max_lines` truncates it, so kept lines can be
   narrower than `Greedy`'s. `NoWrap` breaks only at hard breaks.
 - **Truncation and overflow:** `max_lines: .Some(0)` produces literally zero lines.
@@ -116,17 +122,35 @@ scroll_y = scroll_y.saturating_add(delta)
 - **Reshape and refit:** `layout_into` runs the pure `break_into` path first and returns with zero
   extra `shape.Shaper` calls when the result is `.Complete`. Otherwise it breaks each hard-break
   segment line by line over the unsplit remainder: when a candidate break falls on an
-  `UnsafeToBreak` boundary inside a run, it reshapes only the left slice from the line-local run
-  start to the break. If that slice fits (or is the earliest legal grapheme break on the line), the
-  line is committed and only the remaining suffix of that run is reshaped for subsequent lines,
-  exposing any newly unsafe boundaries while leaving unbroken edges intact with original kerning. If
-  it overflows, the line backs off to the best earlier legal break (preferring soft breaks, else the
-  last grapheme-aligned break) on the unsplit remainder, failing `Error.LimitExceeded` after more
-  than `MAX_RESHAPE_PASSES` backoffs on one line. Under `Balanced`, each segment computes the exact
-  reshaped `Greedy` baseline and runs at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes
-  (starting from the pure balanced width), accepting a candidate only when it keeps the exact line
-  count and does not worsen overflow against the original `max_width` and `bands`. `layout_into`
-  guarantees `out.status() == .Complete` on success.
+  `UnsafeToBreak` boundary inside a run (including a lookahead probe immediately after the first
+  overflowing atom when it is followed by a grapheme-starting `UnsafeToBreak` edge and either no
+  earlier soft break exists or that edge is itself a soft break), it reshapes only the left slice
+  from the line-local run start to the break. If that slice fits (or is the earliest legal grapheme
+  break on the line), the line is committed and only the following suffix up to the next
+  grapheme-starting atom carrying neither `UnsafeToBreak` nor `UnsafeToConcat` (or the end of the
+  run) is reshaped for subsequent lines, exposing any newly unsafe boundaries while leaving unbroken
+  edges intact with original kerning. Boundaries with neither `UnsafeToBreak` nor `UnsafeToConcat`
+  are treated as independent splice points: `shape.Shaper.Pure` satisfies this via `PairPos`
+  (including flagging the third glyph when `valueFormat2 != 0` skips the second) and legacy `kern`,
+  and custom contextual shapers must mark boundaries whose shaping can change after an earlier split
+  with `UnsafeToBreak` or `UnsafeToConcat`. If a reshaped left slice overflows, the line backs off
+  to the best earlier legal break (preferring soft breaks, else the last grapheme-aligned break) on
+  the unsplit remainder, failing `Error.LimitExceeded` after more than `MAX_RESHAPE_PASSES` backoffs
+  on one line. Each greedy reshape pass is also bounded to
+  `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` work units and each `layout_into` call to
+  `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` work units (counting shaped bytes plus retained-tail atom
+  copies), failing `Error.LimitExceeded` with `out` untouched if exceeded. Under `Balanced`,
+  known-fallback segments (`max_width <= 0` or an original negative-advance atom) dispatch straight
+  to exact `Greedy`, and segments whose pure baseline and chosen target have no `UnsafeToBreak`
+  edges or lookahead probes skip reshaping. Remaining segments compute the exact reshaped `Greedy`
+  baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes (probing the pure
+  hint first, then `hint - 1` when accepted so tight hints exit early), accepting a candidate only
+  when it keeps the exact line count and does not worsen overflow against the original `max_width`
+  and `bands`, and falling back to the exact `Greedy` baseline if reshaping the baseline or a probed
+  candidate produces a negative-advance atom. `Greedy` (and `Balanced` on known-fallback or
+  pure-safe segments) skips suffix reshaping when `max_lines` stops emission; genuinely balanced
+  segments that require reshaping may reshape beyond `max_lines` to evaluate the whole segment.
+  `layout_into` guarantees `out.status() == .Complete` on success.
 - **Galley:** stores a 16-byte entry per paragraph with a 4-byte `Option<std.NonMaxU32>` slot into
   a dense `Vec<Layout>` (zero `Layout` allocations for unmeasured paragraphs) plus a 1-based Fenwick
   tree built in `O(N)`. `visible_range` returns in `O(log N)` the tightest contiguous `Range`
@@ -160,7 +184,7 @@ scroll_y = scroll_y.saturating_add(delta)
 | `InvalidInlineBox { at }` | Non-ascending `at`, not pointing to `U+FFFC`, or outside one span |
 | `UnknownParagraph(ParagraphId)` | `id` or `anchor.paragraph` is `>= galley.len()` |
 | `IncompleteLayout` | `Galley.set_layout` received a `.NeedsReshape` layout |
-| `LimitExceeded` | Any cap below, `i64` scaling/height overflow, or reshape backoff cap hit |
+| `LimitExceeded` | Any cap below, `i64` overflow, or reshape backoff/work budget exceeded |
 | `Shape(shape.Error)` | Failure returned by `shape.Shaper` |
 
 | Constant | Value | Meaning |
@@ -169,5 +193,5 @@ scroll_y = scroll_y.saturating_add(delta)
 | `MAX_STYLES` | `65_536` | Maximum entries in `Input.styles` |
 | `MAX_SPANS` | `1_048_576` | Maximum entries in `Input.spans` |
 | `MAX_INLINE_BOXES` | `65_536` | Maximum entries in `Input.inline_boxes` |
-| `MAX_RESHAPE_PASSES` | `8` | Max per-line reshape backoffs and `Balanced` probes per segment |
+| `MAX_RESHAPE_PASSES` | `8` | Max line backoffs, `Balanced` probes, and reshape work factor |
 | `MAX_PARAGRAPHS` | `1_048_576` | Maximum paragraphs in `Galley.from_text_lines` |

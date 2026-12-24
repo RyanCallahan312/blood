@@ -30,6 +30,30 @@ priv struct SegmentOutcome {
 }
 
 @derive(Copy)
+priv struct GreedyChoice {
+    priv end: u64,
+    priv unsafe_probe: Option<u64>,
+}
+
+@derive(Copy)
+priv struct GreedyMeasure {
+    priv fit: SegmentFit,
+    priv needs_reshape: bool,
+}
+
+@derive(Copy)
+priv struct BalancedTarget {
+    priv width: i64,
+    priv needs_reshape: bool,
+}
+
+@derive(Copy)
+priv struct ReshapeBudget {
+    priv pass_left: u64,
+    priv total_left: u64,
+}
+
+@derive(Copy)
 priv struct BreakPlan {
     priv dropped_lines: bool,
     priv needs_reshape: bool,
@@ -41,6 +65,7 @@ priv struct RemainderCursor {
     priv source_cursor: u64,
     priv source_end: u64,
     priv tail_piece: Option<u32>,
+    priv tail_byte_end: u32,
 }
 
 @derive(Copy)
@@ -61,6 +86,31 @@ priv enum SuffixMode {
 priv enum LineOutcome {
     SegmentDone,
     MoreLines,
+}
+
+@derive(Copy)
+priv enum WrapPolicy {
+    Greedy,
+    Balanced,
+}
+
+@derive(Copy)
+priv enum BalancedPick {
+    Baseline,
+    Best,
+}
+
+@derive(Copy)
+priv enum ProbeHint {
+    Hint(i64),
+    BelowHint,
+    Bisect,
+}
+
+@derive(Copy)
+priv enum ExtentKind {
+    Content,
+    Paint,
 }
 
 @inline
@@ -186,7 +236,9 @@ priv fn earliest_grapheme_break(tail_atoms: [Atom], source_atoms: [Atom], total_
 }
 
 /// Computes the exclusive atom offset in `1..=limit_end` ending one greedy line over
-/// `tail_atoms` followed by `source_atoms`.
+/// `tail_atoms` followed by `source_atoms`, plus an optional lookahead `unsafe_probe` immediately
+/// after the first overflowing atom when splitting that `UnsafeToBreak` edge could let it fit
+/// without overriding an earlier soft break.
 ///
 /// Callers ensure `total_len > 0` and `earliest_grapheme_break <= limit_end <= total_len`. When
 /// `limit_end < total_len`, reaching `limit_end` without overflowing selects the latest soft break
@@ -197,7 +249,7 @@ priv fn greedy_next_break_in(
     styles: Vec<ResolvedStyle>,
     limit_end: u64,
     available: i64,
-) -> u64 {
+) -> GreedyChoice {
     let total_len = tail_atoms.len() + source_atoms.len()
     let width = empty_line_width()
     let last_soft_break: Option<u64> = .None
@@ -207,17 +259,38 @@ priv fn greedy_next_break_in(
         let atom = span_atom(tail_atoms, source_atoms, index)
         push_atom_width(mut width, atom, styles)
         if width.visible > available {
-            if last_soft_break is .Some(chosen) { return chosen }
-            if last_fit_cluster is .Some(chosen) { return chosen }
-            let emergency = earliest_grapheme_break(tail_atoms, source_atoms, total_len)
-            while emergency < limit_end
-                && is_collapsible_whitespace(span_atom(tail_atoms, source_atoms, emergency).kind)
-                && (emergency + 1 == total_len
-                    || span_atom(tail_atoms, source_atoms, emergency + 1).starts_grapheme)
-            {
-                emergency += 1
+            let chosen = if last_soft_break is .Some(soft) {
+                soft
+            } else if last_fit_cluster is .Some(cluster) {
+                cluster
+            } else {
+                let emergency = earliest_grapheme_break(tail_atoms, source_atoms, total_len)
+                while emergency < limit_end
+                    && is_collapsible_whitespace(
+                        span_atom(tail_atoms, source_atoms, emergency).kind,
+                    )
+                    && (emergency + 1 == total_len
+                        || span_atom(tail_atoms, source_atoms, emergency + 1).starts_grapheme)
+                {
+                    emergency += 1
+                }
+                emergency
             }
-            return emergency
+            let probe = index + 1
+            let unsafe_probe: Option<u64> = if probe > chosen && probe < total_len {
+                let next_atom = span_atom(tail_atoms, source_atoms, probe)
+                if next_atom.starts_grapheme
+                    && next_atom.unsafe_to_break
+                    && (last_soft_break is .None || can_soft_break_between(atom, next_atom))
+                {
+                    .Some(probe)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            return GreedyChoice { end: chosen, unsafe_probe }
         }
         let candidate = index + 1
         if candidate == total_len {
@@ -233,13 +306,20 @@ priv fn greedy_next_break_in(
         }
         index += 1
     }
-    if limit_end == total_len { return total_len }
-    if last_soft_break is .Some(chosen) { return chosen }
-    if last_fit_cluster is .Some(chosen) { return chosen }
-    earliest_grapheme_break(tail_atoms, source_atoms, total_len)
+    let end = if limit_end == total_len {
+        total_len
+    } else if last_soft_break is .Some(soft) {
+        soft
+    } else if last_fit_cluster is .Some(cluster) {
+        cluster
+    } else {
+        earliest_grapheme_break(tail_atoms, source_atoms, total_len)
+    }
+    GreedyChoice { end, unsafe_probe: .None }
 }
 
-/// Computes the exclusive atom index ending one greedy line starting at `cursor` (`< segment_end`).
+/// Computes the greedy line-end choice starting at `cursor` (`< segment_end`), with indices
+/// relative to `atoms`.
 @inline
 priv fn greedy_next_break(
     atoms: Vec<Atom>,
@@ -247,10 +327,22 @@ priv fn greedy_next_break(
     cursor: u64,
     segment_end: u64,
     available: i64,
-) -> u64 {
+) -> GreedyChoice {
     let empty_tail: [Atom] = []
     let remaining = atoms.view_of()[cursor..segment_end]
-    cursor + greedy_next_break_in(empty_tail, remaining, styles, segment_end - cursor, available)
+    let choice =
+        greedy_next_break_in(empty_tail, remaining, styles, segment_end - cursor, available)
+    let unsafe_probe: Option<u64> = match choice.unsafe_probe {
+        .Some(probe) => .Some(cursor + probe),
+        .None => .None,
+    }
+    GreedyChoice { end: cursor + choice.end, unsafe_probe }
+}
+
+@inline
+priv fn choice_needs_reshape(atoms: Vec<Atom>, segment_end: u64, choice: GreedyChoice) -> bool {
+    (choice.end < segment_end && atoms[choice.end].unsafe_to_break)
+        || choice.unsafe_probe is .Some
 }
 
 priv fn segment_has_negative_advance(
@@ -280,7 +372,8 @@ priv fn fit_matches_baseline(candidate: SegmentFit, baseline: SegmentFit) -> boo
         && candidate.max_overflow <= baseline.max_overflow
 }
 
-/// Measures greedy line count and overflow against `original_max_width` and `bands` for
+/// Measures greedy line count, overflow against `original_max_width` and `bands`, and whether any
+/// line break or lookahead probe depends on an `UnsafeToBreak` edge for
 /// `segment_start..segment_end`, stopping early once `fit.lines > stop_after`.
 priv fn measure_greedy_segment(
     atoms: Vec<Atom>,
@@ -292,29 +385,40 @@ priv fn measure_greedy_segment(
     bands: [LineBand],
     base_line_index: u64,
     stop_after: u64,
-) -> SegmentFit {
+) -> GreedyMeasure {
     if segment_start >= segment_end {
-        return SegmentFit { lines: 1, overflow_count: 0, max_overflow: 0 }
+        return GreedyMeasure {
+            fit: SegmentFit { lines: 1, overflow_count: 0, max_overflow: 0 },
+            needs_reshape: false,
+        }
     }
     let cursor = segment_start
     let fit = SegmentFit { lines: 0, overflow_count: 0, max_overflow: 0 }
+    let needs_reshape = false
     while cursor < segment_end {
         let band = band_for_line(bands, base_line_index + fit.lines)
         let target_available = band_available_width(target_max_width, band)
-        let next = greedy_next_break(atoms, styles, cursor, segment_end, target_available)
+        let choice = greedy_next_break(atoms, styles, cursor, segment_end, target_available)
+        let next = choice.end
+        if choice_needs_reshape(atoms, segment_end, choice) {
+            needs_reshape = true
+        }
         let visible_width = compute_visible_width(atoms, styles, cursor, next)
         let original_available = band_available_width(original_max_width, band)
         record_line_overflow(mut fit, visible_width, original_available)
         fit.lines += 1
         cursor = next
-        if fit.lines > stop_after { return fit }
+        if fit.lines > stop_after { return GreedyMeasure { fit, needs_reshape } }
     }
-    fit
+    GreedyMeasure { fit, needs_reshape }
 }
 
-/// Binary-searches the smallest target width in `0..=max_width` keeping the exact greedy line count
-/// without worsening overflow against `max_width` and `bands`. Falls back to `max_width` when the
-/// segment contains any negative-advance atom or `max_width <= 0`.
+/// Runs a pure full-range binary search for a narrower qualifying target width in `0..=max_width`
+/// keeping the exact greedy line count without worsening overflow against `max_width` and `bands`,
+/// with no global-minimum guarantee (under varying `LineBand` indents, the combined predicate can
+/// be non-monotone). Falls back to `max_width` when `max_width <= 0` or the segment contains any
+/// negative-advance atom. Sets `needs_reshape` when either the pure `Greedy` baseline or the chosen
+/// target width's pure greedy plan touches an `UnsafeToBreak` edge or lookahead probe.
 priv fn balanced_target_width(
     atoms: Vec<Atom>,
     styles: Vec<ResolvedStyle>,
@@ -323,29 +427,40 @@ priv fn balanced_target_width(
     max_width: i64,
     bands: [LineBand],
     base_line_index: u64,
-) -> i64 {
-    if max_width <= 0 || segment_start >= segment_end { return max_width }
-    if segment_has_negative_advance(atoms, segment_start, segment_end) { return max_width }
+) -> BalancedTarget {
+    if max_width <= 0 || segment_start >= segment_end {
+        return BalancedTarget { width: max_width, needs_reshape: false }
+    }
+    if segment_has_negative_advance(atoms, segment_start, segment_end) {
+        return BalancedTarget { width: max_width, needs_reshape: false }
+    }
     let baseline = measure_greedy_segment(
         atoms, styles, segment_start, segment_end, max_width, max_width,
         bands, base_line_index, std.u64.MAX,
     )
-    if baseline.lines <= 1 { return max_width }
+    if baseline.fit.lines <= 1 {
+        return BalancedTarget { width: max_width, needs_reshape: baseline.needs_reshape }
+    }
     let low: i64 = 0
     let high = max_width
+    let chosen_needs_reshape = baseline.needs_reshape
     while low < high {
         let mid = low + (high - low) / 2
         let candidate = measure_greedy_segment(
             atoms, styles, segment_start, segment_end, mid, max_width,
-            bands, base_line_index, baseline.lines,
+            bands, base_line_index, baseline.fit.lines,
         )
-        if fit_matches_baseline(candidate, baseline) {
+        if fit_matches_baseline(candidate.fit, baseline.fit) {
             high = mid
+            chosen_needs_reshape = candidate.needs_reshape
         } else {
             low = mid + 1
         }
     }
-    low
+    BalancedTarget {
+        width: low,
+        needs_reshape: baseline.needs_reshape || chosen_needs_reshape,
+    }
 }
 
 priv fn plan_breaks_into(
@@ -384,10 +499,14 @@ priv fn plan_breaks_into(
         }
         let target_width = match options.policy {
             .Greedy | .NoWrap => options.max_width.raw(),
-            .Balanced => balanced_target_width(
-                atoms, styles, segment_start, segment_end, options.max_width.raw(),
-                bands, out.len(),
-            ),
+            .Balanced => {
+                let balanced = balanced_target_width(
+                    atoms, styles, segment_start, segment_end, options.max_width.raw(),
+                    bands, out.len(),
+                )
+                if balanced.needs_reshape { needs_reshape = true }
+                balanced.width
+            }
         }
         let cursor = segment_start
         while cursor < segment_end {
@@ -396,16 +515,17 @@ priv fn plan_breaks_into(
                 break
             }
             let line_index = out.len()
-            let next = match options.policy {
-                .NoWrap => segment_end,
+            let choice = match options.policy {
+                .NoWrap => GreedyChoice { end: segment_end, unsafe_probe: .None },
                 .Greedy | .Balanced => {
                     let available =
                         band_available_width(target_width, band_for_line(bands, line_index))
                     greedy_next_break(atoms, styles, cursor, segment_end, available)
                 }
             }
+            let next = choice.end
             let is_segment_end = next == segment_end
-            if !is_segment_end && atoms[next].unsafe_to_break {
+            if choice_needs_reshape(atoms, segment_end, choice) {
                 needs_reshape = true
             }
             let byte_start = atoms[cursor].start
@@ -774,8 +894,10 @@ priv fn break_paragraph_into(
 /// Always overwrites `out.status` (and all other fields of `out`) on reuse. Performs zero heap
 /// allocations when `scratch` and `out` are warm. When a line's visible `width` meets or exceeds
 /// its band's available width, alignment adds zero offset so `line.x == band.indent_start`.
-/// Returns `.NeedsReshape` when an emitted line breaks inside a shaped text run immediately before
-/// a cluster carrying `shape.Glyph.Flag.UnsafeToBreak`; call `layout_into` to reshape and refit.
+/// Returns `.NeedsReshape` whenever an emitted break or a provisional `Greedy`/`Balanced` fit
+/// decision (such as an overflowing-atom lookahead probe or a `Balanced` baseline or chosen target
+/// plan) depends on a `shape.Glyph.Flag.UnsafeToBreak` edge; call `layout_into` to reshape and
+/// refit.
 pub fn break_into(
     shaped: ShapedParagraph,
     options: Layout.Options,
@@ -836,6 +958,7 @@ priv fn copy_atoms_into(
             keep: atom.keep,
             edge: atom.edge,
             unsafe_to_break: atom.unsafe_to_break,
+            unsafe_to_concat: atom.unsafe_to_concat,
             starts_grapheme: atom.starts_grapheme,
         })
     }
@@ -892,12 +1015,35 @@ priv fn sub_run_spec(
     }
 }
 
+@inline
+priv fn can_splice_before(atom: Atom) -> bool {
+    atom.starts_grapheme && !atom.unsafe_to_break && !atom.unsafe_to_concat
+}
+
+priv fn find_splice_index(atoms: Vec<Atom>, from: u64, limit: u64) -> u64 {
+    for index in from..limit {
+        if can_splice_before(atoms[index]) { return index }
+    }
+    limit
+}
+
+@inline
+priv fn charge_reshape_work(mut budget: ReshapeBudget, amount: u64) fails { Error } {
+    if amount > budget.pass_left || amount > budget.total_left {
+        fail .LimitExceeded
+    }
+    budget.pass_left -= amount
+    budget.total_left -= amount
+}
+
 priv fn shape_slice_into_buffer(
     shaped: ShapedParagraph,
     spec: RunSpec,
+    mut budget: ReshapeBudget,
     mut shape_buffer: shape.Buffer,
     mut out: AtomBuffer,
 ) needs { shape.Shaper } fails { Error } {
+    charge_reshape_work(mut budget, (spec.end - spec.start).to_u64())?
     clear_atom_buffer(mut out)
     let glyphs = std.mem.take(mut out.glyphs)
     let atoms = std.mem.take(mut out.atoms)
@@ -917,18 +1063,9 @@ priv fn shape_slice_into_buffer(
 }
 
 @inline
-priv fn remainder_atom(
-    shaped_atoms: Vec<Atom>,
-    tail_atoms: Vec<Atom>,
-    cursor: RemainderCursor,
-    offset: u64,
-) -> Atom {
-    let tail_len = tail_atoms.len() - cursor.tail_cursor
-    if offset < tail_len {
-        tail_atoms[cursor.tail_cursor + offset]
-    } else {
-        shaped_atoms[cursor.source_cursor + (offset - tail_len)]
-    }
+priv fn split_remainder(tail_len: u64, count: u64) -> (u64, u64) {
+    let from_tail = if count < tail_len { count } else { tail_len }
+    (from_tail, count - from_tail)
 }
 
 priv fn push_remainder_width(
@@ -937,16 +1074,15 @@ priv fn push_remainder_width(
     tail_atoms: Vec<Atom>,
     styles: Vec<ResolvedStyle>,
     cursor: RemainderCursor,
+    tail_len: u64,
     count: u64,
 ) {
-    let tail_len = tail_atoms.len() - cursor.tail_cursor
-    let from_tail = if count < tail_len { count } else { tail_len }
+    let (from_tail, from_source) = split_remainder(tail_len, count)
     if from_tail > 0 {
         push_atom_range_width(
             mut width, tail_atoms, styles, cursor.tail_cursor, cursor.tail_cursor + from_tail,
         )
     }
-    let from_source = count - from_tail
     if from_source > 0 {
         push_atom_range_width(
             mut width,
@@ -962,17 +1098,16 @@ priv fn copy_remainder_prefix_into(
     shaped: ShapedParagraph,
     tail: AtomBuffer,
     cursor: RemainderCursor,
+    tail_len: u64,
     count: u64,
     mut out: AtomBuffer,
 ) fails { Error } {
-    let tail_len = tail.atoms.len() - cursor.tail_cursor
-    let from_tail = if count < tail_len { count } else { tail_len }
+    let (from_tail, from_source) = split_remainder(tail_len, count)
     if from_tail > 0 {
         copy_atoms_into(
             tail.glyphs, tail.atoms, cursor.tail_cursor, cursor.tail_cursor + from_tail, mut out,
         )?
     }
-    let from_source = count - from_tail
     if from_source > 0 {
         copy_atoms_into(
             shaped.glyphs,
@@ -988,11 +1123,11 @@ priv fn locate_unsafe_split(
     shaped: ShapedParagraph,
     tail_atoms: Vec<Atom>,
     cursor: RemainderCursor,
+    tail_len: u64,
     piece_start: u64,
     piece_end: u64,
     chosen: u64,
 ) -> UnsafeSplitTarget fails { Error } {
-    let tail_len = tail_atoms.len() - cursor.tail_cursor
     if chosen < tail_len {
         let .Some(piece_index) = cursor.tail_piece else { fail .LimitExceeded }
         return UnsafeSplitTarget {
@@ -1022,8 +1157,60 @@ priv fn locate_unsafe_split(
     }
 }
 
+/// Reshapes the suffix after a committed `UnsafeToBreak` split up to the next safe splice atom (or
+/// the end of the active `tail` / `piece`), reusing `trial_left` after the caller has copied it.
+priv fn update_split_suffix(
+    shaped: ShapedParagraph,
+    piece: ShapedPiece,
+    target: UnsafeSplitTarget,
+    piece_byte_end: u32,
+    piece_atom_limit: u64,
+    chosen: u64,
+    tail_end: u64,
+    tail_len: u64,
+    mut cursor: RemainderCursor,
+    mut budget: ReshapeBudget,
+    mut shape_buffer: shape.Buffer,
+    mut trial_left: AtomBuffer,
+    mut tail: AtomBuffer,
+) needs { shape.Shaper } fails { Error } {
+    if chosen < tail_len {
+        let split_index = cursor.tail_cursor + chosen
+        let splice_index = find_splice_index(tail.atoms, split_index + 1, tail_end)
+        if splice_index == tail_end {
+            let right_spec = sub_run_spec(piece, target.break_byte, cursor.tail_byte_end)?
+            shape_slice_into_buffer(shaped, right_spec, mut budget, mut shape_buffer, mut tail)?
+        } else {
+            let splice_byte_end = tail.atoms[splice_index].start
+            let right_spec = sub_run_spec(piece, target.break_byte, splice_byte_end)?
+            shape_slice_into_buffer(
+                shaped, right_spec, mut budget, mut shape_buffer, mut trial_left,
+            )?
+            charge_reshape_work(mut budget, tail_end - splice_index)?
+            copy_atoms_into(tail.glyphs, tail.atoms, splice_index, tail_end, mut trial_left)?
+            std.mem.swap(mut tail, mut trial_left)
+        }
+        cursor.tail_cursor = 0
+        return
+    }
+    let source_index = cursor.source_cursor + (chosen - tail_len)
+    let splice_index = find_splice_index(shaped.atoms, source_index + 1, piece_atom_limit)
+    let splice_byte_end = if splice_index < piece_atom_limit {
+        shaped.atoms[splice_index].start
+    } else {
+        piece_byte_end
+    }
+    let right_spec = sub_run_spec(piece, target.break_byte, splice_byte_end)?
+    shape_slice_into_buffer(shaped, right_spec, mut budget, mut shape_buffer, mut tail)?
+    cursor.tail_piece = .Some(target.piece_index)
+    cursor.tail_cursor = 0
+    cursor.tail_byte_end = splice_byte_end
+    cursor.source_cursor = splice_index
+}
+
 /// Picks and commits one line from the unsplit remainder, reshaping only the left slice of a
-/// candidate `UnsafeToBreak` edge and reshaping that run's remaining suffix only on commit.
+/// candidate `UnsafeToBreak` edge (including an eligible overflowing-atom lookahead probe) and
+/// reshaping the following suffix only up to the next safe splice boundary on commit.
 priv fn commit_reshaped_line_into(
     shaped: ShapedParagraph,
     segment: HardSegment,
@@ -1032,6 +1219,7 @@ priv fn commit_reshaped_line_into(
     target_available: i64,
     suffix_mode: SuffixMode,
     mut cursor: RemainderCursor,
+    mut budget: ReshapeBudget,
     mut shape_buffer: shape.Buffer,
     mut tail: AtomBuffer,
     mut trial_left: AtomBuffer,
@@ -1040,28 +1228,33 @@ priv fn commit_reshaped_line_into(
     let tail_end = tail.atoms.len()
     let tail_len = tail_end - cursor.tail_cursor
     let total_len = tail_len + (cursor.source_end - cursor.source_cursor)
-    let min_break = earliest_grapheme_break(
-        tail.atoms.view_of()[cursor.tail_cursor..tail_end],
-        shaped.atoms.view_of()[cursor.source_cursor..cursor.source_end],
-        total_len,
-    )
-    let line_byte_start = remainder_atom(shaped.atoms, tail.atoms, cursor, 0).start
-    let limit_end = total_len
-    let retries: u32 = 0
-    while retries <= MAX_RESHAPE_PASSES {
-        let chosen = greedy_next_break_in(
-            tail.atoms.view_of()[cursor.tail_cursor..tail_end],
-            shaped.atoms.view_of()[cursor.source_cursor..cursor.source_end],
-            shaped.styles,
-            limit_end,
-            target_available,
+    let source_atoms = shaped.atoms.view_of()[cursor.source_cursor..cursor.source_end]
+    let (min_break, line_byte_start) = {
+        let tail_atoms = tail.atoms.view_of()[cursor.tail_cursor..tail_end]
+        (
+            earliest_grapheme_break(tail_atoms, source_atoms, total_len),
+            span_atom(tail_atoms, source_atoms, 0).start,
         )
-        let is_segment_end = chosen == total_len
-        let is_unsafe = !is_segment_end
-            && remainder_atom(shaped.atoms, tail.atoms, cursor, chosen).unsafe_to_break
+    }
+    let limit_end = total_len
+    for _ in 0..=MAX_RESHAPE_PASSES.to_u64() {
+        let (chosen, is_segment_end, is_unsafe) = {
+            let tail_atoms = tail.atoms.view_of()[cursor.tail_cursor..tail_end]
+            let choice = greedy_next_break_in(
+                tail_atoms, source_atoms, shaped.styles, limit_end, target_available,
+            )
+            let picked = match choice.unsafe_probe {
+                .Some(probe) => probe,
+                .None => choice.end,
+            }
+            let at_end = picked == total_len
+            let unsafe_edge =
+                !at_end && span_atom(tail_atoms, source_atoms, picked).unsafe_to_break
+            (picked, at_end, unsafe_edge)
+        }
         if !is_unsafe {
             let line_atom_start = out.buffer.atoms.len()
-            copy_remainder_prefix_into(shaped, tail, cursor, chosen, mut out.buffer)?
+            copy_remainder_prefix_into(shaped, tail, cursor, tail_len, chosen, mut out.buffer)?
             let line_atom_end = out.buffer.atoms.len()
             let content_end = if is_segment_end {
                 segment.content_end
@@ -1083,23 +1276,25 @@ priv fn commit_reshaped_line_into(
             } else {
                 cursor.tail_piece = .None
                 cursor.tail_cursor = 0
+                cursor.tail_byte_end = 0
                 clear_atom_buffer(mut tail)
                 cursor.source_cursor += chosen - tail_len
             }
             return if is_segment_end { .SegmentDone } else { .MoreLines }
         }
         let target = locate_unsafe_split(
-            shaped, tail.atoms, cursor, piece_cursor, piece_end, chosen,
+            shaped, tail.atoms, cursor, tail_len, piece_cursor, piece_end, chosen,
         )?
         let piece = shaped.pieces[target.piece_index.to_u64()]
         let .Text { end: piece_byte_end, atom_end: piece_atom_limit, .. } = piece else {
             fail .LimitExceeded
         }
         let left_spec = sub_run_spec(piece, target.run_start, target.break_byte)?
-        shape_slice_into_buffer(shaped, left_spec, mut shape_buffer, mut trial_left)?
+        shape_slice_into_buffer(shaped, left_spec, mut budget, mut shape_buffer, mut trial_left)?
         let width = empty_line_width()
         push_remainder_width(
-            mut width, shaped.atoms, tail.atoms, shaped.styles, cursor, target.prefix_offset,
+            mut width, shaped.atoms, tail.atoms, shaped.styles,
+            cursor, tail_len, target.prefix_offset,
         )
         push_atom_range_width(
             mut width, trial_left.atoms, shaped.styles, 0, trial_left.atoms.len(),
@@ -1107,7 +1302,7 @@ priv fn commit_reshaped_line_into(
         if clamped_visible_width(width) <= target_available || chosen == min_break {
             let line_atom_start = out.buffer.atoms.len()
             copy_remainder_prefix_into(
-                shaped, tail, cursor, target.prefix_offset, mut out.buffer,
+                shaped, tail, cursor, tail_len, target.prefix_offset, mut out.buffer,
             )?
             copy_atoms_into(
                 trial_left.glyphs, trial_left.atoms, 0, trial_left.atoms.len(), mut out.buffer,
@@ -1123,16 +1318,14 @@ priv fn commit_reshaped_line_into(
                 is_hard_break: false,
             })
             if suffix_mode is .Reshape {
-                let right_spec = sub_run_spec(piece, target.break_byte, piece_byte_end)?
-                shape_slice_into_buffer(shaped, right_spec, mut shape_buffer, mut tail)?
-                cursor.tail_piece = .Some(target.piece_index)
-                cursor.tail_cursor = 0
-                cursor.source_cursor = piece_atom_limit.to_u64()
+                update_split_suffix(
+                    shaped, piece, target, piece_byte_end, piece_atom_limit.to_u64(),
+                    chosen, tail_end, tail_len,
+                    mut cursor, mut budget, mut shape_buffer, mut trial_left, mut tail,
+                )?
             }
             return .MoreLines
         }
-        retries += 1
-        if retries > MAX_RESHAPE_PASSES { fail .LimitExceeded }
         limit_end = chosen - 1
     }
     fail .LimitExceeded
@@ -1149,17 +1342,21 @@ priv fn reshape_segment_greedy_into(
     bands: [LineBand],
     base_line_index: u64,
     max_segment_lines: u64,
+    mut budget: ReshapeBudget,
     mut shape_buffer: shape.Buffer,
     mut tail: AtomBuffer,
     mut trial_left: AtomBuffer,
     mut out: SegmentPlan,
 ) -> SegmentOutcome needs { shape.Shaper } fails { Error } {
+    let segment_bytes = (segment.content_end - segment.byte_start).to_u64()
+    budget.pass_left = segment_bytes.saturating_mul(2 * (MAX_RESHAPE_PASSES.to_u64() + 1))
     clear_atom_buffer(mut tail)
     let cursor = RemainderCursor {
         tail_cursor: 0,
         source_cursor: segment.atom_start.to_u64(),
         source_end: segment.atom_end.to_u64(),
         tail_piece: .None,
+        tail_byte_end: 0,
     }
     let piece_cursor = segment.piece_start.to_u64()
     let piece_end = segment.piece_end.to_u64()
@@ -1180,7 +1377,7 @@ priv fn reshape_segment_greedy_into(
             if next_line_count < max_segment_lines { .Reshape } else { .Skip }
         let line_outcome = commit_reshaped_line_into(
             shaped, segment, piece_cursor, piece_end, target_available, suffix_mode,
-            mut cursor, mut shape_buffer, mut tail, mut trial_left, mut out,
+            mut cursor, mut budget, mut shape_buffer, mut tail, mut trial_left, mut out,
         )?
         let emitted = out.spans[out.spans.len() - 1]
         let visible_width = compute_visible_width(
@@ -1229,65 +1426,108 @@ priv fn reshape_segment_balanced_into(
     bands: [LineBand],
     base_line_index: u64,
     remaining_lines: u64,
+    mut budget: ReshapeBudget,
     mut shape_buffer: shape.Buffer,
     mut tail: AtomBuffer,
     mut trial_left: AtomBuffer,
     mut baseline: SegmentPlan,
+    mut best: SegmentPlan,
     mut candidate: SegmentPlan,
     mut committed: SegmentPlan,
-) -> bool needs { shape.Shaper } fails { Error } {
+) -> SegmentOutcome needs { shape.Shaper } fails { Error } {
+    let segment_start = segment.atom_start.to_u64()
+    let segment_end = segment.atom_end.to_u64()
+    if max_width <= 0 || segment_has_negative_advance(shaped.atoms, segment_start, segment_end) {
+        return reshape_segment_greedy_into(
+            shaped, segment, max_width, max_width, bands, base_line_index, remaining_lines,
+            mut budget, mut shape_buffer, mut tail, mut trial_left, mut committed,
+        )?
+    }
+    let pure = balanced_target_width(
+        shaped.atoms, shaped.styles, segment_start, segment_end,
+        max_width, bands, base_line_index,
+    )
+    if !pure.needs_reshape {
+        return reshape_segment_greedy_into(
+            shaped, segment, pure.width, max_width, bands, base_line_index, remaining_lines,
+            mut budget, mut shape_buffer, mut tail, mut trial_left, mut committed,
+        )?
+    }
     clear_segment_plan(mut baseline)
     let baseline_outcome = reshape_segment_greedy_into(
         shaped, segment, max_width, max_width, bands, base_line_index, std.u64.MAX,
-        mut shape_buffer, mut tail, mut trial_left, mut baseline,
+        mut budget, mut shape_buffer, mut tail, mut trial_left, mut baseline,
     )?
     let baseline_fit = baseline_outcome.fit
-    let segment_start = segment.atom_start.to_u64()
-    let segment_end = segment.atom_end.to_u64()
-    let can_balance = max_width > 0
-        && baseline_fit.lines > 1
-        && !segment_has_negative_advance(shaped.atoms, segment_start, segment_end)
+    let pick: BalancedPick = .Baseline
+    let best_fit = baseline_fit
+    if baseline_fit.lines > 1
         && !segment_has_negative_advance(baseline.buffer.atoms, 0, baseline.buffer.atoms.len())
-    if can_balance {
-        let hint = balanced_target_width(
-            shaped.atoms, shaped.styles, segment_start, segment_end,
-            max_width, bands, base_line_index,
-        )
+    {
+        clear_segment_plan(mut best)
         let low: i64 = 0
         let high = max_width
-        for step in 0..MAX_RESHAPE_PASSES.to_u64() {
+        let probe_hint: ProbeHint = if pure.width >= low && pure.width < high {
+            .Hint(pure.width)
+        } else {
+            .Bisect
+        }
+        for _ in 0..MAX_RESHAPE_PASSES.to_u64() {
             if low >= high { break }
-            let mid = if step == 0 && hint >= low && hint < high {
-                hint
-            } else {
-                low + (high - low) / 2
+            let mid = match probe_hint {
+                .Hint(hint) => hint,
+                .BelowHint => high - 1,
+                .Bisect => low + (high - low) / 2,
             }
             clear_segment_plan(mut candidate)
             let trial = reshape_segment_greedy_into(
                 shaped, segment, mid, max_width, bands, base_line_index, baseline_fit.lines,
-                mut shape_buffer, mut tail, mut trial_left, mut candidate,
+                mut budget, mut shape_buffer, mut tail, mut trial_left, mut candidate,
             )?
+            if segment_has_negative_advance(
+                candidate.buffer.atoms, 0, candidate.buffer.atoms.len(),
+            ) {
+                pick = .Baseline
+                break
+            }
             if !trial.dropped && fit_matches_baseline(trial.fit, baseline_fit) {
-                std.mem.swap(mut baseline, mut candidate)
+                std.mem.swap(mut best, mut candidate)
+                pick = .Best
+                best_fit = trial.fit
                 high = mid
+                probe_hint = if probe_hint is .Hint { .BelowHint } else { .Bisect }
             } else {
                 low = mid + 1
+                probe_hint = .Bisect
             }
         }
     }
-    let total_lines = baseline.spans.len()
-    let keep_lines = if total_lines < remaining_lines { total_lines } else { remaining_lines }
-    append_segment_plan_into(baseline, keep_lines, mut committed)?
-    total_lines > remaining_lines
+    let (total_lines, chosen_fit) = match pick {
+        .Baseline => {
+            let total = baseline.spans.len()
+            let keep = if total < remaining_lines { total } else { remaining_lines }
+            append_segment_plan_into(baseline, keep, mut committed)?
+            (total, baseline_fit)
+        }
+        .Best => {
+            let total = best.spans.len()
+            let keep = if total < remaining_lines { total } else { remaining_lines }
+            append_segment_plan_into(best, keep, mut committed)?
+            (total, best_fit)
+        }
+    }
+    SegmentOutcome { fit: chosen_fit, dropped: total_lines > remaining_lines }
 }
 
 priv fn run_exact_reshape(
     shaped: ShapedParagraph,
     options: Layout.Options,
+    wrap_policy: WrapPolicy,
     bands: [LineBand],
     mut shape_buffer: shape.Buffer,
     mut committed: SegmentPlan,
     mut baseline: SegmentPlan,
+    mut best: SegmentPlan,
     mut candidate: SegmentPlan,
     mut tail: AtomBuffer,
     mut trial_left: AtomBuffer,
@@ -1299,6 +1539,10 @@ priv fn run_exact_reshape(
         .None => std.u64.MAX,
     }
     let max_width = options.max_width.raw()
+    let budget = ReshapeBudget {
+        pass_left: 0,
+        total_left: MAX_TEXT_BYTES.to_u64() * MAX_RESHAPE_PASSES.to_u64(),
+    }
     let dropped_lines = for segment in shaped.segments {
         let base_line_index = committed.spans.len()
         if base_line_index >= line_limit { break true }
@@ -1318,39 +1562,19 @@ priv fn run_exact_reshape(
             continue
         }
         let remaining_lines = line_limit - base_line_index
-        let segment_dropped = match options.policy {
-            .Greedy => {
-                let outcome = reshape_segment_greedy_into(
-                    shaped, segment, max_width, max_width, bands,
-                    base_line_index, remaining_lines,
-                    mut shape_buffer, mut tail, mut trial_left, mut committed,
-                )?
-                outcome.dropped
-            }
+        let outcome = match wrap_policy {
+            .Greedy => reshape_segment_greedy_into(
+                shaped, segment, max_width, max_width, bands,
+                base_line_index, remaining_lines,
+                mut budget, mut shape_buffer, mut tail, mut trial_left, mut committed,
+            )?,
             .Balanced => reshape_segment_balanced_into(
                 shaped, segment, max_width, bands, base_line_index, remaining_lines,
-                mut shape_buffer, mut tail, mut trial_left,
-                mut baseline, mut candidate, mut committed,
+                mut budget, mut shape_buffer, mut tail, mut trial_left,
+                mut baseline, mut best, mut candidate, mut committed,
             )?,
-            .NoWrap => {
-                let atom_start = committed.buffer.atoms.len().to_u32()
-                copy_atoms_into(
-                    shaped.glyphs, shaped.atoms, segment_start, segment_end, mut committed.buffer,
-                )?
-                let atom_end = committed.buffer.atoms.len().to_u32()
-                committed.spans.push(BreakSpan {
-                    atom_start,
-                    atom_end,
-                    byte_start: segment.byte_start,
-                    byte_end: segment.byte_end,
-                    content_end: segment.content_end,
-                    fallback_style: segment.fallback_style,
-                    is_hard_break: segment.is_hard_break,
-                })
-                false
-            }
         }
-        if segment_dropped { break true }
+        if outcome.dropped { break true }
     } else {
         false
     }
@@ -1388,17 +1612,24 @@ priv fn run_layout_loop(
         mut staged,
     )
     if initial_status is .Complete { return }
+    let wrap_policy: WrapPolicy = match options.policy {
+        .Greedy => .Greedy,
+        .Balanced => .Balanced,
+        .NoWrap => return,
+    }
     let committed = std.mem.replace(mut state.committed, empty_segment_plan())
     let baseline = std.mem.replace(mut state.baseline, empty_segment_plan())
+    let best = std.mem.replace(mut state.best, empty_segment_plan())
     let candidate = std.mem.replace(mut state.candidate, empty_segment_plan())
     let tail = std.mem.replace(mut state.tail, empty_atom_buffer())
     let trial_left = std.mem.replace(mut state.trial_left, empty_atom_buffer())
     let outcome = try run_exact_reshape(
-        shaped, options, bands, mut shape_buffer,
-        mut committed, mut baseline, mut candidate, mut tail, mut trial_left, mut staged,
+        shaped, options, wrap_policy, bands, mut shape_buffer,
+        mut committed, mut baseline, mut best, mut candidate, mut tail, mut trial_left, mut staged,
     )
     state.committed = move committed
     state.baseline = move baseline
+    state.best = move best
     state.candidate = move candidate
     state.tail = move tail
     state.trial_left = move trial_left
@@ -1409,13 +1640,37 @@ priv fn run_layout_loop(
 /// reshaping.
 ///
 /// Runs the pure `break_into` path first and makes zero extra `shape.Shaper` calls when it returns
-/// `.Complete`. Otherwise, only committed `UnsafeToBreak` edges split a run (reshaping the
-/// candidate left slice to test fit and the run suffix only after commit), leaving every unbroken
-/// edge shaped intact. Guarantees `out.status() == .Complete` on return. Fails with
-/// `Error.LimitExceeded` if a single line backs off more than `MAX_RESHAPE_PASSES` times (or if
-/// scaling or counts overflow), or `Error.Shape` if `shape.Shaper` fails. Under `Balanced`, each
-/// segment runs at most `MAX_RESHAPE_PASSES` exact-reshape target-width probes. Every error leaves
-/// `out` completely untouched.
+/// `.Complete`. Otherwise, only committed `UnsafeToBreak` edges split a run, leaving every unbroken
+/// edge shaped intact: each candidate (including a lookahead probe immediately after the first
+/// overflowing atom when it is followed by a grapheme-starting `UnsafeToBreak` edge and does not
+/// override an earlier soft break) reshapes only its left slice to test fit. On commit, the
+/// following suffix is reshaped only up to the next grapheme-starting boundary carrying neither
+/// `UnsafeToBreak` nor `UnsafeToConcat` (or the end of the run).
+///
+/// Safe-splice `shape.Shaper` contract: grapheme boundaries carrying neither `UnsafeToBreak` nor
+/// `UnsafeToConcat` are treated as independent splice points. `shape.Shaper.Pure` satisfies this
+/// via `PairPos` (including flagging the third glyph when `valueFormat2 != 0` skips the second) and
+/// legacy `kern`; custom contextual shapers must mark boundaries whose shaping can change after an
+/// earlier split with `UnsafeToBreak` or `UnsafeToConcat`.
+///
+/// Under `Balanced`, each segment first checks for known fallback (`max_width <= 0` or an original
+/// negative-advance atom) and runs the pure full-range binary search for a hint (no global-minimum
+/// guarantee under varying `LineBand` indents). Segments whose pure baseline and chosen target have
+/// no `UnsafeToBreak` edges or lookahead probes skip reshaping. Remaining segments compute the
+/// exact reshaped `Greedy` baseline and run at most `MAX_RESHAPE_PASSES` exact-reshape probes
+/// (probing the pure hint first, then `hint - 1` when accepted so tight hints exit early), falling
+/// back to the exact `Greedy` baseline if reshaping the baseline or any probed candidate produces a
+/// negative-advance atom. `Greedy` (and `Balanced` on known-fallback or pure-safe segments) skips
+/// suffix reshaping when `max_lines` stops emission; genuinely balanced segments that require
+/// reshaping may reshape beyond `max_lines` to evaluate the whole segment.
+///
+/// Guarantees `out.status() == .Complete` on return. Enforces a checked reshape work budget
+/// (counting shaped bytes plus retained-tail atom copies) of
+/// `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` per greedy reshape pass and
+/// `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` per `layout_into` call. Fails with `Error.LimitExceeded`
+/// if a single line backs off more than `MAX_RESHAPE_PASSES` times, if either work bound is
+/// exceeded, or if scaling or counts overflow; fails with `Error.Shape` if `shape.Shaper` fails.
+/// Every error leaves `out` completely untouched.
 pub fn layout_into(
     shaped: ShapedParagraph,
     options: Layout.Options,
@@ -1637,11 +1892,10 @@ pub fn Layout.selection_rects_into(layout: Layout, anchor: u32, caret: u32, mut 
         let from_byte = if selection_start > line_start { selection_start } else { line_start }
         let to_byte = if selection_end < content_end { selection_end } else { content_end }
         if from_byte < to_byte {
-            let left_x = line_caret_x(layout, line_index, from_byte, .Downstream)
-            let right_x = line_caret_x(layout, line_index, to_byte, .Upstream)
-            let width = if right_x > left_x { right_x.saturating_sub(left_x) } else { 0 }
+            let (min_x, max_x) = line_byte_extent(layout, line_index, from_byte, to_byte, .Content)
+            let width = max_x.saturating_sub(min_x)
             out.push(Rect {
-                x: Unit.from_raw(left_x),
+                x: Unit.from_raw(min_x),
                 y: layout.lines[line_index].y,
                 width: Unit.from_raw(width),
                 height: layout.lines[line_index].height,
@@ -1683,6 +1937,8 @@ pub fn Layout.paint_slices_into(
     let cluster_end = span.cluster_end.to_u64()
     if line_start >= content_end || cluster_start >= cluster_end { return }
     let cursor = line_start
+    let last_min_x: i64 = 0
+    let last_max_x: i64 = 0
     while cursor < content_end {
         let next_cut = content_end
         let active_role: Option<u32> = .None
@@ -1695,21 +1951,22 @@ pub fn Layout.paint_slices_into(
                 next_cut = role_range.start
             }
         }
-        let right_x = paint_boundary_x(layout.clusters, cluster_start, cluster_end, next_cut)
+        let (min_x, max_x) = line_byte_extent(layout, line_index, cursor, next_cut, .Paint)
         if !out.is_empty() && out[out.len() - 1].role == active_role {
             let last = out.len() - 1
-            let start_x = out[last].x.raw()
-            let width = if right_x > start_x { right_x.saturating_sub(start_x) } else { 0 }
+            if min_x < last_min_x { last_min_x = min_x }
+            if max_x > last_max_x { last_max_x = max_x }
             out[last].end = next_cut
-            out[last].width = Unit.from_raw(width)
+            out[last].x = Unit.from_raw(last_min_x)
+            out[last].width = Unit.from_raw(last_max_x.saturating_sub(last_min_x))
         } else {
-            let left_x = paint_boundary_x(layout.clusters, cluster_start, cluster_end, cursor)
-            let width = if right_x > left_x { right_x.saturating_sub(left_x) } else { 0 }
+            last_min_x = min_x
+            last_max_x = max_x
             out.push(PaintSlice {
                 start: cursor,
                 end: next_cut,
-                x: Unit.from_raw(left_x),
-                width: Unit.from_raw(width),
+                x: Unit.from_raw(min_x),
+                width: Unit.from_raw(max_x.saturating_sub(min_x)),
                 role: active_role,
             })
         }
@@ -1851,4 +2108,52 @@ priv fn paint_boundary_x(
     if byte >= last.end { return last.outer_end }
     let index = first_cluster_ending_after(clusters, cluster_start, cluster_end, byte)
     clusters[index].outer_x
+}
+
+@inline
+priv fn include_extent_pair(mut low: i64, mut high: i64, first: i64, second: i64) {
+    let (pair_low, pair_high) = ordered_pair(first, second)
+    if pair_low < low { low = pair_low }
+    if pair_high > high { high = pair_high }
+}
+
+/// Returns the ordered `(min_x, max_x)` horizontal extent covering `from_byte..to_byte` on
+/// `line_index`, expanding across every traversed cluster when negative advances make the line
+/// non-monotone. Callers passing `.Paint` ensure the line has at least one cluster.
+priv fn line_byte_extent(
+    layout: Layout,
+    line_index: u64,
+    from_byte: u32,
+    to_byte: u32,
+    kind: ExtentKind,
+) -> (i64, i64) {
+    let span = layout.line_spans[line_index]
+    let cluster_start = span.cluster_start.to_u64()
+    let cluster_end = span.cluster_end.to_u64()
+    let (left, right) = match kind {
+        .Content => (
+            line_caret_x(layout, line_index, from_byte, .Downstream),
+            line_caret_x(layout, line_index, to_byte, .Upstream),
+        ),
+        .Paint => (
+            paint_boundary_x(layout.clusters, cluster_start, cluster_end, from_byte),
+            paint_boundary_x(layout.clusters, cluster_start, cluster_end, to_byte),
+        ),
+    }
+    let (initial_low, initial_high) = ordered_pair(left, right)
+    if span.is_monotone || cluster_start >= cluster_end {
+        return (initial_low, initial_high)
+    }
+    let low = initial_low
+    let high = initial_high
+    let index = first_cluster_ending_after(layout.clusters, cluster_start, cluster_end, from_byte)
+    while index < cluster_end && layout.clusters[index].end <= to_byte {
+        let cluster = layout.clusters[index]
+        include_extent_pair(mut low, mut high, cluster.x, cluster.x.saturating_add(cluster.advance))
+        if kind is .Paint {
+            include_extent_pair(mut low, mut high, cluster.outer_x, cluster.outer_end)
+        }
+        index += 1
+    }
+    (low, high)
 }

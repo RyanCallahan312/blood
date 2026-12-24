@@ -18,6 +18,10 @@ pub const MAX_SPANS: u32 = 1_048_576
 pub const MAX_INLINE_BOXES: u32 = 65_536
 /// Maximum per-line `UnsafeToBreak` backoff retries in `layout_into` before failing
 /// `Error.LimitExceeded`, and maximum exact-reshape `Balanced` target-width probes per segment.
+///
+/// Also derives `layout_into`'s checked reshape work bounds (counting shaped bytes plus
+/// retained-tail atom copies): `2 * (MAX_RESHAPE_PASSES + 1) * segment_bytes` per greedy reshape
+/// pass and `MAX_TEXT_BYTES * MAX_RESHAPE_PASSES` total per `layout_into` call.
 pub const MAX_RESHAPE_PASSES: u32 = 8
 /// Maximum paragraphs accepted by `Galley.from_text_lines`.
 pub const MAX_PARAGRAPHS: u32 = 1_048_576
@@ -168,10 +172,20 @@ pub fn Range.is_empty(range: Range) -> bool { range.start >= range.end }
 pub enum BreakPolicy {
     /// Fills each line with as much content as fits before breaking.
     Greedy,
-    /// Searches for the smallest target width `<= max_width` that keeps the exact greedy line count
-    /// without increasing overflow count or maximum overflow against the original `max_width` and
-    /// `bands`. Segments containing any negative-advance atom fall back to `Greedy`, and the target
-    /// width is chosen over the whole hard-break segment even when `max_lines` truncates it.
+    /// Performs a bounded binary search for a narrower qualifying target width in `0..=max_width`
+    /// that keeps the exact greedy line count without increasing overflow count or maximum overflow
+    /// against the original `max_width` and `bands`, with no global-minimum guarantee (under
+    /// varying `LineBand` indents, the combined line-count and overflow predicate can be
+    /// non-monotone).
+    ///
+    /// `break_into` (and hint selection) runs a pure full-range binary search; `layout_into` skips
+    /// reshaping for segments whose pure baseline and chosen target have no `UnsafeToBreak` edges
+    /// or lookahead probes, and otherwise runs at most `MAX_RESHAPE_PASSES` exact-reshape probes
+    /// (trying the pure hint first, then `hint - 1` when accepted so tight hints exit early). Falls
+    /// back to exact `Greedy` when `max_width <= 0`, when the original segment has a
+    /// negative-advance atom, or when exact reshaping of the baseline or a probed candidate
+    /// produces a negative-advance atom. Otherwise the target width is chosen over the whole
+    /// hard-break segment even when `max_lines` truncates it.
     Balanced,
     /// Breaks only at explicit hard breaks; lines may exceed `max_width`.
     NoWrap,
@@ -224,10 +238,14 @@ pub enum Cursor.Affinity {
     Downstream,
 }
 
-/// Whether a `Layout` has resolved all `shape.Glyph.Flag.UnsafeToBreak` line breaks.
+/// Whether a `Layout` has resolved all `shape.Glyph.Flag.UnsafeToBreak` dependencies.
 @derive(Copy, Eq, Hash, Show)
 pub enum Layout.Status {
+    /// No emitted break or provisional fit decision depends on an unresolved `UnsafeToBreak` edge.
     Complete,
+    /// An emitted line break or a provisional `Greedy`/`Balanced` fit decision (such as an
+    /// overflowing-atom lookahead probe or a `Balanced` baseline or chosen target plan) depends on
+    /// an `UnsafeToBreak` edge; call `layout_into` to reshape and refit.
     NeedsReshape,
 }
 
@@ -453,7 +471,8 @@ pub enum Error {
     UnknownParagraph(ParagraphId),
     /// `Galley.set_layout` received a `Layout` whose status is `.NeedsReshape`.
     IncompleteLayout,
-    /// A `MAX_*` cap, `i64` coordinate/height bound, or `MAX_RESHAPE_PASSES` was exceeded.
+    /// A `MAX_*` cap, `i64` coordinate/height bound, `MAX_RESHAPE_PASSES`, or reshape work budget
+    /// was exceeded.
     LimitExceeded,
     /// Error propagated from `shape.Shaper`.
     Shape(shape.Error),
@@ -537,6 +556,7 @@ priv struct Atom {
     priv keep: Keep,
     priv edge: SpanEdge,
     priv unsafe_to_break: bool,
+    priv unsafe_to_concat: bool,
     priv starts_grapheme: bool,
 }
 
@@ -634,6 +654,7 @@ priv struct SegmentPlan {
 priv struct ReshapeState {
     priv committed: SegmentPlan,
     priv baseline: SegmentPlan,
+    priv best: SegmentPlan,
     priv candidate: SegmentPlan,
     priv tail: AtomBuffer,
     priv trial_left: AtomBuffer,
@@ -736,7 +757,7 @@ pub fn Layout.clear(mut layout: Layout) {
     layout.dropped_lines = false
 }
 
-/// Returns whether all `UnsafeToBreak` line breaks are resolved.
+/// Returns whether all `UnsafeToBreak` dependencies are resolved.
 @inline
 pub fn Layout.status(layout: Layout) -> Layout.Status { layout.status }
 
@@ -837,6 +858,7 @@ priv fn empty_reshape_state() -> ReshapeState {
     ReshapeState {
         committed: empty_segment_plan(),
         baseline: empty_segment_plan(),
+        best: empty_segment_plan(),
         candidate: empty_segment_plan(),
         tail: empty_atom_buffer(),
         trial_left: empty_atom_buffer(),
@@ -846,6 +868,7 @@ priv fn empty_reshape_state() -> ReshapeState {
 priv fn clear_reshape_state(mut state: ReshapeState) {
     clear_segment_plan(mut state.committed)
     clear_segment_plan(mut state.baseline)
+    clear_segment_plan(mut state.best)
     clear_segment_plan(mut state.candidate)
     clear_atom_buffer(mut state.tail)
     clear_atom_buffer(mut state.trial_left)
@@ -1382,6 +1405,7 @@ priv fn shape_run_slice_into(
             keep: spec.keep,
             edge: spec.edge,
             unsafe_to_break: false,
+            unsafe_to_concat: false,
             starts_grapheme: grapheme_boundary == run_start,
         })
         return
@@ -1412,10 +1436,12 @@ priv fn shape_run_slice_into(
         let is_zero_width = kind is .ZeroWidthSpace
         let out_glyph_start = out_glyphs.len().to_u32()
         let advance: i64 = 0
-        let has_unsafe = false
+        let has_unsafe_to_break = false
+        let has_unsafe_to_concat = false
         for item_index in group_start..glyph_index {
             let glyph = shape_buffer.glyphs[item_index]
-            if glyph.flags.contains(.UnsafeToBreak) { has_unsafe = true }
+            if glyph.flags.contains(.UnsafeToBreak) { has_unsafe_to_break = true }
+            if glyph.flags.contains(.UnsafeToConcat) { has_unsafe_to_concat = true }
             let scaled_advance = if is_zero_width {
                 0
             } else {
@@ -1455,7 +1481,8 @@ priv fn shape_run_slice_into(
             kind,
             keep: spec.keep,
             edge: .Interior,
-            unsafe_to_break: cluster_start > run_start && has_unsafe,
+            unsafe_to_break: cluster_start > run_start && has_unsafe_to_break,
+            unsafe_to_concat: cluster_start > run_start && has_unsafe_to_concat,
             starts_grapheme,
         })
         cluster_start = next_cluster_start
@@ -1525,6 +1552,7 @@ priv fn shape_pieces_into(
                         keep,
                         edge,
                         unsafe_to_break: false,
+                        unsafe_to_concat: false,
                         starts_grapheme: grapheme_cursor == box_at,
                     })
                     pieces[piece_index] = .Box {

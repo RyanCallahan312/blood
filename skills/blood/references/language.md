@@ -258,7 +258,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
@@ -384,7 +384,7 @@ remain non-overloadable built-ins, and there is no `as` cast: write `x.to_u64()`
 `is` tests a pattern (variant, literal/const, nested, alternative `|`, or `..` rest patterns; use
 `==` for plain value equality) and binds its payload for the true branch:
 `if d is Door.Open { d.since } else { 0 }`, `if x is .Some(v) { v } else { 0 }`, and
-`k is .Left | .Down`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
+`if k is .A(v) | .B(v) { v } else { 0 }`. `is` binds tighter than `??`, so write `(a ?? .None) is .Some(_)`. Four
 caveats:
 - `if x is .Some(v) && cond` binds `v` in `cond` and the true branch, so keep `is` on the left of `&&`.
 - Negated `||` patterns that try to bind a payload are rejected.

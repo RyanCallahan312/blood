@@ -1520,13 +1520,34 @@ priv fn own_reg_leaf_liveness(f: compiler.BirFunction, cfg: BirCfg, pl: OwnPlace
 
 // --- Interned `LoanArena` bitsets + sparse per-block entry sets ---
 
-/// One interned loan. `referent` marks a parameter's entry loan: it stands for whatever the
-/// parameter's views point at, which the caller owns, not for the parameter's own cells.
-/// `capture` marks a `MakeStackFn` `ByPlace` capture, which the BIR VM reads lazily at `CallFn`.
-/// `inout_ref` marks a parameter's own entry `referent` loan copied directly from `sloans[place]`
-/// for a `MakeStackFn` `ByPlace(place, Inout)` capture (stripped by `arena_as_call`, never set
-/// for `Read` captures, `Call` results, `ByValue` copies, or projected captures).
-priv struct LoanSpec { lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool, referent: bool = false, capture: bool = false, inout_ref: bool = false }
+/// Lifecycle role of a parameter's entry referent loan (caller-owned target, not the param cell).
+/// `InoutCapture` marks an `Entry` loan copied directly from `sloans[place]` for a `MakeStackFn`
+/// `ByPlace(place, Inout)` capture and is stripped back to `Forwarded` by `arena_as_call`.
+@derive(Copy, std.Eq)
+priv enum ReferentRole {
+    Entry,
+    Forwarded,
+    InoutCapture,
+}
+
+/// Closed 17-state classification of an interned `LoanSpec`:
+/// - `Referent` (3): parameter entry referent loan (`Entry`, `Forwarded`, `InoutCapture`).
+/// - `Capture` (4): `MakeStackFn` `ByPlace` capture (always stack-backed storage, read lazily).
+/// - `StackPlace` (2): `LendPlace` shared borrow of a frame slot's address.
+/// - `Place` (8): ordinary read, `Lend`, slice, or forwarded call-argument borrow.
+@derive(Copy, std.Eq)
+priv enum LoanKind {
+    Referent { role: ReferentRole },
+    Capture { exclusive: bool, forwarded: bool },
+    StackPlace { forwarded: bool },
+    Place { exclusive: bool, storage: bool, forwarded: bool },
+}
+
+/// One interned loan pairing a lender place with its closed `LoanKind`.
+priv struct LoanSpec {
+    priv lender: compiler.BirPlace,
+    priv kind: LoanKind,
+}
 priv struct LoanArena { specs: Vec<LoanSpec>, as_call: Vec<u32>, stack_mask: Vec<u64>, excl_mask: Vec<u64> }
 priv struct LoanTable { w0: buf<u64>, rows: Vec<Vec<u64>>, active: Vec<u32>, active_pos: buf<u32>, has_overflow: bool }
 
@@ -1704,33 +1725,81 @@ priv fn lt_copy_inout_cap_from(mut arena: LoanArena, mut dst_t: LoanTable, src_t
     }
 }
 
-priv fn arena_intern(mut a: LoanArena, lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool) -> u32 {
-    arena_intern_as(mut a, lender, stack, exclusive, call, storage, false, false, false)
+/// Whether `kind` borrows the frame slot's own stack address (`Capture` or `StackPlace`).
+@inline
+priv fn loan_kind_is_stack(kind: LoanKind) -> bool {
+    kind is .Capture { .. } | .StackPlace { .. }
 }
-priv fn arena_intern_as(mut a: LoanArena, lender: compiler.BirPlace, stack: bool, exclusive: bool, call: bool, storage: bool, referent: bool, capture: bool, inout_ref: bool) -> u32 {
-    for i: u64 in 0..a.specs.len() {
-        let s = a.specs[i]
-        if s.stack == stack && s.exclusive == exclusive && s.call == call && s.storage == storage && s.referent == referent && s.capture == capture && s.inout_ref == inout_ref && own_place_eq(s.lender, lender) { return i.to_u32() }
+
+/// Whether `kind` is an exclusive (`mut`) loan.
+@inline
+priv fn loan_kind_is_exclusive(kind: LoanKind) -> bool {
+    kind is .Capture { exclusive: true, .. } | .Place { exclusive: true, .. }
+}
+
+/// Whether `kind` was forwarded through a call or capture (including `InoutCapture`).
+@inline
+priv fn loan_kind_is_call(kind: LoanKind) -> bool {
+    kind is .Referent { role: .Forwarded | .InoutCapture }
+        | .Capture { forwarded: true, .. }
+        | .StackPlace { forwarded: true }
+        | .Place { forwarded: true, .. }
+}
+
+/// Whether `kind` borrows frame storage that cannot escape a returning function.
+@inline
+priv fn loan_kind_is_storage(kind: LoanKind) -> bool {
+    kind is .Capture { .. } | .StackPlace { .. } | .Place { storage: true, .. }
+}
+
+/// Transitions `kind` to its call-forwarded form (stripping `ReferentRole.InoutCapture`).
+@inline
+priv fn loan_kind_as_call(kind: LoanKind) -> LoanKind {
+    match kind {
+        .Referent { .. } => .Referent { role: .Forwarded }
+        .Capture { exclusive, .. } => .Capture { exclusive, forwarded: true }
+        .StackPlace { .. } => .StackPlace { forwarded: true }
+        .Place { exclusive, storage, .. } => .Place { exclusive, storage, forwarded: true }
     }
-    let id = a.specs.len(); let wi = id >> 6; let bit = 1u64 << (id & 63)
-    while a.stack_mask.len() <= wi { a.stack_mask.push(0u64); a.excl_mask.push(0u64) }
-    if stack { a.stack_mask[wi] = a.stack_mask[wi] | bit }
-    if exclusive { a.excl_mask[wi] = a.excl_mask[wi] | bit }
-    a.specs.push(LoanSpec { lender: lender.clone(), stack, exclusive, call, storage, referent, capture, inout_ref })
-    a.as_call.push(if call && !inout_ref { id.to_u32() } else { std.u32.MAX })
+}
+
+/// Interns `(lender, kind)` in `a`, updating `stack_mask`, `excl_mask`, and the `as_call` cache.
+priv fn arena_intern(mut a: LoanArena, lender: compiler.BirPlace, kind: LoanKind) -> u32 {
+    for i in 0..a.specs.len() {
+        let s = a.specs[i]
+        if s.kind == kind && own_place_eq(s.lender, lender) { return i.to_u32() }
+    }
+    let id = a.specs.len()
+    let wi = id >> 6
+    let bit = 1u64 << (id & 63)
+    while a.stack_mask.len() <= wi {
+        a.stack_mask.push(0)
+        a.excl_mask.push(0)
+    }
+    if loan_kind_is_stack(kind) { a.stack_mask[wi] = a.stack_mask[wi] | bit }
+    if loan_kind_is_exclusive(kind) { a.excl_mask[wi] = a.excl_mask[wi] | bit }
+    a.specs.push(LoanSpec { lender: lender.clone(), kind })
+    let cached = if loan_kind_as_call(kind) == kind { id.to_u32() } else { std.u32.MAX }
+    a.as_call.push(cached)
     id.to_u32()
 }
+
+/// Returns (and caches) the call-forwarded intern ID for `sid`.
 priv fn arena_as_call(mut a: LoanArena, sid: u32) -> u32 {
     let cur = a.as_call[sid.to_u64()]
     if cur != std.u32.MAX { return cur }
     let s = a.specs[sid.to_u64()]
-    let cid = arena_intern_as(mut a, s.lender.clone(), s.stack, s.exclusive, true, s.storage, s.referent, s.capture, false)
-    a.as_call[sid.to_u64()] = cid; cid
+    let cid = arena_intern(mut a, s.lender.clone(), loan_kind_as_call(s.kind))
+    a.as_call[sid.to_u64()] = cid
+    cid
 }
+
+/// Promotes a matching `Referent { role: .Entry }` loan on `place` to `InoutCapture`;
+/// every other loan delegates to `arena_as_call`.
 priv fn arena_as_inout_cap(mut a: LoanArena, sid: u32, place: compiler.BirPlace) -> u32 {
     let s = a.specs[sid.to_u64()]
-    if s.referent && !s.call && !s.stack && !s.exclusive && !s.storage && !s.capture && own_place_eq(s.lender, place) {
-        return arena_intern_as(mut a, s.lender.clone(), false, false, true, false, true, false, true)
+    if s.kind is .Referent { role: .Entry } && own_place_eq(s.lender, place) {
+        return arena_intern(mut a, s.lender.clone(), .Referent { role: .InoutCapture })
     }
     arena_as_call(mut a, sid)
 }
@@ -2151,7 +2220,12 @@ priv fn own_call_input_loans(m: compiler.BirModule, f: compiler.BirFunction, own
                     let lt_ty = if filter { own_reg_leaf_ty(lay, f, dst, dlf) } else { rt }
                     let direct = !typed || sr >= f.slots.len() || own_arg_can_lend_memo(m, memo, mut cl, pty, lt_ty, false)
                     if direct && (!typed || sr >= cap0.len() || !cap0[sr]) {
-                        let sid = arena_intern(mut arena, place, false, convention is compiler.ParamConvention.Inout, true, false)
+                        let kind: LoanKind = .Place {
+                            exclusive: convention is .Inout,
+                            storage: false,
+                            forwarded: true,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         lt_set(mut rloans, dlf.to_u32(), sid)
                     }
                     if sloans.active.len() > 0 && (direct || own_ty_borrows(has_handle, lt_ty) || sr >= f.slots.len() || own_arg_can_lend_memo(m, memo, mut cl, pty, lt_ty, true)) {
@@ -2269,7 +2343,11 @@ priv fn own_root_word_matches(arena: LoanArena, target: u64, wi: u64, raw: u64) 
     while mask != 0 {
         let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
         let idx = wi * 64 + tz
-        if arena.specs[idx].referent == arena.specs[target].referent && own_place_eq(arena.specs[idx].lender, arena.specs[target].lender) { return true }
+        let same_ref = (arena.specs[idx].kind is .Referent { .. })
+            == (arena.specs[target].kind is .Referent { .. })
+        if same_ref && own_place_eq(arena.specs[idx].lender, arena.specs[target].lender) {
+            return true
+        }
     }
     false
 }
@@ -2297,8 +2375,14 @@ priv fn own_inout_skip_spec(m: compiler.BirModule, f: compiler.BirFunction, memo
     let sp = arena.specs[sid.to_u64()]
     // Skip only whole-slot self-loans; projected sibling loans (e.g. `h.b` passed into
     // `callee(mut h.a, r)`) must remain tracked so dropping/mutating `h.b` triggers `LenderKilled`.
-    if sp.lender.root == droot && sp.lender.projections.len() == 0 && !sp.referent { return true }
-    typed && sp.capture && sp.lender.root.to_u64() < f.slots.len() && !own_ty_borrows(has_handle, dty) && !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false)
+    if sp.lender.root == droot && sp.lender.projections.len() == 0
+        && !(sp.kind is .Referent { .. })
+    {
+        return true
+    }
+    typed && sp.kind is .Capture { .. } && sp.lender.root.to_u64() < f.slots.len()
+        && !own_ty_borrows(has_handle, dty)
+        && !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false)
 }
 priv fn lt_copy_inout_word(m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, has_handle: Vec<bool>, typed: bool, only_root: bool, root_loans: LoanTable, mut arena: LoanArena, mut sloans: LoanTable, dlf: u32, droot: u32, dty: u32, wi: u64, bits: u64) {
     let mask = bits
@@ -2414,10 +2498,15 @@ priv fn own_check_kill_word(m: compiler.BirModule, f: compiler.BirFunction, aren
     while mask != 0 {
         let tz = mask.trailing_zeros(); mask = mask & (mask - 1)
         let sp = arena.specs[wi * 64 + tz]
-        let self_cap = own_runs_own_capture(m, f, u, h, is_slot)
-            && ((sp.stack && sp.exclusive) || (sp.inout_ref && own_place_eq(sp.lender, u.place)))
-        if !(is_slot && sp.lender.root == h && sp.lender.projections.len() == 0) && !(sp.referent && plain)
-            && own_use_kills(m, f, u, sp.lender, sp.capture) && !self_cap { return true }
+        let self_cap_kind = sp.kind is .Capture { exclusive: true, .. }
+            || (sp.kind is .Referent { role: .InoutCapture } && own_place_eq(sp.lender, u.place))
+        let self_cap = own_runs_own_capture(m, f, u, h, is_slot) && self_cap_kind
+        let is_self_slot = is_slot && sp.lender.root == h && sp.lender.projections.len() == 0
+        if !is_self_slot && !(sp.kind is .Referent { .. } && plain)
+            && own_use_kills(m, f, u, sp.lender, sp.kind is .Capture { .. }) && !self_cap
+        {
+            return true
+        }
     }
     false
 }
@@ -2464,9 +2553,11 @@ priv fn own_check_return_word(m: compiler.BirModule, f: compiler.BirFunction, ow
         let sp = arena.specs[wi * 64 + tz]
         // A moved buffer can carry views into caller storage. Its entry loan follows those
         // views; a slice of the buffer itself carries a separate loan on the frame's storage.
-        if sp.referent { continue }
-        if !(sp.call && own_owned_param_lender(f, sp.lender))
-            && ((sp.storage && own_frame_lender(m, f, own, sp.lender)) || own_lender_freed_at_return(m, f, own, mut om, sp.lender)) {
+        if sp.kind is .Referent { .. } { continue }
+        if !(loan_kind_is_call(sp.kind) && own_owned_param_lender(f, sp.lender))
+            && ((loan_kind_is_storage(sp.kind) && own_frame_lender(m, f, own, sp.lender))
+                || own_lender_freed_at_return(m, f, own, mut om, sp.lender))
+        {
             fail own_fail(f, bi, ni, OwnRule.BorrowedReturn)
         }
     }
@@ -2531,7 +2622,9 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
         reached[0] = true; dirty[0] = true
         for si: u64 in 0..ns {
             if own_param_lends(f, tb, si) {
-                let sid = arena_intern_as(mut arena, own_slot_place(si.to_u32()), false, false, false, false, true, false, false)
+                let sid = arena_intern(
+                    mut arena, own_slot_place(si.to_u32()), .Referent { role: .Entry },
+                )
                 let (slo, shi) = own_slot_range(lay, si.to_u32())
                 let wi = (sid.to_u64() >> 6).to_u32(); let bit = 1u64 << (sid.to_u64() & 63)
                 for lf: u64 in slo..shi {
@@ -2591,7 +2684,10 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                                 // stored in the cell carry over.
                                 let (dlo, dhi) = own_reg_range(lay, dst)
                                 if !own_view_cell(m, f, at) {
-                                    let sid = arena_intern(mut arena, at, false, false, false, false)
+                                    let kind: LoanKind = .Place {
+                                        exclusive: false, storage: false, forwarded: false,
+                                    }
+                                    let sid = arena_intern(mut arena, at, kind)
                                     for dlf: u64 in dlo..dhi { lt_set(mut rloans, dlf.to_u32(), sid) }
                                 }
                                 if sloans.active.len() > 0 {
@@ -2605,12 +2701,17 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                         match access {
                             compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => {
                                 own_slot_bound(f, bi, ii, at.root, ns)?
-                                let sid = arena_intern(mut arena, at, false, !(kind is compiler.BirLoanKind.View), false, false)
+                                let lkind: LoanKind = .Place {
+                                    exclusive: !(kind is .View),
+                                    storage: false,
+                                    forwarded: false,
+                                }
+                                let sid = arena_intern(mut arena, at, lkind)
                                 own_mark(mut marks, loan, sid)
                                 // Overwriting or dropping `at.root` while the loan lives only repoints a view
                                 // (`own_repoints_view`) and clears its `sloans`, so the marker carries the
                                 // lenders that cell holds. A parameter's entry loan on `at.root` itself is one
-                                // of them: only a plain write (`sp.referent && plain`) leaves its referent be.
+                                // of them: only a plain write on `.Referent` leaves its referent.
                                 if sloans.active.len() > 0 {
                                     let (slo, shi, _, _) = own_place_leaves_ty(lay, om.leaf_types, f, at)
                                     for ru: u64 in slo..shi {
@@ -2629,22 +2730,37 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                 match inst_cur.op {
                     compiler.BirOp.BufSlice { dst, place, writable, .. } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, writable, false, own_view_storage(m, f, own, place))
+                        let kind: LoanKind = .Place {
+                            exclusive: writable,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.RtSliceFromParts { dst, place, .. } | compiler.BirOp.RtBindBorrow { dst, place, .. } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, false, false, own_view_storage(m, f, own, place))
+                        let kind: LoanKind = .Place {
+                            exclusive: false,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.LendPlace { dst, place } => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, true, false, false, true)
+                        let sid = arena_intern(mut arena, place, .StackPlace { forwarded: false })
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.BufStrView { dst, place, .. } if own_borrowing_reg(f, own, tb, dst) => {
                         own_slot_bound(f, bi, ii, place.root, ns)?
-                        let sid = arena_intern(mut arena, place, false, false, false, own_view_storage(m, f, own, place))
+                        let kind: LoanKind = .Place {
+                            exclusive: false,
+                            storage: own_view_storage(m, f, own, place),
+                            forwarded: false,
+                        }
+                        let sid = arena_intern(mut arena, place, kind)
                         own_lt_set_and_copy_place(m, f, lay, om.leaf_types, mut rloans, sloans, dst, place, sid)
                     }
                     compiler.BirOp.StorePlace { place, src }
@@ -2724,7 +2840,10 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                                 own_slot_bound(f, bi, ii, place.root, ns)?
                                 let is_inout = convention is compiler.ParamConvention.Inout
                                 if !(convention is compiler.ParamConvention.Move) {
-                                    let sid = arena_intern_as(mut arena, place, true, is_inout, false, true, false, true, false)
+                                    let kind: LoanKind = .Capture {
+                                        exclusive: is_inout, forwarded: false,
+                                    }
+                                    let sid = arena_intern(mut arena, place, kind)
                                     for dlf: u64 in dlo..dhi { lt_set(mut rloans, dlf.to_u32(), sid) }
                                 }
                                 if sloans.active.len() > 0 {

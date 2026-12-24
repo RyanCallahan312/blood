@@ -223,6 +223,17 @@ pub enum WorkerViolation {
     DetachedService,
 }
 
+/// How a displaced `linear` value can be moved out before an overwriting assignment.
+@derive(Eq, Copy)
+pub enum OverwriteMode {
+    /// Target is fully live and can be moved out directly before assigning.
+    Direct
+    /// Target is fully live but crosses an intact `linear` ancestor, index, or dereference.
+    InPlace
+    /// Target is partially or conditionally moved.
+    Partial
+}
+
 /// Shared `Code.UntypedLiteral` wording between `blood.check` (which emits diagnostics) and
 /// `blood.diag` (which refines resolved spans for single-quoted ASCII character literals
 /// canonicalized to `Literal.Int` and negative-zero literals folded to `high = 0`).
@@ -269,7 +280,7 @@ pub fn diag_fix(d: Diag) -> str {
         Code.InternalError => fix_unless_site(d, "a compiler invariant broke, not your program: report it with this definition (`blood check <symbol>` shows it alone), and leave the line itself alone")
         Code.UnsupportedDefKind => fix_unless_site(d, "that definition kind cannot stand here: use a `fn`, `const`, `type` or `layer` (a `test` is not callable, and `needs` lives on a `fn` or a layer op)")
         Code.UnsupportedType => fix_unless_site(d, "this position cannot take that type: use a scalar, a `struct` or `enum`, `[T]`, `Vec<T>`, `buf` or `str`, or move the value into a `struct` that holds it")
-        Code.UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }`, or a `match` for alternatives (`.A(v) | .B(v)`). A float has no pattern: compare it with `==` or `<`")
+        .UnsupportedPattern => fix_unless_word(d, "this pattern can't be used here. `x is .Some(_)` tests without taking the value. To use the value, write `if x is .Some(v) { .. }` or `if x is .A(v) | .B(v) { .. }` (every alternative must bind the same names). A float has no pattern: compare it with `==` or `<`")
         Code.InvalidIntrinsicSignature => fix_unless_site(d, "an intrinsic must keep its own signature and live in `std`: copy the declared shape exactly, and call it from the `std` definition that owns it")
         Code.TypeMismatch => match fix_word(d, 0) {
             Option.Some { value: w } => w
@@ -289,7 +300,7 @@ pub fn diag_fix(d: Diag) -> str {
         Code.MissingStructField => fix_unless_site(d, "a literal leaves out a field with no default: write `field: value`, spread a value of the same type with `..base`, or default the field in the `struct`")
         Code.ExtraStructField => fix_unless_site(d, "the literal writes a field the type does not declare: delete it, or `show` the type and rename it to a declared field")
         Code.InvalidIndexType => fix_unless_site(d, "an index or slice bound must be an unsigned integer (`u8`, `u16` and `u32` widen to `u64`): convert a signed or non-integer index with `.to_u64()`, or iterate `for i in 0..v.len()`")
-        .InvalidPlace => fix_unless_site(d, "only a local, a `mut` or `move` parameter, and a field (`x.f`) or an element (`v[i]`) of one can be changed in place here. Put a `const` or a call's result in a `let` first, write a slice of a list (`v[a..b]`) element by element, and a tuple part by part: for `(a, b) = (b, a)`, `let (x, y) = (b, a)`, then `a = x` and `b = y`")
+        .InvalidPlace => fix_unless_site(d, "only a local, a `mut` or `move` parameter, and a field (`x.f`) or an element (`v[i]`) of one can be changed in place here. Put a `const` or a call's result in a `let` first, write a slice of a list (`v[a..b]`) element by element, and a tuple part by part: for `(a, b) = (b, a)`, write `std.mem.swap(mut a, mut b)`, or `let (x, y) = (b, a)`, then `a = x` and `b = y`")
         Code.CannotMutateImmutableBorrow => if has_leading_num(d) { "" } else { fix_unless_site(d, "this writes through a read borrow: mark the parameter `mut` (`fn f(mut x: T)`), pass `mut x` at the call, or write a local copy") }
         Code.SealedFieldWrite => sealed_use_fix(d)
         .MoveFromIndex => fix_unless_word(d, "an element, or a part of one, can't be moved out of a list. Copy it (`v[i].clone()`). In a list you can change, `std.mem.replace(mut v[i], other)` takes it and leaves `other` there; a `Vec` also has `v.remove(i)` and `v.swap_remove(i)`, which raise `std.NotFound` if `i` is past the end. `for x in move v` takes every element of a `Vec` you own")

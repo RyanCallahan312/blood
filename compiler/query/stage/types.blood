@@ -208,9 +208,11 @@ priv fn qt_closed_forwarder(d: blood.Def) -> bool {
 
 /// A type with a field default or a function with a parameter default checks each default
 /// (`stage_default`) through the body path; a `@repr(C, union)` checks member plainness
-/// (`agg_union_fields_plain`) through the same path.
+/// (`agg_union_fields_plain`) and a `@repr(C, nopad)` struct validates padding through the same path.
 priv fn qt_checks_fields(sig: blood.Sig) -> bool {
-    blood.check.sig_has_field_defaults(sig) || sig.node is blood.SigNode.Struct { repr: blood.StructRepr.Union, .. }
+    blood.check.sig_has_field_defaults(sig) ||
+        sig.node is .Struct { repr: .Union, .. } ||
+        blood.sig_is_nopad_struct(sig)
 }
 
 /// A declaration checks its header and bounds alone: a type, trait or bundle with no fields to
@@ -786,6 +788,7 @@ priv fn qt_types_finish<R: blood_core.Reads + FrontReads>(
             }
         }
         if member.row.to_u64() >= closed.sig_count() { fail blood_core.ReadFault.Inconsistent }
+        check_nopad_declaration(mut ctx, closed, member.row, member.name)?
         // Every check above has passed: a header publishes no graph, so its full core is never built.
         if header {
             qt_header_core(closed.sig_view(member.row.to_u64()).hash)

@@ -768,3 +768,525 @@ test "Windows truncating open handles hidden and system files and keeps safety g
         }
     }
 }
+
+/// Runs `std.sys.Fs.lock` and returns `.None` on success or `.Some(kind)` on failure.
+priv fn win_flock_test_fs_err(
+    fd: std.os.Fd,
+    how: std.os.FlockMode,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, how)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind),
+    }
+}
+
+/// Runs `std.rt.win_flock` and returns `0` on success or the `Errno` code on failure.
+priv fn win_flock_test_raw_err(raw: i32, how: std.os.FlockMode) -> i32 {
+    try {
+        std.rt.win_flock(raw, how)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Returns whether `std.sys.Fs.lock` failed with `IoKind.WouldBlock`.
+priv fn win_flock_test_is_would_block(
+    fd: std.os.Fd,
+    how: std.os.FlockMode,
+) -> bool needs { std.sys.Fs } {
+    win_flock_test_fs_err(fd, how) is .Some(.WouldBlock)
+}
+
+/// Waits up to `timeout_ns` until `pin`'s flock gate reaches `target` (or `BusyWithWaiters` when
+/// `target` is `Busy`).
+priv fn win_flock_test_wait_gate(
+    pin: WinFdPin,
+    target: std.rt.WinFlockGate,
+    timeout_ns: u64,
+) -> bool {
+    let start = std.rt.monotonic_ns()
+    let nap = std.sync.Channel.new<i32>(1)
+    defer std.sync.Channel.release(move nap)
+    loop {
+        let cur = win_fd_flock_gate(pin)
+        let hit = match target {
+            .Idle => cur is .Idle,
+            .Busy => cur is .Busy | .BusyWithWaiters,
+            .BusyWithWaiters => cur is .BusyWithWaiters,
+        }
+        if hit {
+            break true
+        }
+        if std.rt.monotonic_ns().wrapping_sub(start) >= timeout_ns {
+            break false
+        }
+        let _ = nap.recv_timeout(1_000_000)
+    }
+}
+
+test "Windows Fs.lock replaces whole-file lock on one descriptor" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2_win_flock_replace")?
+        defer {
+            let _ = (try std.os.remove_all(dir)).ok()
+        }
+        let path = std.path.join(dir, "lockfile")
+        let a = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move a)
+        let b = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move b)
+        let c = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move c)
+
+        // Same-descriptor upgrade, idempotent re-lock, downgrade, and single unlock.
+        assert win_flock_test_fs_err(a, .Shared) is .None
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_is_would_block(b, .SharedNonBlocking)
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(a, .SharedNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .SharedNonBlocking) is .None
+        assert win_flock_test_is_would_block(c, .ExclusiveNonBlocking)
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_is_would_block(c, .ExclusiveNonBlocking)
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+
+        // Repeated Shared does not stack: one Unlock releases the lock.
+        assert win_flock_test_fs_err(a, .Shared) is .None
+        assert win_flock_test_fs_err(a, .Shared) is .None
+        assert win_flock_test_fs_err(a, .SharedNonBlocking) is .None
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+
+        // Unlock on an unlocked descriptor is idempotent and leaves sibling locks intact.
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_is_would_block(c, .SharedNonBlocking)
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+
+        // Contended Shared -> ExclusiveNonBlocking fails WouldBlock and clears both the kernel
+        // lock and a's cached Shared state (matching Linux flock(2)), with no stacked lock left.
+        assert win_flock_test_fs_err(a, .SharedNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .SharedNonBlocking) is .None
+        assert win_flock_test_is_would_block(a, .ExclusiveNonBlocking)
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_fs_err(c, .ExclusiveNonBlocking) is .None
+        // Must fail WouldBlock rather than hitting a stale cached Shared no-op.
+        assert win_flock_test_is_would_block(a, .SharedNonBlocking)
+        assert win_flock_test_fs_err(c, .Unlock) is .None
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+
+        // Byte-range locks do not alter whole-file tracking, and ranges overlapping the reserved
+        // sentinel byte are rejected with EINVAL without releasing a held whole-file lock.
+        let a_raw = a.borrow().raw_fd()
+        let sentinel = win_flock_sentinel_offset()
+        assert win_flock_test_fs_err(a, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(a, .RangeShared { start: 0, len: 4 }) is .None
+        assert win_flock_test_fs_err(a, .RangeUnlock { start: 0, len: 4 }) is .None
+        assert win_flock_test_fs_err(a, .RangeShared { start: sentinel - 1, len: 1 }) is .None
+        assert win_flock_test_fs_err(a, .RangeUnlock { start: sentinel - 1, len: 1 }) is .None
+        assert win_flock_test_fs_err(a, .RangeShared { start: sentinel + 1, len: 1 }) is .None
+        assert win_flock_test_fs_err(a, .RangeUnlock { start: sentinel + 1, len: 1 }) is .None
+        for (s, n) in [(sentinel, 1u64), (sentinel - 1, 2), (sentinel, 2), (sentinel - 4, 8)] {
+            assert win_flock_test_raw_err(a_raw, .RangeShared { start: s, len: n }) == std.os.EINVAL
+            let ex_r = win_flock_test_raw_err(a_raw, .RangeExclusive { start: s, len: n })
+            assert ex_r == std.os.EINVAL
+            assert win_flock_test_raw_err(a_raw, .RangeUnlock { start: s, len: n }) == std.os.EINVAL
+            let te_r = win_flock_test_raw_err(a_raw, .RangeTestExclusive { start: s, len: n })
+            assert te_r == std.os.EINVAL
+        }
+        assert win_flock_test_is_would_block(b, .SharedNonBlocking)
+        let rt_err = win_flock_test_raw_err(a_raw, .RangeTestExclusive { start: 0, len: 4 })
+        assert rt_err == std.os.ENOSYS
+        assert win_flock_test_raw_err(a_raw, .RangeUnlock { start: 8, len: 4 }) == std.os.EINVAL
+        assert win_flock_test_raw_err(a_raw, .RangeShared { start: 0, len: 0 }) == std.os.EINVAL
+        assert win_flock_test_fs_err(a, .Unlock) is .None
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+
+        // Closing a locked descriptor releases the lock and resets a reopened slot to Unlocked.
+        let x = std.sys.Fs.open(path, .ReadWriteCreate)?
+        assert win_flock_test_fs_err(x, .ExclusiveNonBlocking) is .None
+        std.sys.Fs.close(move x)?
+        let y = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move y)
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_is_would_block(y, .ExclusiveNonBlocking)
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_fs_err(y, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_is_would_block(b, .ExclusiveNonBlocking)
+        assert win_flock_test_fs_err(y, .Unlock) is .None
+
+        // Invalid and non-file descriptors fail EBADF.
+        assert win_flock_test_raw_err(-1, .SharedNonBlocking) == std.os.EBADF
+        let flags = std.os.WIN_FD_FLAG_RDWR | WIN_FD_FLAG_TEST_NOCLOSE
+        let null_fd = win_fd_alloc_flags(.Null, 0, flags)?
+        defer { let _ = (try win_fd_close(null_fd)).ok() }
+        let pipe_fd = win_fd_alloc_flags(.Pipe, 0x4020, flags)?
+        defer { let _ = (try win_fd_close(pipe_fd)).ok() }
+        let dir_fd = win_fd_alloc_flags(.Dir, 0x4010, flags)?
+        defer { let _ = (try win_fd_close(dir_fd)).ok() }
+        let sock_fd = win_fd_alloc_flags(.Socket, 0x4030, flags)?
+        defer { let _ = (try win_fd_close(sock_fd)).ok() }
+        assert win_flock_test_raw_err(null_fd, .SharedNonBlocking) == std.os.EBADF
+        assert win_flock_test_raw_err(pipe_fd, .ExclusiveNonBlocking) == std.os.EBADF
+        assert win_flock_test_raw_err(dir_fd, .Unlock) == std.os.EBADF
+        assert win_flock_test_raw_err(sock_fd, .SharedNonBlocking) == std.os.EBADF
+    }
+}
+
+priv linear struct WinFlockWorkerArgs {
+    priv raw_fd: i32,
+    priv events: std.sync.Sink<i32>,
+    priv release_gate: std.sync.Channel<i32>,
+}
+
+/// Releases the channel endpoints owned by `args` when spawning fails.
+priv fn win_flock_worker_args_drop(move args: WinFlockWorkerArgs) {
+    let WinFlockWorkerArgs { events, release_gate, .. } = move args
+    std.sync.Sink.release(move events)
+    std.sync.Channel.release(move release_gate)
+}
+
+priv linear struct WinFlockProbeArgs {
+    priv raw_fd: i32,
+    priv out: std.sync.Sink<i32>,
+}
+
+/// Releases the sink owned by `args` when spawning fails.
+priv fn win_flock_probe_args_drop(move args: WinFlockProbeArgs) {
+    let WinFlockProbeArgs { out, .. } = move args
+    std.sync.Sink.release(move out)
+}
+
+test "Windows Fs.lock blocking upgrade, re-lock, downgrade, and contended wake" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live } {
+        let dir = std.os.temp_dir("/tmp", "b2_win_flock_block")?
+        defer {
+            let _ = (try std.os.remove_all(dir)).ok()
+        }
+        let path = std.path.join(dir, "lockfile")
+        let a = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move a)
+        let b = std.sys.Fs.open(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move b)
+        let a_raw = a.borrow().raw_fd()
+
+        // 1. Uncontended blocking Shared -> Exclusive -> Exclusive -> Shared -> Unlock on a
+        //    worker thread, verifying both the interim Exclusive hold and the downgraded Shared.
+        let ev1 = std.sync.Channel.new<i32>(4)
+        let ev1_sink = ev1.sink()
+        let g1 = std.sync.Channel.new<i32>(2)
+        let g1_sink = g1.sink()
+        let args1 = WinFlockWorkerArgs {
+            raw_fd: a_raw,
+            events: move ev1_sink,
+            release_gate: move g1,
+        }
+        let t1 = match std.sys.Thread.spawn(move args1, { move owned =>
+            let WinFlockWorkerArgs { raw_fd, events, release_gate } = move owned
+            let r1 = win_flock_test_raw_err(raw_fd, .Shared)
+            let r2 = if r1 == 0 { win_flock_test_raw_err(raw_fd, .Exclusive) } else { r1 }
+            let r3 = if r2 == 0 { win_flock_test_raw_err(raw_fd, .Exclusive) } else { r2 }
+            let _ = events.send(r3)
+            let _ = try { release_gate.recv()? } catch { std.sync.ChannelClosed => 0 }
+            let r4 = if r3 == 0 { win_flock_test_raw_err(raw_fd, .Shared) } else { r3 }
+            let _ = events.send(r4)
+            let _ = try { release_gate.recv()? } catch { std.sync.ChannelClosed => 0 }
+            let r5 = win_flock_test_raw_err(raw_fd, .Unlock)
+            let _ = events.send(r5)
+            std.sync.Channel.release(move release_gate)
+            std.sync.Sink.release(move events)
+            r5
+        }) {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                win_flock_worker_args_drop(move arg)
+                std.sync.Sink.release(move g1_sink)
+                std.sync.Channel.release(move ev1)
+                fail error
+            },
+        }
+        assert ev1.recv_timeout(3_000_000_000) is .Ok(0)
+        assert win_flock_test_is_would_block(b, .SharedNonBlocking)
+        assert g1_sink.send(1) is .Ok
+        assert ev1.recv_timeout(3_000_000_000) is .Ok(0)
+        assert win_flock_test_fs_err(b, .SharedNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert win_flock_test_is_would_block(b, .ExclusiveNonBlocking)
+        assert g1_sink.send(2) is .Ok
+        std.sync.Sink.release(move g1_sink)
+        assert ev1.recv_timeout(3_000_000_000) is .Ok(0)
+        std.sync.Channel.release(move ev1)
+        assert std.sys.Thread.join(move t1) == 0
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+
+        // 2. Contended blocking Shared -> Exclusive: b holds Shared while worker upgrades a.
+        //    Wait deterministically until a's slot gate is Busy, then confirm opening/closing c
+        //    and a timeout-guarded same-fd non-blocking probe proceed without blocking on a.
+        assert win_flock_test_fs_err(a, .SharedNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .SharedNonBlocking) is .None
+        let a_pin = win_fd_pin(a_raw)?
+        defer win_fd_unpin(move a_pin)
+        let ev2 = std.sync.Channel.new<i32>(4)
+        let ev2_sink = ev2.sink()
+        let g2 = std.sync.Channel.new<i32>(1)
+        let g2_sink = g2.sink()
+        let args2 = WinFlockWorkerArgs {
+            raw_fd: a_raw,
+            events: move ev2_sink,
+            release_gate: move g2,
+        }
+        let t2 = match std.sys.Thread.spawn(move args2, { move owned =>
+            let WinFlockWorkerArgs { raw_fd, events, release_gate } = move owned
+            let rc = win_flock_test_raw_err(raw_fd, .Exclusive)
+            let _ = events.send(rc)
+            let _ = try { release_gate.recv()? } catch { std.sync.ChannelClosed => 0 }
+            let urc = win_flock_test_raw_err(raw_fd, .Unlock)
+            let _ = events.send(urc)
+            std.sync.Channel.release(move release_gate)
+            std.sync.Sink.release(move events)
+            urc
+        }) {
+            .Ok(thread) => thread,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                win_flock_worker_args_drop(move arg)
+                std.sync.Sink.release(move g2_sink)
+                std.sync.Channel.release(move ev2)
+                fail error
+            },
+        }
+        assert win_flock_test_wait_gate(a_pin, .Busy, 3_000_000_000)
+        assert !(ev2.recv_timeout(20_000_000) is .Ok)
+        let c_ok = match try std.sys.Fs.open(path, .ReadWriteCreate) {
+            .Ok(c) => {
+                std.sys.Fs.close_quiet(move c)
+                true
+            },
+            .Err => false,
+        }
+        assert c_ok
+        let probe_ch = std.sync.Channel.new<i32>(1)
+        let probe_sink = probe_ch.sink()
+        let pargs = WinFlockProbeArgs { raw_fd: a_raw, out: move probe_sink }
+        let probe_res = std.sys.Thread.spawn(move pargs, { move owned =>
+            let WinFlockProbeArgs { raw_fd, out } = move owned
+            let rc = win_flock_test_raw_err(raw_fd, .ExclusiveNonBlocking)
+            let _ = out.send(rc)
+            std.sync.Sink.release(move out)
+            rc
+        })
+        match move probe_res {
+            .Ok(pt) => {
+                let got = probe_ch.recv_timeout(3_000_000_000)
+                std.sync.Channel.release(move probe_ch)
+                assert got is .Ok(code) && code == std.os.EAGAIN
+                assert std.sys.Thread.join(move pt) == std.os.EAGAIN
+            },
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                win_flock_probe_args_drop(move arg)
+                std.sync.Channel.release(move probe_ch)
+                assert false
+            },
+        }
+        // Unlocking b wakes the worker's blocking upgrade on a.
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+        assert ev2.recv_timeout(3_000_000_000) is .Ok(0)
+        assert win_flock_test_is_would_block(b, .SharedNonBlocking)
+        assert g2_sink.send(1) is .Ok
+        std.sync.Sink.release(move g2_sink)
+        assert ev2.recv_timeout(3_000_000_000) is .Ok(0)
+        std.sync.Channel.release(move ev2)
+        assert std.sys.Thread.join(move t2) == 0
+        assert win_flock_test_fs_err(b, .ExclusiveNonBlocking) is .None
+        assert win_flock_test_fs_err(b, .Unlock) is .None
+    }
+}
+
+test "win_flock_plan and per-slot flock gate cover all transitions and reset on reuse" {
+    let sh_b = WinFlockRequest.Lock { hold: .Shared, policy: .Blocking }
+    let sh_nb = WinFlockRequest.Lock { hold: .Shared, policy: .NonBlocking }
+    let ex_b = WinFlockRequest.Lock { hold: .Exclusive, policy: .Blocking }
+    let ex_nb = WinFlockRequest.Lock { hold: .Exclusive, policy: .NonBlocking }
+    let un = WinFlockRequest.Unlock
+
+    // Unlocked (5 modes)
+    assert win_flock_plan(.Unlocked, sh_b) == .Acquire { hold: .Shared, policy: .Blocking }
+    assert win_flock_plan(.Unlocked, sh_nb) == .Acquire { hold: .Shared, policy: .NonBlocking }
+    assert win_flock_plan(.Unlocked, ex_b) == .Acquire { hold: .Exclusive, policy: .Blocking }
+    assert win_flock_plan(.Unlocked, ex_nb) == .Acquire { hold: .Exclusive, policy: .NonBlocking }
+    assert win_flock_plan(.Unlocked, un) == .Release
+
+    // Shared (5 modes)
+    assert win_flock_plan(.Shared, sh_b) == .Keep
+    assert win_flock_plan(.Shared, sh_nb) == .Keep
+    assert win_flock_plan(.Shared, ex_b) == .Replace { hold: .Exclusive, policy: .Blocking }
+    assert win_flock_plan(.Shared, ex_nb) == .Replace { hold: .Exclusive, policy: .NonBlocking }
+    assert win_flock_plan(.Shared, un) == .Release
+
+    // Exclusive (5 modes)
+    assert win_flock_plan(.Exclusive, sh_b) == .Replace { hold: .Shared, policy: .Blocking }
+    assert win_flock_plan(.Exclusive, sh_nb) == .Replace { hold: .Shared, policy: .NonBlocking }
+    assert win_flock_plan(.Exclusive, ex_b) == .Keep
+    assert win_flock_plan(.Exclusive, ex_nb) == .Keep
+    assert win_flock_plan(.Exclusive, un) == .Release
+
+    // Per-slot gate: TryOnly returns Busy, idle matching want returns AlreadyHeld without
+    // setting Busy, and closing + reallocating the slot resets flock_state to Unlocked.
+    let flags = std.os.WIN_FD_FLAG_RDWR | WIN_FD_FLAG_TEST_NOCLOSE
+    let raw = win_fd_alloc_flags(.File, 0x7001, flags)?
+    let raw_open = true
+    defer {
+        if raw_open {
+            let _ = (try win_fd_close(raw)).ok()
+        }
+    }
+    {
+        let p1 = win_fd_pin(raw)?
+        defer win_fd_unpin(move p1)
+        let p2 = win_fd_pin(raw)?
+        defer win_fd_unpin(move p2)
+        assert win_fd_flock_gate(p1) is .Idle
+        assert win_fd_flock_begin(p1, .Block, .Some(.Exclusive)) == .Entered(.Unlocked)
+        assert win_fd_flock_gate(p1) is .Busy
+        assert win_fd_flock_begin(p2, .TryOnly, .Some(.Shared)) == .Busy
+        win_fd_flock_end(p1, .Exclusive)
+        assert win_fd_flock_gate(p1) is .Idle
+        assert win_fd_flock_begin(p2, .TryOnly, .Some(.Exclusive)) == .AlreadyHeld
+        assert win_fd_flock_gate(p1) is .Idle
+        assert win_fd_flock_begin(p2, .TryOnly, .Some(.Shared)) == .Entered(.Exclusive)
+        win_fd_flock_end(p2, .Shared)
+    }
+    win_fd_close(raw)?
+    raw_open = false
+
+    // Bounded probe in case another slot was pushed onto the free list above `raw`.
+    let held_fds: Vec<i32> = Vec.new()
+    defer {
+        for i in 0..held_fds.len() {
+            let _ = (try win_fd_close(held_fds[i])).ok()
+        }
+    }
+    let found_reused = false
+    for _ in 0..16 {
+        let cand = win_fd_alloc_flags(.File, 0x7002, flags)?
+        held_fds.push(cand)
+        if cand == raw {
+            let pr = win_fd_pin(cand)?
+            defer win_fd_unpin(move pr)
+            assert win_fd_flock_begin(pr, .TryOnly, .Some(.Shared)) == .Entered(.Unlocked)
+            win_fd_flock_end(pr, .Unlocked)
+            found_reused = true
+            break
+        }
+    }
+    assert found_reused
+}
+
+/// Worker step for the multi-waiter gate test: waits on `raw_fd`'s gate, advances the held state
+/// (`Shared -> Exclusive -> Unlocked`), and reports the observed state tag (`1` or `2`).
+priv fn win_flock_gate_waiter_step(raw_fd: i32) -> i32 {
+    let .Ok(pin) = try win_fd_pin(raw_fd) else { return -1 }
+    defer win_fd_unpin(move pin)
+    match win_fd_flock_begin(pin, .Block, .None) {
+        .Entered(.Shared) => {
+            win_fd_flock_end(pin, .Exclusive)
+            1
+        },
+        .Entered(.Exclusive) => {
+            win_fd_flock_end(pin, .Unlocked)
+            2
+        },
+        .Entered(.Unlocked) => {
+            win_fd_flock_end(pin, .Unlocked)
+            -2
+        },
+        .AlreadyHeld | .Busy => -3,
+    }
+}
+
+test "win_fd_flock gate wakes multiple parked waiters in serialized order" {
+    if std.os.target() is .Wasm { return }
+    provide { std.sys.Threads.Live } {
+        let flags = std.os.WIN_FD_FLAG_RDWR | WIN_FD_FLAG_TEST_NOCLOSE
+        let raw = win_fd_alloc_flags(.File, 0x7010, flags)?
+        defer { let _ = (try win_fd_close(raw)).ok() }
+        let owner = win_fd_pin(raw)?
+        defer win_fd_unpin(move owner)
+        assert win_fd_flock_begin(owner, .Block, .Some(.Shared)) == .Entered(.Unlocked)
+
+        let done = std.sync.Channel.new<i32>(2)
+        let s1 = done.sink()
+        let s2 = done.sink()
+        let w1 = match std.sys.Thread.spawn(WinFlockProbeArgs { raw_fd: raw, out: move s1 }, {
+            move owned =>
+            let WinFlockProbeArgs { raw_fd, out } = move owned
+            let tag = win_flock_gate_waiter_step(raw_fd)
+            let _ = out.send(tag)
+            std.sync.Sink.release(move out)
+            tag
+        }) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                win_flock_probe_args_drop(move arg)
+                std.sync.Sink.release(move s2)
+                std.sync.Channel.release(move done)
+                win_fd_flock_end(owner, .Unlocked)
+                fail error
+            },
+        }
+        let w2 = match std.sys.Thread.spawn(WinFlockProbeArgs { raw_fd: raw, out: move s2 }, {
+            move owned =>
+            let WinFlockProbeArgs { raw_fd, out } = move owned
+            let tag = win_flock_gate_waiter_step(raw_fd)
+            let _ = out.send(tag)
+            std.sync.Sink.release(move out)
+            tag
+        }) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, error } = move err
+                win_flock_probe_args_drop(move arg)
+                win_fd_flock_end(owner, .Shared)
+                let _ = done.recv_timeout(3_000_000_000)
+                std.sync.Channel.release(move done)
+                let _ = std.sys.Thread.join(move w1)
+                fail error
+            },
+        }
+        let saw_waiters = win_flock_test_wait_gate(owner, .BusyWithWaiters, 3_000_000_000)
+        let early = done.recv_timeout(20_000_000) is .Ok
+        win_fd_flock_end(owner, .Shared)
+        assert saw_waiters
+        assert !early
+        let r1 = done.recv_timeout(3_000_000_000)
+        let r2 = done.recv_timeout(3_000_000_000)
+        std.sync.Channel.release(move done)
+        assert r1 is .Ok
+        assert r2 is .Ok
+        let t1 = std.sys.Thread.join(move w1)
+        let t2 = std.sys.Thread.join(move w2)
+        assert std.num.min(t1, t2) == 1
+        assert std.num.max(t1, t2) == 2
+        assert win_fd_flock_gate(owner) is .Idle
+    }
+}

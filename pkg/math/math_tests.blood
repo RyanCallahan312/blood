@@ -1357,13 +1357,13 @@ test "Vec2, Vec3 and Vec4 lerp matches std.f32.lerp for endpoints, overflow, mon
     assert math.Vec4.new(min32, max32, 1.0e-20, sub1).lerp(math.Vec4.new(max32, min32, 1.0, max32), t0) == math.Vec4.new(min32, max32, 1.0e-20, sub1)
     assert math.Vec2.new(min32, max32).lerp(math.Vec2.new(max32, min32), tn0) == math.Vec2.new(min32, max32)
 
-    // Opposite-sign extreme interpolation in [0, 1] and subnormals (exact f32 rounding of std.f32.lerp)
+    // Opposite-sign extreme interpolation in [0, 1] and subnormals (matches std.f32.lerp without overflow)
     let ext_mid = math.Vec3.new(min32, -2.0e38, -p127).lerp(math.Vec3.new(max32, 2.0e38, p127), th)
     assert ext_mid.x.to_bits() == 0u32 && ext_mid.y.to_bits() == 0u32 && ext_mid.z.to_bits() == 0u32
     let ext_q = math.Vec3.new(min32, -p127, -p126).lerp(math.Vec3.new(max32, p127, p126), tq)
-    assert ext_q.x.to_bits() == 0xfeff_fffeu32 && ext_q.y == -p126 && ext_q.z == -0.5 * p126
+    assert ext_q.x > -p127 && ext_q.x < -p126 && ext_q.x.to_bits() == std.f32.lerp(min32, max32, tq).to_bits() && ext_q.y == -p126 && ext_q.z == -0.5 * p126
     let ext_3q = math.Vec2.new(min32, -p127).lerp(math.Vec2.new(max32, p127), t3q)
-    assert ext_3q.x.to_bits() == 0x7eff_fffeu32 && ext_3q.y == p126
+    assert ext_3q.x > p126 && ext_3q.x < p127 && ext_3q.x.to_bits() == std.f32.lerp(min32, max32, t3q).to_bits() && ext_3q.y == p126
     let near1 = math.Vec2.new(min32, -p127).lerp(math.Vec2.new(max32, p127), std.f32.black_box(one_m_eps))
     assert near1.x.to_bits() == 0x7f7f_fffdu32 && near1.y.to_bits() == 0x7eff_fffeu32
     assert math.Vec2.new(min32, max32).lerp(math.Vec2.new(max32, min32), std.f32.black_box(sub1)) == math.Vec2.new(min32, max32)

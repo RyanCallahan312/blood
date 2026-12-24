@@ -627,8 +627,12 @@ priv fn print_enum_in(mut out: str, m: BirModule, mut memo: EmitMemo, pool: Prin
                 emit_ir2(mut out, pf, "  %pepay_~n = getelementptr inbounds i8, ptr ~1, i64 ~0~r", c, "$voff", ptr)
             }
             let cell = is_cell(e, m, vi)
+            let vrepr = variant_layout_repr(m, e, vi)
             for j in 0..vd.fields.len() {
                 if j > 0 { emit_ir1(mut out, pf, "  %pec_~0 = call i32 (ptr, ...) @printf(ptr nonnull @.str_comma)~r", 0, "${take_id(mut next)}") }
+                if compact_c_words(m, memo.abi, vrepr, vd.fields[j].ty) is .Some {
+                    fail BodyGap { reason: "cannot print compact C pointer fields on wasm32" }
+                }
                 let fsym = pool_sym(pool, "${vd.fields[j].name}: ")?
                 let fc = take_id(mut next)
                 emit_ir1(mut out, pf, "  %pel_~n = call i32 (ptr, ...) @printf(ptr nonnull ~0)~r", fc, fsym)

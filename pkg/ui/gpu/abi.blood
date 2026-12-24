@@ -1091,6 +1091,19 @@ priv fn size_pt_to_milli(size_pt: f32) -> u16 {
     }
 }
 
+/// Internal to `pkg/ui`: vertically centers a single-line field's run rect inside `tr` and
+/// clamps its height to `2.0 * min(size_pt, decoded_pt)` so backends stay strictly below
+/// `RUN_WRAP_HEIGHT_RATIO` after `size_milli` 1/16 pt rounding without `RUN_TRIM_CAP`.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn single_line_field_text_band(tr: ui.Rect, size_pt: f32) -> ui.Rect {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) || !std.f32.is_finite(tr.h) { return tr }
+    let decoded_pt = size_pt_to_milli(size_pt).to_f32() / 16.0
+    let max_h = std.num.min<f32>(size_pt, decoded_pt) * 2.0
+    if !(max_h > 0.0) || tr.h <= max_h { return tr }
+    ui.Rect { y: tr.y + (tr.h - max_h) * 0.5, h: max_h, ..tr }
+}
+
 @budget(max_heap_allocs: 0)
 pub fn text_run(rect: ui.Rect, clip: ui.Rect, byte_off: u32, byte_len: u32, size_pt: f32, face: u8, align: u8, r: u8, g: u8, b: u8, a: u8) -> ui.engine.TextRun {
     ui.engine.TextRun { rect: rect4(rect), clip: rect4(clip), byte_off, byte_len, size_milli: size_pt_to_milli(size_pt), face, align, rgba: [r, g, b, a], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0 }

@@ -46,9 +46,13 @@ pub struct ColumnReader {
     priv page: Vec<u8> = [],
     /// Holds a page while its selected rows are copied out.
     priv pending: Column,
+    /// Page positions from `use_offset_index`, or empty.
+    priv pages: Vec<PageLocation> = [],
+    priv next_page: u64 = 0,
 }
 
-/// Start reading leaf `column` of a row group. `file_len` bounds the offsets in the footer.
+/// Start reading leaf `column` of a row group. `file_len` bounds the offsets in the footer. When the
+/// chunk has a `file_path`, the length and the bytes given to `read_page` are those of that file.
 pub fn ColumnReader.new(
     meta: FileMetaData,
     row_group: u64,
@@ -106,6 +110,43 @@ priv fn omits_dictionary_header(created_by: Option<str>) -> bool {
     numbers[0] < 1 || (numbers[0] == 1 && (numbers[1] < 2 || (numbers[1] == 2 && numbers[2] < 9)))
 }
 
+/// Use an offset index to jump past pages without selected rows, so that their bytes are never needed.
+/// Call it before the first `read_page`.
+pub fn ColumnReader.use_offset_index(mut r: ColumnReader, index: OffsetIndex) fails { Error } {
+    let previous: u64 = r.pos
+    for i in 0..index.page_locations.len() {
+        let p = index.page_locations[i]
+        let at: u64 = p.offset.to_u64()
+        if at < previous || at >= r.end || p.compressed_page_size.to_u64() > r.end - at { fail .InvalidIndex }
+        if (i == 0 && p.first_row_index != 0) || p.first_row_index.to_u64() >= r.num_rows { fail .InvalidIndex }
+        previous = at
+    }
+    r.pages = index.page_locations.clone()
+}
+
+/// Move to the next page with selected rows. Returns false when there is none.
+priv fn ColumnReader.seek_page(mut r: ColumnReader) -> bool {
+    let k: u64 = r.next_page
+    while k < r.pages.len() {
+        let start: u64 = r.pages[k].first_row_index.to_u64()
+        let end: u64 = if k + 1 < r.pages.len() { r.pages[k + 1].first_row_index.to_u64() } else { r.num_rows }
+        let wanted: bool = match r.options.rows {
+            .Some(rows) => ranges_overlap(rows, start, end),
+            .None => true,
+        }
+        if wanted { break }
+        k += 1
+    }
+    r.next_page = k
+    if k == r.pages.len() { return false }
+    let first: u64 = r.pages[0].offset.to_u64()
+    // The dictionary comes before the first data page and has to be read.
+    if r.pos < first && !r.has_dictionary { return true }
+    r.pos = r.pages[k].offset.to_u64()
+    r.rows_done = r.pages[k].first_row_index.to_u64()
+    true
+}
+
 /// Process the next page, appending its rows to `out`. `window` holds the file bytes from offset
 /// `window_start` on. After an error, the contents of `out` are unspecified.
 pub fn ColumnReader.read_page(
@@ -114,14 +155,17 @@ pub fn ColumnReader.read_page(
     window_start: u64,
     mut out: Column,
 ) -> ReadStep fails { Error } {
-    if r.slots_left == 0 {
+    let indexed: bool = !r.pages.is_empty()
+    if indexed {
+        if !r.seek_page() { return .Done }
+    } else if r.slots_left == 0 {
         if r.rows_done != r.num_rows { fail .InvalidPage }
         return .Done
     }
     if r.pos >= r.end { fail .Truncated }
     let window_end: u64 = window_start + window.len()
     if r.pos < window_start || r.pos >= window_end {
-        return .NeedBytes { at: r.pos, len: std.num.min(r.end - r.pos, 65536) }
+        return .NeedBytes { at: r.pos, len: r.next_length() }
     }
     let visible: [u8] = window[0..std.num.min(window_end, r.end) - window_start]
     let offset: u64 = r.pos - window_start
@@ -149,9 +193,29 @@ pub fn ColumnReader.read_page(
             r.check_crc(hdr, body)?
             r.load_dictionary(hdr, body)?
         },
-        .DataPage | .DataPageV2 => r.data_page(hdr, body, mut out)?,
+        .DataPage | .DataPageV2 => {
+            r.data_page(hdr, body, mut out)?
+            if indexed {
+                r.next_page += 1
+                let end: u64 = if r.next_page < r.pages.len() { r.pages[r.next_page].first_row_index.to_u64() } else { r.num_rows }
+                if r.rows_done != end { fail .InvalidIndex }
+            }
+        },
     }
     .Page
+}
+
+/// Bytes to ask for at the start of a page. An offset index gives the exact size.
+priv fn ColumnReader.next_length(r: ColumnReader) -> u64 {
+    let left: u64 = r.end - r.pos
+    if !r.pages.is_empty() {
+        let first: u64 = r.pages[0].offset.to_u64()
+        if r.pos < first { return first - r.pos }
+        if r.next_page < r.pages.len() {
+            return std.num.clamp(r.pages[r.next_page].compressed_page_size.to_u64(), 1, left)
+        }
+    }
+    std.num.min(left, 65536)
 }
 
 priv fn ColumnReader.check_crc(r: ColumnReader, hdr: PageHeader, body: [u8]) fails { Error } {
@@ -210,7 +274,7 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, body: [u8],
     if slots == 0 { return }
     if whole {
         let rows: u64 = decode_data_page(
-            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0,
+            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
             r.dictionary, r.has_dictionary, mut r.scratch, mut r.page, mut out,
         )?
         out.num_rows += rows
@@ -218,7 +282,7 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, body: [u8],
     } else {
         r.pending.clear()
         let rows: u64 = decode_data_page(
-            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0,
+            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
             r.dictionary, r.has_dictionary, mut r.scratch, mut r.page, mut r.pending,
         )?
         // A V1 page can start in the middle of a row.
@@ -376,6 +440,53 @@ pub fn read_metadata(file: [u8], limits: Limits) -> FileMetaData fails { Error }
     decode_file_metadata(file[n - 8 - len..n - 8], false)?
 }
 
+/// Values of a column chunk's dictionary page, or `.None` unless every data page uses the dictionary.
+/// `window` holds the file bytes from offset `window_start` on, and needs only the dictionary page.
+pub fn read_dictionary(
+    window: [u8],
+    window_start: u64,
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    limits: Limits,
+) -> Option<Values> fails { Error } {
+    let r = ColumnReader.new(meta, row_group, column, file_len, ReadOptions { limits })?
+    let .Some(m) = meta.row_groups[row_group].columns[column].meta_data else { return .None }
+    if !is_dictionary_only(m) { return .None }
+    let unused = Column.for_leaf(meta.leaves[column])
+    match r.read_page(window, window_start, mut unused)? {
+        .Page => {},
+        .NeedBytes { .. } | .Done => fail .Truncated,
+    }
+    if !r.has_dictionary { return .None }
+    .Some(move r.dictionary)
+}
+
+/// Whether the metadata proves that every data page of a chunk uses its dictionary.
+priv fn is_dictionary_only(m: ColumnMetaData) -> bool {
+    let coded: bool = false
+    for e in m.encoding_stats {
+        if e.page_type == .DictionaryPage || e.count == 0 { continue }
+        if e.encoding != .RleDictionary && e.encoding != .PlainDictionary { return false }
+        coded = true
+    }
+    if !m.encoding_stats.is_empty() { return coded }
+    // Without page counts, PLAIN is ambiguous: newer writers list it for the dictionary page too.
+    for e in m.encodings {
+        if e == .PlainDictionary { coded = true } else if e != .Rle && e != .BitPacked { return false }
+    }
+    coded
+}
+
+/// Refuse to read a chunk from the wrong file.
+priv fn require_local_chunk(meta: FileMetaData, row_group: u64, column: u64) fails { Error } {
+    if row_group >= meta.row_groups.len() || column >= meta.leaves.len() { return }
+    if meta.row_groups[row_group].columns[column].file_path is .Some(path) {
+        fail .ExternalChunk { path: path.clone() }
+    }
+}
+
 /// Read a leaf column of one row group from a file held in memory.
 pub fn read_column(
     file: [u8],
@@ -384,6 +495,7 @@ pub fn read_column(
     column: u64,
     move options: ReadOptions,
 ) -> Column fails { Error } {
+    require_local_chunk(meta, row_group, column)?
     let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
     let out = Column.for_leaf(meta.leaves[column])
     loop {

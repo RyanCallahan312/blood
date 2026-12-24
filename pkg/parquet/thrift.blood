@@ -71,6 +71,8 @@ pub enum Error {
     CrcMismatch,
     /// A column index, offset index or bloom filter is malformed.
     InvalidIndex,
+    /// The column chunk is in another file, whose path is relative to this one.
+    ExternalChunk { path: str },
     InvalidSchema { msg: str },
     /// The caller passed data that can't be written with this schema or these options.
     InvalidArgument { msg: str },

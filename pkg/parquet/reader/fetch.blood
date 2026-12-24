@@ -1,0 +1,347 @@
+/// Reading through a callback that returns file bytes, so that only the parts in use are in memory.
+///
+/// `fetch(at, len)` returns the `len` bytes at file offset `at`. Asking for bytes past the end of the
+/// file can't happen: every request stays below `file_len`.
+namespace parquet
+
+/// File bytes that a column reader is working on.
+priv struct Window {
+    priv start: u64 = 0,
+    priv bytes: Vec<u8> = [],
+}
+
+/// Bytes requested at once when reading a column from its start.
+priv const READ_AHEAD: u64 = 1048576
+
+/// Read and parse the footer.
+pub fn fetch_metadata(
+    file_len: u64,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> FileMetaData fails { Error, E } {
+    if file_len < 12 { fail Error.Truncated }
+    let magic = fetch(0, 4)?
+    if magic.len() != 4 || !has_parquet_magic(magic, 0) { fail Error.InvalidMagic }
+    let tail_len: u64 = std.num.min(file_len, 65536)
+    let tail = fetch(file_len - tail_len, tail_len)?
+    if tail.len() != tail_len { fail Error.Truncated }
+    if !has_parquet_magic(tail, tail_len - 4) { fail Error.InvalidMagic }
+    let len: u64 = std.bytes.load_u32_le(tail, tail_len - 8).to_u64()
+    if len == 0 || len > file_len - 12 { fail Error.InvalidFooterLength }
+    if len > limits.max_footer_bytes { fail Error.SizeLimit }
+    if len <= tail_len - 8 { return decode_file_metadata(tail.view_of()[tail_len - 8 - len..tail_len - 8], false)? }
+    let footer = fetch(file_len - 8 - len, len)?
+    if footer.len() != len { fail Error.Truncated }
+    decode_file_metadata(footer, false)?
+}
+
+/// Advance a column by one page, fetching bytes as needed. Returns false at the end.
+priv fn next_page(
+    mut r: ColumnReader,
+    mut w: Window,
+    mut out: Column,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> bool fails { Error, E } {
+    loop {
+        match r.read_page(w.bytes, w.start, mut out)? {
+            .Page => return true,
+            .Done => return false,
+            .NeedBytes { at, len } => {
+                // Without an offset index the following pages are wanted too.
+                let want: u64 = if r.pages.is_empty() { std.num.max(len, std.num.min(READ_AHEAD, r.end - at)) } else { len }
+                w.bytes = fetch(at, want)?
+                if w.bytes.len() != want { fail Error.Truncated }
+                w.start = at
+            },
+        }
+    }
+}
+
+/// Read a leaf column of one row group. With `options.rows`, pass the chunk's offset index to fetch only
+/// the pages that hold those rows.
+pub fn fetch_column(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+    index: Option<OffsetIndex>,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Column fails { Error, E } {
+    let r = ColumnReader.new(meta, row_group, column, file_len, move options)?
+    if index is .Some(ix) { r.use_offset_index(ix)? }
+    let w = Window {}
+    let out = Column.for_leaf(meta.leaves[column])
+    while next_page(mut r, mut w, mut out, fetch)? {}
+    out
+}
+
+/// Position and length of an optional structure, checked against the file.
+priv fn optional_span(at: Option<i64>, len: Option<i32>, file_len: u64) -> Option<(u64, u64)> fails { Error } {
+    let .Some(offset) = at else { return .None }
+    let .Some(size) = len else { return .None }
+    if offset < 0 || size <= 0 || offset.to_u64() > file_len || size.to_u64() > file_len - offset.to_u64() { fail .InvalidIndex }
+    .Some((offset.to_u64(), size.to_u64()))
+}
+
+priv fn chunk_of(meta: FileMetaData, row_group: u64, column: u64) -> [ColumnChunk] from { meta } fails { Error } {
+    if row_group >= meta.row_groups.len() || column >= meta.leaves.len() {
+        fail .InvalidArgument { msg: "no such row group or column" }
+    }
+    meta.row_groups[row_group].columns.view_of()[column..column + 1]
+}
+
+/// Read a column chunk's page bounds, if the file has them.
+pub fn fetch_column_index(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Option<ColumnIndex> fails { Error, E } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(span) = optional_span(c[0].column_index_offset, c[0].column_index_length, file_len)? else { return .None }
+    .Some(ColumnIndex.parse(fetch(span.0, span.1)?)?)
+}
+
+/// Read a column chunk's page positions, if the file has them.
+pub fn fetch_offset_index(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Option<OffsetIndex> fails { Error, E } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(span) = optional_span(c[0].offset_index_offset, c[0].offset_index_length, file_len)? else { return .None }
+    .Some(OffsetIndex.parse(fetch(span.0, span.1)?)?)
+}
+
+/// Read a column chunk's bloom filter, if the file has one.
+pub fn fetch_bloom_filter(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Option<BloomFilter> fails { Error, E } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(m) = c[0].meta_data else { return .None }
+    let .Some(offset) = m.bloom_filter_offset else { return .None }
+    if offset < 0 || offset.to_u64() >= file_len { fail Error.InvalidIndex }
+    let at: u64 = offset.to_u64()
+    if optional_span(.Some(offset), m.bloom_filter_length, file_len)? is .Some(span) {
+        if span.1 > limits.max_bloom_bytes + 64 { fail Error.SizeLimit }
+        return .Some(BloomFilter.parse(fetch(at, span.1)?, limits)?)
+    }
+    // Older files leave out the length, which the header gives.
+    let head = fetch(at, std.num.min(64, file_len - at))?
+    let (size, header) = read_bloom_header(head)?
+    if size > limits.max_bloom_bytes { fail Error.SizeLimit }
+    if size > file_len - at - header { fail Error.Truncated }
+    .Some(BloomFilter.parse(fetch(at, header + size)?, limits)?)
+}
+
+/// Read a chunk's dictionary when it covers every value in the chunk.
+pub fn fetch_dictionary(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Option<Values> fails { Error, E } {
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(m) = c[0].meta_data else { return .None }
+    if !is_dictionary_only(m) { return .None }
+    let (start, len) = column_chunk_span(m, file_len)?
+    // The dictionary ends where the first data page starts.
+    let size: u64 = std.num.min(len, std.num.max(m.data_page_offset, 0).to_u64().saturating_sub(start))
+    if size == 0 { return .None }
+    if size > limits.max_page_bytes + 65536 { fail Error.SizeLimit }
+    read_dictionary(fetch(start, size)?, start, file_len, meta, row_group, column, limits)?
+}
+
+/// Rows of a row group that may satisfy every condition, going by statistics, bloom filters,
+/// dictionaries and page indexes. An empty list means that none can.
+pub fn plan_rows(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    conditions: [Condition],
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Vec<RowRange> fails { Error, E } {
+    if !row_group_may_match(meta, row_group, conditions)? { return [] }
+    let rows: Vec<RowRange> = [RowRange { start: 0, end: meta.row_groups[row_group].num_rows.to_u64() }]
+    for c in conditions {
+        let column: u64 = c.column()
+        // The filter and the dictionary only help with exact values.
+        if c is .Compare { op: .Eq, .. } | .In { .. } {
+            if fetch_bloom_filter(file_len, meta, row_group, column, limits, fetch)? is .Some(f) {
+                if !bloom_may_match(meta, c, f)? { return [] }
+            }
+            if fetch_dictionary(file_len, meta, row_group, column, limits, fetch)? is .Some(d) {
+                if !dictionary_may_match(meta, c, d)? { return [] }
+            }
+        }
+        let .Some(offsets) = fetch_offset_index(file_len, meta, row_group, column, fetch)? else { continue }
+        let .Some(index) = fetch_column_index(file_len, meta, row_group, column, fetch)? else { continue }
+        rows = intersect_rows(rows, pages_may_match(meta, row_group, c, index, offsets)?)
+        if rows.is_empty() { return rows }
+    }
+    rows
+}
+
+/// Rows of a row group that satisfy every condition. It reads only the columns that conditions name, and
+/// of each only the pages that the conditions before it left open.
+pub fn find_rows(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    conditions: [Condition],
+    options: ReadOptions,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Vec<RowRange> fails { Error, E } {
+    let rows = plan_rows(file_len, meta, row_group, conditions, options.limits, fetch)?
+    if options.rows is .Some(asked) { rows = intersect_rows(rows, asked) }
+    for c in conditions {
+        if rows.is_empty() { return rows }
+        let offsets = fetch_offset_index(file_len, meta, row_group, c.column(), fetch)?
+        let narrowed = ReadOptions { limits: options.limits, verify_crc: options.verify_crc, rows: .Some(rows.clone()) }
+        let column = fetch_column(file_len, meta, row_group, c.column(), move narrowed, offsets, fetch)?
+        rows = place_rows(rows, matching_rows(meta, c, column)?)
+    }
+    rows
+}
+
+/// Turn rows counted within `selected` into rows of the row group.
+priv fn place_rows(selected: [RowRange], hits: [RowRange]) -> Vec<RowRange> {
+    let out: Vec<RowRange> = []
+    let before: u64 = 0
+    let h: u64 = 0
+    for s in selected {
+        let count: u64 = s.end - s.start
+        while h < hits.len() && hits[h].start < before + count {
+            let start: u64 = std.num.max(hits[h].start, before)
+            let end: u64 = std.num.min(hits[h].end, before + count)
+            if start < end { out.push(RowRange { start: s.start + start - before, end: s.start + end - before }) }
+            if hits[h].end > before + count { break }
+            h += 1
+        }
+        before += count
+    }
+    out
+}
+
+/// A column part way through a batched read.
+priv struct BatchColumn {
+    priv reader: ColumnReader,
+    priv window: Window = Window {},
+    /// Decoded rows, of which those before `slot` have been returned.
+    priv ready: Column,
+    priv slot: u64 = 0,
+    priv value: u64 = 0,
+    priv rows_left: u64 = 0,
+    priv done: bool = false,
+}
+
+/// Reads several columns of a row group together, a limited number of rows at a time.
+pub struct BatchReader {
+    priv columns: Vec<BatchColumn> = [],
+}
+
+/// Read the leaves in `columns`. `indexes` holds the offset index of each, or is empty.
+pub fn BatchReader.new(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    columns: [u64],
+    options: ReadOptions,
+    indexes: Vec<Option<OffsetIndex>>,
+) -> BatchReader fails { Error } {
+    if !indexes.is_empty() && indexes.len() != columns.len() {
+        fail .InvalidArgument { msg: "expected one offset index for each column" }
+    }
+    let b = BatchReader {}
+    for i in 0..columns.len() {
+        let r = ColumnReader.new(meta, row_group, columns[i], file_len, options.clone())?
+        if !indexes.is_empty() && indexes[i] is .Some(ix) { r.use_offset_index(ix)? }
+        b.columns.push(BatchColumn { reader: move r, ready: Column.for_leaf(meta.leaves[columns[i]]) })
+    }
+    b
+}
+
+/// Next `max_rows` rows of every column, or fewer at the end of the row group. Returns an empty list when
+/// no rows are left.
+pub fn BatchReader.next(
+    mut b: BatchReader,
+    max_rows: u64,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Vec<Column> fails { Error, E } {
+    if max_rows == 0 { fail Error.InvalidArgument { msg: "a batch needs at least one row" } }
+    let out: Vec<Column> = []
+    let rows: u64 = std.u64.MAX
+    for i in 0..b.columns.len() {
+        fill(mut b.columns[i], max_rows, fetch)?
+        rows = std.num.min(rows, b.columns[i].rows_left)
+    }
+    if b.columns.is_empty() || rows == 0 {
+        for c in b.columns {
+            if c.rows_left != 0 { fail Error.InvalidPage }
+        }
+        return out
+    }
+    let take: u64 = std.num.min(rows, max_rows)
+    for c in mut b.columns { out.push(take_rows(mut c, take)) }
+    out
+}
+
+/// Decode pages until `rows` whole rows are ready or the column ends.
+priv fn fill(mut c: BatchColumn, rows: u64, fetch: |u64, u64| -> Vec<u8> fails E) fails { Error, E } {
+    // A repeated column's last row may go on in the next page.
+    let need: u64 = if c.ready.max_rep > 0 { rows + 1 } else { rows }
+    while !c.done && c.rows_left < need {
+        if c.slot > 0 {
+            let rest = Column { values: Values.new(c.ready.values.phys_type, c.ready.values.width.to_i32()), max_def: c.ready.max_def, max_rep: c.ready.max_rep }
+            append_slots(c.ready, c.slot, c.ready.num_slots(), c.value, c.ready.values.len(), mut rest)
+            c.ready = move rest
+            c.slot = 0
+            c.value = 0
+        }
+        c.ready.num_rows = c.rows_left
+        c.done = !next_page(mut c.reader, mut c.window, mut c.ready, fetch)?
+        c.rows_left = c.ready.num_rows
+    }
+}
+
+priv fn take_rows(mut c: BatchColumn, rows: u64) -> Column {
+    let out = Column { values: Values.new(c.ready.values.phys_type, c.ready.values.width.to_i32()), max_def: c.ready.max_def, max_rep: c.ready.max_rep, num_rows: rows }
+    let slots: u64 = c.ready.num_slots()
+    let end: u64 = c.slot + rows
+    if c.ready.max_rep > 0 {
+        let seen: u64 = 0
+        end = c.slot
+        while end < slots {
+            if c.ready.rep_levels[end] == 0 {
+                if seen == rows { break }
+                seen += 1
+            }
+            end += 1
+        }
+    }
+    let value_end: u64 = c.value + end - c.slot
+    if c.ready.max_def > 0 {
+        let top: u16 = c.ready.max_def.to_u16()
+        value_end = c.value
+        for i in c.slot..end {
+            if c.ready.def_levels[i] == top { value_end += 1 }
+        }
+    }
+    append_slots(c.ready, c.slot, end, c.value, value_end, mut out)
+    c.slot = end
+    c.value = value_end
+    c.rows_left -= rows
+    out
+}

@@ -1954,7 +1954,8 @@ pub fn plan_triangular_noalias(
         claimed_block.set(out_lp.header, true)
         for b: u64 in 0u64..nb { if body_in.get(b) { claimed_block.set(b, true) } }
         let (list_i, list_j) = mint_triangular_noalias_scopes(mut md)
-        preheaders.push(TriPreheaderScope { block_idx: b_pre, list_i, list_j })
+        preheaders.push(TriPreheaderScope { block_idx: b_pre, list_id: list_i })
+        preheaders.push(TriPreheaderScope { block_idx: b_pre, list_id: list_j })
         let md_i = ", !alias.scope !$list_i, !noalias !$list_j"
         let md_j = ", !alias.scope !$list_j, !noalias !$list_i"
         for pair in tagged {
@@ -1974,34 +1975,558 @@ pub fn plan_triangular_noalias(
         }
     }
 
-    // Insertion-sort outputs by block / flat instruction index so single-pass cursors consume them monotonically.
-    for i: u64 in 1u64..preheaders.len() {
-        let cur = preheaders[i]
-        let k = i
-        while k > 0u64 && preheaders[k - 1u64].block_idx > cur.block_idx {
-            preheaders[k] = preheaders[k - 1u64]
-            k -= 1u64
-        }
-        preheaders[k] = cur
+    let plan = TriangularNoaliasPlan { preheaders, outer_trims, insts }
+    sort_noalias_plan(mut plan)
+    plan
+}
+
+/// Stably sorts plan outputs by block / flat instruction index (zero element copies) so
+/// single-pass emission cursors consume them monotonically and equal-`block_idx` preheader
+/// declarations preserve insertion order (such as `list_i` before `list_j`).
+priv fn sort_noalias_plan(mut plan: TriangularNoaliasPlan) {
+    plan.preheaders.sort_by { a, b => a.block_idx.cmp(b.block_idx) }
+    plan.outer_trims.sort_by { a, b => a.cmp_flat.cmp(b.cmp_flat) }
+    plan.insts.sort_by { a, b => a.inst.cmp(b.inst) }
+}
+
+priv const DISTINCT_BUF_MAX_SLOTS: u64 = 8
+
+@derive(Copy)
+priv struct DistinctBufNatLoop {
+    priv preheader: u64,
+    priv block_count: u64,
+}
+
+priv fn distinct_buf_scalar_elem_ok(m: BirModule, mut abi: AbiMemo, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return false }
+    if !(m.types[tu] is .Scalar | .Bool) { return false }
+    if type_size_align(m, mut abi, ty).size == 0 { return false }
+    !uses_reg_cell(m, mut abi, ty) && !has_interior_mut(m, abi, ty) && !owns_buf(m, ty, mut abi)
+}
+
+priv fn distinct_buf_slot_eligible(
+    c: FnCtx, f: BirFunction, slot_homes: Vec<SlotHome>, frame: ValueFrame,
+    param_of: buf<u64>, body_blocks: Vec<u64>, slot: u32,
+) -> bool {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || su >= slot_homes.len() || su >= frame.slots.len() || su >= c.ownership.slots.len() {
+        return false
     }
-    for i: u64 in 1u64..outer_trims.len() {
-        let cur = outer_trims[i]
-        let k = i
-        while k > 0u64 && outer_trims[k - 1u64].cmp_flat > cur.cmp_flat {
-            outer_trims[k] = outer_trims[k - 1u64]
-            k -= 1u64
-        }
-        outer_trims[k] = cur
+    let s = f.slots[su]
+    if s.guarded || !(slot_homes[su] is .Own) || !(frame.slots[su] is .Ptr) {
+        return false
     }
-    for i: u64 in 1u64..insts.len() {
-        let cur_inst = insts[i].inst
-        let cur_md = insts[i].md.clone()
-        let k = i
-        while k > 0u64 && insts[k - 1u64].inst > cur_inst {
-            insts[k] = TriInstAlias { inst: insts[k - 1u64].inst, md: insts[k - 1u64].md.clone() }
-            k -= 1u64
+    if staged_def(c, slot) is .Some { return false }
+    if !(s.ownership is .Ordinary | .Lexical) { return false }
+    if c.ownership.slots[su].borrowed { return false }
+    for b in body_blocks {
+        if su >= c.ownership.blocks[b].entry.len() || !(c.ownership.blocks[b].entry[su] is .Init) {
+            return false
         }
-        insts[k] = TriInstAlias { inst: cur_inst, md: cur_md }
     }
-    TriangularNoaliasPlan { preheaders, outer_trims, insts }
+    match s.kind {
+        .Local | .Temp => true,
+        .ParamValue | .ParamSink => f.export_name is .None,
+        .ParamBorrow => {
+            if f.export_name is .Some { return false }
+            let pi = param_of.get(su)
+            pi < c.abi.params.len()
+                && c.abi.params[pi] is .RefPtr { access: .Read, via: .Place, .. }
+        }
+        .ParamInout => {
+            if f.export_name is .Some { return false }
+            let pi = param_of.get(su)
+            pi < c.abi.params.len()
+                && c.abi.params[pi] is .RefPtr { access: .ExclusiveMut, via: .Place, .. }
+        }
+    }
+}
+
+priv fn distinct_buf_find_root(roots: Vec<u32>, slot: u32) -> Option<u64> {
+    for i in 0..roots.len() {
+        if roots[i] == slot { return .Some(i) }
+    }
+    .None
+}
+
+priv fn distinct_buf_register_root(
+    c: FnCtx, f: BirFunction, slot_homes: Vec<SlotHome>, frame: ValueFrame,
+    param_of: buf<u64>, body_blocks: Vec<u64>, slot: u32,
+    mut scan_rem: u64, mut roots: Vec<u32>, mut written: Vec<bool>,
+) -> Option<u64> {
+    if distinct_buf_find_root(roots, slot) is .Some(idx) { return .Some(idx) }
+    if roots.len() >= DISTINCT_BUF_MAX_SLOTS { return .None }
+    if scan_rem < body_blocks.len() {
+        scan_rem = 0
+        return .None
+    }
+    scan_rem -= body_blocks.len()
+    if !distinct_buf_slot_eligible(c, f, slot_homes, frame, param_of, body_blocks, slot) {
+        return .None
+    }
+    let idx = roots.len()
+    roots.push(slot)
+    written.push(false)
+    .Some(idx)
+}
+
+/// Like `tri_reg_kill_clean`, except `RegHome.Dead` and `borrowed` (with `!needs_zero`) registers
+/// stay allowed because `drop_reg` skips both and `Vec` indexing lowers unused borrowed handle
+/// reads whose `unused_def` names the borrowed `Vec` register.
+priv fn distinct_buf_reg_no_drop(c: FnCtx, m: BirModule, mut abi: AbiMemo, frame: ValueFrame, r: u32) -> bool {
+    let ru = r.to_u64()
+    if ru >= c.f.reg_types.len() || ru >= c.ownership.regs.len() || ru >= frame.homes.len() {
+        return false
+    }
+    if frame.homes[ru] is .Dead { return true }
+    let flags = c.ownership.regs[ru]
+    !flags.needs_zero && (flags.borrowed || !owns_buf_or_unknown(m, c.f.reg_types[ru], mut abi))
+}
+
+priv fn distinct_buf_kills_clean(c: FnCtx, m: BirModule, mut abi: AbiMemo, frame: ValueFrame, io: InstOwnership) -> bool {
+    for r in io.dead_uses {
+        if !distinct_buf_reg_no_drop(c, m, mut abi, frame, r) { return false }
+    }
+    for r in io.single_use_dead {
+        if !distinct_buf_reg_no_drop(c, m, mut abi, frame, r) { return false }
+    }
+    if io.unused_def is .Some(r) && !distinct_buf_reg_no_drop(c, m, mut abi, frame, r) { return false }
+    true
+}
+
+priv fn distinct_buf_field_only_place(place: BirPlace) -> bool {
+    for pr in place.projections {
+        if !(pr is .Field) { return false }
+    }
+    !place_has_union_field(place)
+}
+
+priv fn distinct_buf_build_reg_used(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, nr: u64) -> buf<bool> {
+    let used = std.buf.filled<bool>(nr, false)
+    let loc = empty_local_operands()
+    for b in 0..f.blocks.len() {
+        let base = start.get(b)
+        for j in 0..f.blocks[b].insts.len() {
+            tri_collect_inst_locals_into(f.blocks[b].insts[j], ops[base + j], mut loc)
+            for r in loc.reads {
+                if r.to_u64() < nr { used.set(r.to_u64(), true) }
+            }
+        }
+        if term_read(f.blocks[b].term) is .Some(tr) {
+            if tr.to_u64() < nr { used.set(tr.to_u64(), true) }
+        }
+    }
+    used
+}
+
+/// True when `LoadPlace { dst, place }` is a completely unused borrowed `InlinePlace` or
+/// whole-slot matching `BorrowedPtr` receiver/handle projection (e.g.
+/// `%areg_N = getelementptr inbounds i8, ptr %slot_0, i64 0` emitted ahead of
+/// `BufGet`/`BufSet`), touching zero memory and escaping zero pointers.
+priv fn distinct_buf_dead_borrowed_load(
+    c: FnCtx, frame: ValueFrame, reg_used: buf<bool>,
+    dst: u32, place: BirPlace, iown: Option<OwnershipOp>,
+) -> bool {
+    let du = dst.to_u64()
+    if du >= frame.homes.len() || du >= c.ownership.regs.len() || du >= reg_used.len() { return false }
+    if reg_used.get(du) || !c.ownership.regs[du].borrowed || c.ownership.regs[du].needs_zero { return false }
+    let ru = place.root.to_u64()
+    if ru >= frame.slots.len() || !(frame.slots[ru] is .Ptr) { return false }
+    let home_ok = match frame.homes[du] {
+        .InlinePlace => true,
+        .BorrowedPtr { slot } => slot == place.root && place.projections.is_empty(),
+        _ => false,
+    }
+    if !home_ok || !distinct_buf_field_only_place(place) { return false }
+    match iown {
+        .Some(.Read { dst: od, access: .Root { at }, .. }) =>
+            od == dst && tri_place_eq(at, place) && distinct_buf_field_only_place(at),
+        _ => false,
+    }
+}
+
+
+/// Appends scoped `!alias.scope` / `!noalias` metadata (with `@llvm.experimental.noalias.scope.decl`
+/// placed in the outermost qualifying natural loop's unique `Jump` preheader) for call-free,
+/// handle-invariant loops that access two or more distinct uniquely owned scalar/bool `buf<T>`
+/// slots (including single-field `Vec<T>` wrappers) with at least one `never_static` `BufSet`.
+///
+/// Unlike `"separate_storage"`, scoped noalias stays sound when small buffers share a slab or
+/// when buffers are freed and reused outside the loop, because scopes are freshly declared on
+/// every entry to the loop preheader and no handle mutation, allocation, or drop occurs inside
+/// the loop. Read-only buffers omit each other from `!noalias` so shared static `.rodata` reads
+/// remain valid.
+pub fn append_distinct_buf_noalias(
+    c: FnCtx, m: BirModule, ops: Vec<BirOp>, frame: ValueFrame,
+    slot_homes: Vec<SlotHome>, blocks: Vec<DebugBlock>, loop_idioms: Vec<LoopIdiom>,
+    mut abi: AbiMemo, mut md: ModuleMetadata, mut plan: TriangularNoaliasPlan,
+) {
+    let f = c.f
+    if f.signal_safe || c.never_static.is_empty() { return }
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb < 2 || nb > COUNTER_MAX_BLOCKS || ns < 2 || nr == 0 || ops.len() > COUNTER_MAX_OPS {
+        return
+    }
+    if blocks.len() != nb || c.ownership.blocks.len() != nb || c.ownership.regs.len() != nr
+        || c.ownership.slots.len() != ns || frame.slots.len() != ns || frame.homes.len() != nr
+        || slot_homes.len() != ns {
+        return
+    }
+    let sum_insts: u64 = 0
+    for b in 0..nb {
+        let ni = f.blocks[b].insts.len()
+        if f.blocks[b].id.to_u64() != b || c.ownership.blocks[b].insts.len() != ni {
+            return
+        }
+        sum_insts += ni
+    }
+    if sum_insts != ops.len() { return }
+    for s in 0..ns {
+        if f.slots[s].id.to_u64() != s { return }
+    }
+    let edges = backedges(blocks)
+    if edges.is_empty() { return }
+    let buf_sets: u64 = 0
+    let buf_accesses: u64 = 0
+    for op in ops {
+        if op is .RtBufFromParts { return }
+        if op is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) { return }
+        if op is .BufSet {
+            buf_sets += 1
+            buf_accesses += 1
+        } else if op is .BufGet { source: .Place, take: false, .. } {
+            buf_accesses += 1
+        }
+    }
+    if buf_sets == 0 || buf_accesses < 2 { return }
+
+    let start = block_starts(f)
+    let total_insts = ops.len()
+    let claimed_block = std.buf.filled<bool>(nb, false)
+    for ph in plan.preheaders {
+        if ph.block_idx < nb { claimed_block.set(ph.block_idx, true) }
+    }
+    if !plan.insts.is_empty() || !plan.outer_trims.is_empty() {
+        let inst_blk = std.buf.filled<u32>(total_insts, 0u32)
+        for b in 0..nb {
+            let base = start.get(b)
+            for j in 0..f.blocks[b].insts.len() {
+                inst_blk.set(base + j, b.to_u32())
+            }
+        }
+        for ti in plan.insts {
+            if ti.inst < total_insts {
+                let bu = inst_blk.get(ti.inst).to_u64()
+                if bu < nb { claimed_block.set(bu, true) }
+            }
+        }
+        for ot in plan.outer_trims {
+            if ot.cmp_flat < total_insts {
+                let bu = inst_blk.get(ot.cmp_flat).to_u64()
+                if bu < nb { claimed_block.set(bu, true) }
+            }
+        }
+    }
+
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let (pred_off, pred_from) = build_pred_csr(blocks)
+    let cands: Vec<DistinctBufNatLoop> = Vec.new()
+    let cand_blocks: Vec<Vec<u64>> = Vec.new()
+    let scan_rem: u64 = COUNTER_MAX_BODY_SCAN
+    for h in 1..nb {
+        if cands.len() >= COUNTER_MAX_CANDS { break }
+        let e0 = h_counts.get(h)
+        let e1 = h_counts.get(h + 1)
+        if e1 - e0 != 1 { continue }
+        if pred_off.get(h + 1) - pred_off.get(h) < 2 { continue }
+        let latch = h_latches.get(e0).to_u64()
+        if latch == h || latch >= nb { continue }
+        if !(f.blocks[latch].term is .Jump { target } && target.to_u64() == h) { continue }
+        if scan_rem <= nb { break }
+        scan_rem -= nb
+        let body = loop_body_with_preds(nb, pred_off, pred_from, h.to_u32(), [latch.to_u32()])
+        if !tri_verify_single_entry_loop(blocks, pred_off, pred_from, h, latch, body) { continue }
+        let out_preds: u64 = 0
+        let pre: u64 = nb
+        for pk in pred_off.get(h)..pred_off.get(h + 1) {
+            let p = pred_from.get(pk).to_u64()
+            if p < nb && !body.get(p) {
+                out_preds += 1
+                pre = p
+            }
+        }
+        if out_preds != 1 || pre >= nb || pre == h { continue }
+        if !(f.blocks[pre].term is .Jump { target } && target.to_u64() == h) { continue }
+        let bblocks: Vec<u64> = Vec.new()
+        let skip = for b in 0..nb {
+            if body.get(b) {
+                if claimed_block.get(b) { break true }
+                bblocks.push(b)
+            }
+        } else { false }
+        if skip || claimed_block.get(pre) { continue }
+        let hits_idiom = for li in loop_idioms {
+            let lhu = li.header.to_u64()
+            if lhu < nb && body.get(lhu) { break true }
+        } else { false }
+        if hits_idiom { continue }
+        let bcnt = bblocks.len()
+        cands.push(DistinctBufNatLoop { preheader: pre, block_count: bcnt })
+        cand_blocks.push(bblocks)
+    }
+    if cands.is_empty() { return }
+
+    // Visit outermost loops first (largest block count descending) so nested loops share one scope.
+    let order: Vec<u64> = Vec.with_capacity(cands.len())
+    for i in 0..cands.len() { order.push(i) }
+    for i in 1..order.len() {
+        let cur = order[i]
+        let k = i
+        while k > 0 && cands[order[k - 1]].block_count < cands[cur].block_count {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[k] = cur
+    }
+
+    let plain_locals = plain_scalar_slots(f, ops, .LocalOrTemp)
+    let plain_params = plain_scalar_slots(f, ops, .Param)
+    let param_of = std.buf.filled<u64>(ns, std.u64.MAX)
+    for pi in 0..f.params.len() {
+        let psu = f.params[pi].slot.to_u64()
+        if psu < ns { param_of.set(psu, pi) }
+    }
+    let reg_used = distinct_buf_build_reg_used(f, ops, start, nr)
+
+    let added = false
+    let roots: Vec<u32> = Vec.new()
+    let written: Vec<bool> = Vec.new()
+    let tagged: Vec<(u64, u64)> = Vec.new()
+    for oi in 0..order.len() {
+        if scan_rem == 0 { break }
+        let ci = order[oi]
+        let lp = cands[ci]
+        let bblocks = cand_blocks[ci]
+        if scan_rem < bblocks.len() { break }
+        scan_rem -= bblocks.len()
+        let overlap = for b in bblocks {
+            if claimed_block.get(b) { break true }
+        } else { false }
+        if overlap || claimed_block.get(lp.preheader) { continue }
+
+        roots.clear()
+        written.clear()
+        tagged.clear()
+        let has_changes = false
+        let body_ok = true
+        for b in bblocks {
+            let ni = f.blocks[b].insts.len()
+            let bcost = ni + 1
+            if scan_rem < bcost {
+                scan_rem = 0
+                body_ok = false
+                break
+            }
+            scan_rem -= bcost
+            if !(f.blocks[b].term is .Jump | .Branch | .Switch) {
+                body_ok = false
+                break
+            }
+            for dr in c.ownership.blocks[b].dead_on_entry {
+                if !distinct_buf_reg_no_drop(c, m, mut abi, frame, dr) {
+                    body_ok = false
+                    break
+                }
+            }
+            if !body_ok { break }
+            let base = start.get(b)
+            for j in 0..ni {
+                let flat = base + j
+                if flat >= total_insts {
+                    body_ok = false
+                    break
+                }
+                if !distinct_buf_kills_clean(c, m, mut abi, frame, c.ownership.blocks[b].insts[j]) {
+                    body_ok = false
+                    break
+                }
+                if !c.ownership.blocks[b].insts[j].changes.is_empty() { has_changes = true }
+                if ownership_row_storage_end(m, mut abi, f, f.blocks[b].insts[j]) { continue }
+                let op = ops[flat]
+                let iown = f.blocks[b].insts[j].ownership
+                let noop_carrier = op is .ContractBegin | .ContractEnd
+                    | .LendPlace | .LoadPlace | .DropSlot
+                if noop_carrier {
+                    let noop_own = match iown {
+                        .Some(.End) | .Some(.LendValue) => true,
+                        .Some(.Lend { access: .Root { at }, kind: .View, .. }) =>
+                            distinct_buf_field_only_place(at),
+                        .Some(.DropValue { src }) =>
+                            !(src is .Inspect) && distinct_buf_reg_no_drop(c, m, mut abi, frame, operand_reg(src)),
+                        _ => false,
+                    }
+                    if noop_own { continue }
+                }
+                match op {
+                    .Const | .Unary | .Binary
+                    | .MathUnary | .CarryArith | .Cast
+                    | .LaneSplat | .LaneBinary | .LaneGet
+                    | .ContractBegin | .ContractEnd | .TraceFail => {
+                        if iown is .Some {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    .Copy { dst, src } => {
+                        if !idiom_copy_own_ok(f.blocks[b].insts[j], dst, src)
+                            || dst.to_u64() >= nr || src.to_u64() >= nr
+                            || !tri_plain_value_ty(m, mut abi, f.reg_types[dst.to_u64()], 0u32)
+                            || !tri_plain_value_ty(m, mut abi, f.reg_types[src.to_u64()], 0u32) {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    .BufLen => {
+                        if iown is .Some {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    .LoadPlace { dst, place } => {
+                        if dst.to_u64() >= nr {
+                            body_ok = false
+                            break
+                        }
+                        let dead_ok = distinct_buf_dead_borrowed_load(c, frame, reg_used, dst, place, iown)
+                        let priv_ok = !dead_ok
+                            && tri_private_local_place_ok(f, m, mut abi, plain_locals, plain_params, slot_homes, frame, place, .None)
+                            && tri_place_read_own_ok(iown, dst, place)
+                        if !dead_ok && !priv_ok {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    .StorePlace { place, src } => {
+                        let store_own_ok = if place.projections.is_empty() {
+                            tri_whole_store_own_ok(iown, src, place.root)
+                        } else {
+                            tri_place_store_own_ok(iown, src, place)
+                        }
+                        if src.to_u64() >= nr || place.root.to_u64() >= ns
+                            || f.slots[place.root.to_u64()].kind is .ParamBorrow
+                            || !tri_private_local_place_ok(f, m, mut abi, plain_locals, plain_params, slot_homes, frame, place, .None)
+                            || !store_own_ok {
+                            body_ok = false
+                            break
+                        }
+                    }
+                    .BufGet { dst, source: .Place { place }, index, take: false, .. } => {
+                        if iown is .Some || dst.to_u64() >= nr || index.to_u64() >= nr {
+                            body_ok = false
+                            break
+                        }
+                        let dty = f.reg_types[dst.to_u64()]
+                        if !distinct_buf_scalar_elem_ok(m, mut abi, dty) {
+                            body_ok = false
+                            break
+                        }
+                        let home_bad = frame.homes[dst.to_u64()] is .Dead | .BorrowPlace | .InlinePlace | .BorrowedPtr
+                        if home_bad {
+                            body_ok = false
+                            break
+                        }
+                        if !(tri_match_buf_get_place(f, m, mut abi, frame, place, dty) is .Some) {
+                            body_ok = false
+                            break
+                        }
+                        let .Some(ridx) = distinct_buf_register_root(
+                            c, f, slot_homes, frame, param_of, bblocks, place.root,
+                            mut scan_rem, mut roots, mut written,
+                        ) else {
+                            body_ok = false
+                            break
+                        }
+                        tagged.push((flat, ridx))
+                    }
+                    .BufSet { place, index, elem, .. } => {
+                        if iown is .Some || elem.to_u64() >= nr || index.to_u64() >= nr
+                            || place.root.to_u64() >= ns
+                            || f.slots[place.root.to_u64()].kind is .ParamBorrow {
+                            body_ok = false
+                            break
+                        }
+                        let ety = f.reg_types[elem.to_u64()]
+                        if !distinct_buf_scalar_elem_ok(m, mut abi, ety) {
+                            body_ok = false
+                            break
+                        }
+                        if !(tri_match_buf_get_place(f, m, mut abi, frame, place, ety) is .Some) {
+                            body_ok = false
+                            break
+                        }
+                        if !buf_never_static(c, place) {
+                            body_ok = false
+                            break
+                        }
+                        let .Some(ridx) = distinct_buf_register_root(
+                            c, f, slot_homes, frame, param_of, bblocks, place.root,
+                            mut scan_rem, mut roots, mut written,
+                        ) else {
+                            body_ok = false
+                            break
+                        }
+                        written[ridx] = true
+                        tagged.push((flat, ridx))
+                    }
+                    _ => {
+                        body_ok = false
+                        break
+                    }
+                }
+            }
+            if !body_ok { break }
+        }
+        if !body_ok || roots.len() < 2 { continue }
+        let has_write = for w in written { if w { break true } } else { false }
+        if !has_write { continue }
+        // Confirm no slot-state change in `body` alters any candidate buffer slot.
+        let change_bad = if has_changes {
+            for b in bblocks {
+                let ni = c.ownership.blocks[b].insts.len()
+                if scan_rem < ni {
+                    scan_rem = 0
+                    break true
+                }
+                scan_rem -= ni
+                let hit = for j in 0..ni {
+                    let row_hit = for ch in c.ownership.blocks[b].insts[j].changes {
+                        if scan_rem == 0 { break true }
+                        scan_rem -= 1
+                        if distinct_buf_find_root(roots, ch.slot) is .Some { break true }
+                    } else { false }
+                    if row_hit { break true }
+                } else { false }
+                if hit { break true }
+            } else { false }
+        } else {
+            false
+        }
+        if change_bad { continue }
+
+        claimed_block.set(lp.preheader, true)
+        for b in bblocks { claimed_block.set(b, true) }
+        let (self_lists, mds) = mint_distinct_buf_noalias_scopes(mut md, written)
+        for lid in self_lists {
+            plan.preheaders.push(TriPreheaderScope { block_idx: lp.preheader, list_id: lid })
+        }
+        for pair in tagged {
+            let (tflat, ridx) = pair
+            plan.insts.push(TriInstAlias { inst: tflat, md: mds[ridx].clone() })
+        }
+        added = true
+    }
+    if added { sort_noalias_plan(mut plan) }
 }

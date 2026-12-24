@@ -278,7 +278,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let nofull_pushes = cscan.nofull_pushes
     if !cont_on { mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes) }
     let vec_lits: Vec<VecLitPlan> = if cont_on { [] } else { plan_vec_literals(c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes) }
-    let tri = if !cont_on && !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off) && allow_noalias_decl {
+    let plan_noalias = !cont_on && !(run.linkage is .AvailableExternally) && (steps is .Off) && allow_noalias_decl
+    let tri = if plan_noalias {
         plan_triangular_noalias(
             c, m, ops, run.state.frame, homes.slots, cscan.bits, blocks,
             mut e.memo.abi, mut e.md,
@@ -290,6 +291,12 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // Skip loop idioms and CoW hoists when tracking union fn caps to keep invalidation stores.
     let has_union_fn_caps = run.state.union_fn_caps.len() != 0
     let loop_idioms: Vec<LoopIdiom> = if cont_on || has_union_fn_caps { [] } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
+    if plan_noalias {
+        append_distinct_buf_noalias(
+            c, m, ops, run.state.frame, homes.slots, blocks, loop_idioms,
+            mut e.memo.abi, mut e.md, mut tri,
+        )
+    }
     let cow_hoists: Vec<CowHoist> = if cont_on { [] } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, has_union_fn_caps) }
     if cont_on { homes.lifetimes = [] }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
@@ -525,8 +532,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx == b {
             if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
             let ph = run.flow.tri_preheaders[tri_pre_cursor]
-            push_noalias_scope_decl(mut e.out, run.state, ph.list_i)
-            push_noalias_scope_decl(mut e.out, run.state, ph.list_j)
+            push_noalias_scope_decl(mut e.out, run.state, ph.list_id)
             tri_pre_cursor += 1u64
         }
         run.state.states.clear()

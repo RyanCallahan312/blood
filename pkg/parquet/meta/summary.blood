@@ -14,7 +14,7 @@ pub fn merge_metadata(files: Vec<(str, FileMetaData)>) -> FileMetaData fails { E
         if f.1.schema != out.schema || f.1.column_orders != out.column_orders {
             fail .InvalidArgument { msg: "${f.0} has another schema" }
         }
-        if f.1.encryption_algorithm.is_some() { fail .InvalidArgument { msg: "${f.0} is encrypted" } }
+        if is_encrypted(f.1) { fail .InvalidArgument { msg: "${f.0} is encrypted" } }
         check_relative_path(f.0)?
         out.num_rows += f.1.num_rows
         for rg in f.1.row_groups {
@@ -32,14 +32,24 @@ pub fn merge_metadata(files: Vec<(str, FileMetaData)>) -> FileMetaData fails { E
                 .None => out.key_value_metadata.push(entry.clone()),
                 .Some(at) => {
                     if out.key_value_metadata[at].value != entry.value {
-                        let _ = out.key_value_metadata.remove(at) ?? entry.clone()
-                        dropped.push(entry.key.clone())
+                        if (try out.key_value_metadata.remove(at)) is .Ok(_) { dropped.push(entry.key.clone()) }
                     }
                 },
             }
         }
     }
     out
+}
+
+/// Whether any part of the file that this footer describes is encrypted.
+pub fn is_encrypted(m: FileMetaData) -> bool {
+    if m.encryption_algorithm.is_some() || m.decryptor.is_some() { return true }
+    for g in m.row_groups {
+        for c in g.columns {
+            if c.crypto_metadata.is_some() { return true }
+        }
+    }
+    false
 }
 
 /// The same footer without row groups, as `_common_metadata` files store it.
@@ -49,6 +59,7 @@ pub fn FileMetaData.without_row_groups(m: FileMetaData) -> FileMetaData {
 
 /// Contents of a file that holds only a footer. `read_metadata` reads it back.
 pub fn FileMetaData.to_file(m: FileMetaData) -> Vec<u8> fails { Error } {
+    if is_encrypted(m) { fail .InvalidArgument { msg: "this would write an encrypted file's metadata in plaintext" } }
     let out: Vec<u8> = std.bytes.of_str("PAR1")
     m.write_into(mut out)
     let size: u64 = out.len() - 4

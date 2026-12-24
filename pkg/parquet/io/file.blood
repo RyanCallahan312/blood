@@ -18,6 +18,19 @@ pub fn FileReader.open(path: str, move options: parquet.ReadOptions) -> FileRead
     FileReader { fd: move fd, len, path: path.clone(), meta: move meta, options: move options }
 }
 
+/// Open a file that may be encrypted. A column whose key is missing only fails once it's read.
+pub fn FileReader.open_encrypted(
+    path: str,
+    keys: parquet.DecryptionKeys,
+    move options: parquet.ReadOptions,
+) -> FileReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let len: u64 = std.sys.Fs.size(fd)?
+    let meta = parquet.fetch_encrypted_metadata(len, keys, options.limits) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+    FileReader { fd: move fd, len, path: path.clone(), meta: move meta, options: move options }
+}
+
 priv fn read_footer(fd: std.os.Fd, limits: parquet.Limits) -> (u64, parquet.FileMetaData) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     let len: u64 = std.sys.Fs.size(fd)?
     (len, parquet.fetch_metadata(len, limits) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?)

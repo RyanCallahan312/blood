@@ -49,6 +49,8 @@ pub struct WriteOptions {
     pub column: ColumnOptions = ColumnOptions {},
     /// Options by dotted column path, such as `tags.list.element`.
     pub columns: Vec<(str, ColumnOptions)> = [],
+    /// Encrypt the file, or some of its columns.
+    pub encryption: Option<EncryptionOptions> = .None,
 }
 
 /// Options that apply to the column at a dotted path.

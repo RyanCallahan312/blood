@@ -7,11 +7,14 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 ## Data formats
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
+- `bibtex`: BibTeX database reader with raw structured entries and typed parse errors
 - `cbor` (early): CBOR encoding and decoding
 - `config`: settings merged from `.env` and TOML, with secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
+- `docx`: WordprocessingML/DOCX reader and deterministic minimal writer
+- `epub`: bounded EPUB container reader and deterministic writer
 - `gguf` (early): GGUF model headers, metadata and tensor tables
-- `html` (early): entities and escaping
+- `html`: WHATWG entities, builders and context escapers, plus a tolerant parser and flat-arena DOM
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding

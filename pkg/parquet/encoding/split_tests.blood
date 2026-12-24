@@ -1,0 +1,88 @@
+namespace parquet
+
+/// DELTA_BINARY_PACKED stream for up to 33 values whose deltas span less than 256: one block of 128
+/// in four miniblocks, with one byte for each delta.
+priv fn small_delta(values: [i64]) -> Vec<u8> {
+    let min_delta: i64 = 0
+    for i in 1..values.len() { min_delta = std.num.min(min_delta, values[i] - values[i - 1]) }
+    let out: Vec<u8> = [128u8, 1, 4]
+    out.push_byte(values.len().to_u8())
+    thrift_write_uvarint(mut out, zigzag_from_i64(values[0]))
+    if values.len() == 1 { return out }
+    thrift_write_uvarint(mut out, zigzag_from_i64(min_delta))
+    out.push_bytes([8u8, 0, 0, 0])
+    for i in 1..=32u64 {
+        out.push_byte(if i < values.len() { (values[i] - values[i - 1] - min_delta).to_u8() } else { 0 })
+    }
+    out
+}
+
+test "DELTA_LENGTH_BYTE_ARRAY decodes the example from the format" {
+    let src = small_delta([5i64, 5, 6, 6])
+    src.push_bytes(b"HelloWorldFoobarABCDEF")
+    let ints: Vec<i64> = []
+    let out = Values.new(.ByteArray, 0)
+    decode_delta_length(src, 4, 100, mut ints, mut out)?
+    assert out.len() == 4
+    assert out.bytes_at(1).eq(b"World")
+    assert out.bytes_at(3).eq(b"ABCDEF")
+    assert (try decode_delta_length(src[0..src.len() - 1], 4, 100, mut ints, mut out)) is .Err(.Truncated)
+    let small = Values.new(.ByteArray, 0)
+    assert (try decode_delta_length(src, 4, 21, mut ints, mut small)) is .Err(.SizeLimit)
+}
+
+test "DELTA_BYTE_ARRAY decodes the example from the format" {
+    let src = small_delta([0i64, 2, 0, 3])
+    src.push_bytes(small_delta([4i64, 2, 6, 5]))
+    src.push_bytes(b"axislebabbleyhood")
+    let a: Vec<i64> = []
+    let b: Vec<i64> = []
+    let out = Values.new(.ByteArray, 0)
+    decode_delta_byte_array(src, 4, 100, mut a, mut b, mut out)?
+    assert out.bytes_at(0).eq(b"axis")
+    assert out.bytes_at(1).eq(b"axle")
+    assert out.bytes_at(2).eq(b"babble")
+    assert out.bytes_at(3).eq(b"babyhood")
+    // The first value can't share a prefix with anything.
+    let bad = small_delta([1i64])
+    bad.push_bytes(small_delta([1i64]))
+    bad.push_byte('x')
+    assert (try decode_delta_byte_array(bad, 1, 100, mut a, mut b, mut out)) is .Err(.InvalidDelta)
+}
+
+test "BYTE_STREAM_SPLIT decodes the example from the format" {
+    let src: [u8; 12] = [0xaa, 0x00, 0xa3, 0xbb, 0x11, 0xb4, 0xcc, 0x22, 0xc5, 0xdd, 0x33, 0xd6]
+    let floats = Values.new(.Float, 0)
+    decode_byte_stream_split(src, 3, 100, mut floats)?
+    assert floats.f32s[0].to_bits() == 0xddccbbaa
+    assert floats.f32s[2].to_bits() == 0xd6c5b4a3
+    let fixed = Values.new(.FixedLenByteArray, 4)
+    decode_byte_stream_split(src, 3, 100, mut fixed)?
+    assert fixed.bytes_at(1).eq([0x00u8, 0x11, 0x22, 0x33])
+    assert (try decode_byte_stream_split(src, 2, 100, mut floats)) is .Err(.InvalidEncoding(_))
+    let wide = Values.new(.Int64, 0)
+    decode_byte_stream_split([1u8, 2, 3, 4, 5, 6, 7, 8], 1, 100, mut wide)?
+    assert wide.i64s[0] == 0x0807060504030201
+}
+
+test "RLE booleans carry a length prefix" {
+    let scratch: Vec<u32> = []
+    let out = Values.new(.Boolean, 0)
+    decode_rle_bools([4u8, 0, 0, 0, 6, 1, 4, 0], 5, mut scratch, mut out)?
+    assert out.bools == [true, true, true, false, false]
+    assert (try decode_rle_bools([9u8, 0, 0, 0, 6, 1], 3, mut scratch, mut out)) is .Err(.Truncated)
+}
+
+test "ALP decodes the worked example and keeps the exception's bits" {
+    let src: [u8; 42] = [0, 0, 10, 4, 0, 0, 0, 4, 0, 0, 0, 4, 3, 1, 0, 7, 13, 0, 0, 0, 0, 0, 0, 15, 145, 173, 200, 86, 40, 21, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 248, 127]
+    let out = Values.new(.Double, 0)
+    decode_alp(src, 4, mut out)?
+    assert out.f64s[0] == 1500.0
+    assert out.f64s[1].to_bits() == 0x7ff8000000000001
+    assert out.f64s[2] == 2500.0
+    assert out.f64s[3] == 333.5
+    for n in 0..src.len() {
+        let cut = Values.new(.Double, 0)
+        assert (try decode_alp(src[0..n], 4, mut cut)).is_err()
+    }
+}

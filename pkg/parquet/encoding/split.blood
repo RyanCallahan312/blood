@@ -1,0 +1,144 @@
+/// DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT and RLE boolean values.
+namespace parquet
+
+/// Fail unless every length is non-negative, and return their sum.
+priv fn sum_lengths(lengths: [i64], max_bytes: u64) -> u64 fails { Error } {
+    let total: u64 = 0
+    for n in lengths {
+        if n < 0 { fail .InvalidDelta }
+        if n.to_u64() > max_bytes - total { fail .SizeLimit }
+        total += n.to_u64()
+    }
+    total
+}
+
+/// Append `count` integers stored as DELTA_BINARY_PACKED.
+priv fn decode_delta_ints(src: [u8], count: u64, mut scratch: Vec<i64>, mut out: Values) fails { Error } {
+    match out.phys_type {
+        .Int32 => {
+            let _ = decode_delta_limited(src, count, true, count, mut scratch)?
+            out.i32s.reserve(count)
+            for v in scratch { out.i32s.push(v.to_i32()) }
+        },
+        .Int64 => {
+            let _ = decode_delta_limited(src, count, false, count, mut scratch)?
+            out.i64s.append_copy(scratch)
+        },
+        _ => fail .UnsupportedEncoding { code: 5 },
+    }
+}
+
+priv fn decode_delta_length(
+    src: [u8],
+    count: u64,
+    max_bytes: u64,
+    mut scratch: Vec<i64>,
+    mut out: Values,
+) fails { Error } {
+    if out.phys_type != .ByteArray { fail .UnsupportedEncoding { code: 6 } }
+    let start: u64 = decode_delta_limited(src, count, true, count, mut scratch)?
+    let total: u64 = sum_lengths(scratch, max_bytes)?
+    if total > src.len() - start { fail .Truncated }
+    if out.bytes.len() > max_bytes - total { fail .SizeLimit }
+    let end: u64 = out.bytes.len()
+    out.bytes.push_bytes(src[start..start + total])
+    out.offsets.reserve(count)
+    for n in scratch {
+        end += n.to_u64()
+        out.offsets.push(end)
+    }
+}
+
+/// Append `count` values stored as a shared prefix length and a suffix.
+priv fn decode_delta_byte_array(
+    src: [u8],
+    count: u64,
+    max_bytes: u64,
+    mut prefixes: Vec<i64>,
+    mut suffixes: Vec<i64>,
+    mut out: Values,
+) fails { Error } {
+    let is_fixed: bool = out.phys_type == .FixedLenByteArray
+    if !is_fixed && out.phys_type != .ByteArray { fail .UnsupportedEncoding { code: 7 } }
+    let mid: u64 = decode_delta_limited(src, count, true, count, mut prefixes)?
+    let rest: [u8] = src[mid..src.len()]
+    let pos: u64 = decode_delta_limited(rest, count, true, count, mut suffixes)?
+    let suffix_total: u64 = sum_lengths(suffixes, max_bytes)?
+    if suffix_total > rest.len() - pos { fail .Truncated }
+    let total: u64 = suffix_total + sum_lengths(prefixes, max_bytes - suffix_total)?
+    if out.bytes.len() > max_bytes - total { fail .SizeLimit }
+    // Check every prefix before growing the output, since a few bytes can claim a large total.
+    let previous: u64 = 0
+    for i in 0..count {
+        let prefix: u64 = prefixes[i].to_u64()
+        if prefix > previous { fail .InvalidDelta }
+        previous = prefix + suffixes[i].to_u64()
+        if is_fixed && previous != out.width { fail .InvalidDelta }
+    }
+    let at: u64 = out.bytes.len()
+    out.bytes.resize_u8(at + total, 0)
+    let last: u64 = at
+    for i in 0..count {
+        let prefix: u64 = prefixes[i].to_u64()
+        let suffix: u64 = suffixes[i].to_u64()
+        if prefix > 0 { out.bytes.copy_within(at, last, prefix) }
+        out.bytes.copy_from_slice(at + prefix, rest, pos, suffix)
+        pos += suffix
+        last = at
+        at += prefix + suffix
+        if !is_fixed { out.offsets.push(at) }
+    }
+    if is_fixed { out.fixed_count += count }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather_u32(s: [u8], n: u64, i: u64) -> u32 {
+    s[i].to_u32() | (s[n + i].to_u32() << 8) | (s[n * 2 + i].to_u32() << 16) | (s[n * 3 + i].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather_u64(s: [u8], n: u64, i: u64) -> u64 {
+    gather_u32(s, n, i).to_u64() | (gather_u32(s[n * 4..n * 8], n, i).to_u64() << 32)
+}
+
+/// Append `count` values whose bytes are spread over one stream for each byte position.
+priv fn decode_byte_stream_split(src: [u8], count: u64, max_bytes: u64, mut out: Values) fails { Error } {
+    let width: u64 = match out.phys_type {
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .FixedLenByteArray => out.width,
+        _ => fail .UnsupportedEncoding { code: 9 },
+    }
+    require_fixed(src, count, width)?
+    if src.len() != count * width { fail .InvalidEncoding { encoding: .ByteStreamSplit } }
+    match out.phys_type {
+        .Int32 => push_loaded(src, count, mut out.i32s) { s, i => gather_u32(s, count, i).to_i32() },
+        .Float => push_loaded(src, count, mut out.f32s) { s, i => std.f32.from_bits(gather_u32(s, count, i)) },
+        .Int64 => push_loaded(src, count, mut out.i64s) { s, i => gather_u64(s, count, i).to_i64() },
+        .Double => push_loaded(src, count, mut out.f64s) { s, i => std.f64.from_bits(gather_u64(s, count, i)) },
+        _ => {
+            if src.len() > max_bytes || out.bytes.len() > max_bytes - src.len() { fail .SizeLimit }
+            out.bytes.reserve_u8(src.len())
+            for i in 0..count {
+                for k in 0..width { out.bytes.push_byte(src[k * count + i]) }
+            }
+            out.fixed_count += count
+        },
+    }
+}
+
+/// Append `count` booleans from a length-prefixed RLE/bit-packed hybrid stream.
+priv fn decode_rle_bools(src: [u8], count: u64, mut scratch: Vec<u32>, mut out: Values) fails { Error } {
+    if out.phys_type != .Boolean { fail .UnsupportedEncoding { code: 3 } }
+    if src.len() < 4 { fail .Truncated }
+    let n: u64 = std.bytes.load_u32_le(src, 0).to_u64()
+    if n > src.len() - 4 { fail .Truncated }
+    let _ = decode_rle_limited(src[4..4 + n], 1, count, count, mut scratch)?
+    out.bools.reserve(count)
+    for v in scratch {
+        if v > 1 { fail .InvalidRle }
+        out.bools.push(v == 1)
+    }
+}

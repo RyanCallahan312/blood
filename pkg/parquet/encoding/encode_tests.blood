@@ -1,0 +1,119 @@
+namespace parquet
+
+priv fn check_ints(ints: [i64], is_i32: bool) fails { Error } {
+    let bytes: Vec<u8> = []
+    encode_delta(ints, is_i32, mut bytes)
+    let back: Vec<i64> = []
+    let end: u64 = decode_delta_limited(bytes, ints.len(), is_i32, 1000, mut back)?
+    assert back.view_of().eq(ints)
+    assert ints.is_empty() || end == bytes.len()
+}
+
+test "delta integers round-trip at the extremes" {
+    check_ints([], false)?
+    check_ints([7], false)?
+    check_ints([std.i64.MIN, std.i64.MAX, 0, -1, std.i64.MAX, std.i64.MIN], false)?
+    check_ints([-2147483648, 2147483647, 0, -1, 2147483647, -2147483648], true)?
+    let many: Vec<i64> = [(i * i % 977).to_i64() - 400 for i in 0..700u64]
+    check_ints(many, false)?
+    check_ints(many, true)?
+    for n in 126..132u64 { check_ints(many.view_of()[0..n], false)? }
+}
+
+test "INT32 reads deltas of any width that INT64 can write" {
+    // The same integers, first as INT64 so that the deltas take 33 bits or more.
+    let wide = Values.new(.Int64, 0)
+    let spread: [i64; 3] = [0, 1 << 32, -(1 << 40)]
+    for i in 0..300u64 {
+        let x: i64 = if i % 2 == 0 { -2147483648 + i.to_i64() } else { 2147483647 - i.to_i64() }
+        // Multiples of 2^32 vanish, whatever the width.
+        wide.i64s.push(x + spread[i / 64 % 3])
+    }
+    let bytes: Vec<u8> = []
+    encode_delta_ints(wide, 0, 300, mut bytes)
+    let scratch: Vec<i64> = []
+    let got = Values.new(.Int32, 0)
+    decode_delta_ints(bytes, 300, mut scratch, mut got)?
+    for i in 0..300u64 {
+        let want: i64 = if i % 2 == 0 { -2147483648 + i.to_i64() } else { 2147483647 - i.to_i64() }
+        assert got.i32s[i].to_i64() == want
+    }
+}
+
+test "RLE hybrid streams round-trip at every width" {
+    let seed: u64 = 0x9e3779b97f4a7c15
+    for width in 1..=32u64 {
+        let values: Vec<u32> = []
+        while values.len() < 300 {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            let x: u32 = (seed >> (64 - width)).to_u32()
+            // Mix single values with runs of many lengths.
+            let times: u64 = if seed & 3 == 0 { seed % 40 + 1 } else { 1 }
+            for _ in 0..times { values.push(x) }
+        }
+        let bytes: Vec<u8> = []
+        encode_rle(values, width, mut bytes)
+        let back: Vec<u32> = []
+        let end: u64 = decode_rle_limited(bytes, width, values.len(), 1000, mut back)?
+        assert back == values
+        assert end == bytes.len()
+    }
+}
+
+test "byte array encodings round-trip" {
+    let v = Values.new(.ByteArray, 0)
+    for s in ["", "a", "abc", "abd", "", "abdominal", "zebra", "zebras"] {
+        v.bytes.push_bytes(s)
+        v.offsets.push(v.bytes.len())
+    }
+    let a: Vec<i64> = []
+    let b: Vec<i64> = []
+    let bytes: Vec<u8> = []
+    encode_delta_length(v, 0, 8, mut bytes)
+    let back = Values.new(.ByteArray, 0)
+    decode_delta_length(bytes, 8, 1000, mut a, mut back)?
+    assert back == v
+    bytes.clear()
+    encode_delta_byte_array(v, 0, 8, mut bytes)
+    back.clear()
+    decode_delta_byte_array(bytes, 8, 1000, mut a, mut b, mut back)?
+    assert back == v
+}
+
+test "bounds follow each order" {
+    let ints = Values.new(.Int32, 0)
+    ints.i32s = [3, -1, 7]
+    assert ints.bounds(0, 3, .Signed, false).min == .Some([0xffu8, 0xff, 0xff, 0xff])
+    assert ints.bounds(0, 3, .Unsigned, false).max == .Some([0xffu8, 0xff, 0xff, 0xff])
+    assert ints.bounds(0, 3, .Unsigned, false).min == .Some([3u8, 0, 0, 0])
+    assert compare_big_endian([0xffu8], [0xffu8, 0xff]) == .Equal
+    assert compare_big_endian([0xfeu8], [0u8, 1]) == .Less
+    assert compare_big_endian([1u8, 0], [0x7fu8]) == .Greater
+}
+
+test "float bounds leave out NaN and widen zeros" {
+    let nan: f64 = std.f64.from_bits(0x7ff8000000000001)
+    let v = Values.new(.Double, 0)
+    v.f64s = [nan, 0.0, 5.0, nan]
+    let b = v.bounds(0, 4, .Float, false)
+    assert b.nan_count == 2
+    assert b.min == .Some([0u8, 0, 0, 0, 0, 0, 0, 0x80])
+    assert b.max == .Some([0u8, 0, 0, 0, 0, 0, 0x14, 0x40])
+    assert v.bounds(0, 1, .Float, false).min is .None
+    // Total order keeps the exact zero, and gives NaN bounds to an all-NaN run.
+    assert v.bounds(0, 4, .Float, true).min == .Some([0u8, 0, 0, 0, 0, 0, 0, 0])
+    assert v.bounds(0, 1, .Float, true).min == .Some([1u8, 0, 0, 0, 0, 0, 0xf8, 0x7f])
+}
+
+test "shortened bounds still contain the original" {
+    assert shorten_min(b"abcdef", 3, true) == .Some(b"abc")
+    assert shorten_max(b"abcdef", 3, true) == .Some(b"abd")
+    assert shorten_max([0xffu8, 0xff, 0xff], 2, false) is .None
+    assert shorten_max([1u8, 0xff, 0xff], 2, false) == .Some([2u8])
+    // Never cut a character in half: U+00E9 is two bytes.
+    assert shorten_min("a\u{e9}b", 2, true) == .Some(b"a")
+    assert shorten_max("a\u{e9}b", 3, true) == .Some(std.bytes.of_str("a\u{ea}"))
+    assert shorten_min(b"abc", 3, true) is .None
+}

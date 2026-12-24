@@ -1,0 +1,96 @@
+/// Decoded column data: present values in their physical form, plus repetition and definition levels.
+namespace parquet
+
+/// Values of one physical type, without nulls. Only the buffer for `phys_type` is filled.
+@derive(Eq, Show)
+pub struct Values {
+    pub phys_type: PhysicalType,
+    /// Bytes in each `FIXED_LEN_BYTE_ARRAY` or `INT96` value, otherwise 0.
+    pub width: u64 = 0,
+    pub bools: Vec<bool> = [],
+    pub i32s: Vec<i32> = [],
+    pub i64s: Vec<i64> = [],
+    pub f32s: Vec<f32> = [],
+    pub f64s: Vec<f64> = [],
+    /// `BYTE_ARRAY` value `i` is `bytes[offsets[i]..offsets[i + 1]]`. Holds one more entry than there
+    /// are values.
+    pub offsets: Vec<u64> = [],
+    /// Contents of byte array, fixed-length and `INT96` values.
+    pub bytes: Vec<u8> = [],
+    /// Number of fixed-length values, which `bytes` can't give when `width` is 0.
+    pub fixed_count: u64 = 0,
+}
+
+pub fn Values.new(phys_type: PhysicalType, type_length: i32) -> Values {
+    let width: u64 = match phys_type {
+        .Int96 => 12,
+        .FixedLenByteArray => if type_length > 0 { type_length.to_u64() } else { 0 },
+        _ => 0,
+    }
+    let v = Values { phys_type, width }
+    if phys_type == .ByteArray { v.offsets.push(0) }
+    v
+}
+
+pub fn Values.len(v: Values) -> u64 {
+    match v.phys_type {
+        .Boolean => v.bools.len(),
+        .Int32 => v.i32s.len(),
+        .Int64 => v.i64s.len(),
+        .Float => v.f32s.len(),
+        .Double => v.f64s.len(),
+        .ByteArray => if v.offsets.is_empty() { 0 } else { v.offsets.len() - 1 },
+        .Int96 | .FixedLenByteArray => v.fixed_count,
+    }
+}
+
+pub fn Values.is_empty(v: Values) -> bool {
+    v.len() == 0
+}
+
+/// Remove every value and keep the buffers for reuse.
+pub fn Values.clear(mut v: Values) {
+    v.bools.clear()
+    v.i32s.clear()
+    v.i64s.clear()
+    v.f32s.clear()
+    v.f64s.clear()
+    v.offsets.clear()
+    v.bytes.clear()
+    v.fixed_count = 0
+    if v.phys_type == .ByteArray { v.offsets.push(0) }
+}
+
+/// Bytes of value `i` in a `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` or `INT96` column.
+pub fn Values.bytes_at(v: Values, i: u64) -> [u8] from { v } {
+    if v.phys_type == .ByteArray {
+        return v.bytes.view_of()[v.offsets[i]..v.offsets[i + 1]]
+    }
+    v.bytes.view_of()[i * v.width..(i + 1) * v.width]
+}
+
+/// One leaf column's data for a run of rows.
+@derive(Eq, Show)
+pub struct Column {
+    pub values: Values,
+    /// One level for each value or null, or empty when the column can't hold nulls.
+    pub def_levels: Vec<u16> = [],
+    /// One level for each value or null, or empty when the column isn't repeated.
+    pub rep_levels: Vec<u16> = [],
+    pub max_def: u64 = 0,
+    pub max_rep: u64 = 0,
+    pub num_rows: u64 = 0,
+}
+
+pub fn Column.for_leaf(leaf: LeafColumn) -> Column {
+    Column { values: Values.new(leaf.phys_type, leaf.type_length), max_def: leaf.max_def, max_rep: leaf.max_rep }
+}
+
+/// Number of values and nulls together.
+pub fn Column.num_slots(c: Column) -> u64 {
+    if c.max_def > 0 { c.def_levels.len() } else { c.values.len() }
+}
+
+pub fn Column.null_count(c: Column) -> u64 {
+    c.num_slots() - c.values.len()
+}

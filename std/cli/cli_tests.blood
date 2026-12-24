@@ -3773,3 +3773,44 @@ test "unsuffixed negative integer defaults parse and render in help" {
     assert h.contains("[default: -20]")
     assert h.contains("[default: -9223372036854775808]")
 }
+
+/// Exercises negatable and explicit defaults on optional boolean and toggle flags.
+@derive(cli.Command, Copy)
+priv struct OptBoolFlags {
+    @cli.Command(negatable: true)
+    priv heading: Option<bool> = .None,
+    @cli.Command(negatable: true)
+    priv flag: Option<bool>,
+    @cli.Command(negatable: true, default: "false")
+    priv opt_off: Option<bool>,
+    @cli.Command(negatable: true, default: "true")
+    priv opt_on: Option<bool>,
+    @cli.Command(negatable: true)
+    priv toggle: Option<cli.Toggle>,
+    @cli.Command(negatable: true, default: "false")
+    priv toggle_off: Option<cli.Toggle>,
+}
+
+test "derived Option<bool> and Option<cli.Toggle> handle negatable and explicit false default" {
+    let empty = cli.parse<cli.tests.OptBoolFlags>([])?
+    assert empty.heading is .None
+    assert empty.flag is .None
+    assert empty.opt_off == .Some(false)
+    assert empty.opt_on == .Some(true)
+    assert empty.toggle is .None
+    assert empty.toggle_off == .Some(cli.Toggle { on: false })
+
+    let set = cli.parse<cli.tests.OptBoolFlags>([
+        "--heading", "--no-flag", "--opt-off", "--no-opt-on", "--toggle=false", "--toggle-off",
+    ])?
+    assert set.heading == .Some(true)
+    assert set.flag == .Some(false)
+    assert set.opt_off == .Some(true)
+    assert set.opt_on == .Some(false)
+    assert set.toggle == .Some(cli.Toggle { on: false })
+    assert set.toggle_off == .Some(cli.Toggle { on: true })
+
+    let neg = cli.parse<cli.tests.OptBoolFlags>(["--no-heading", "--no-toggle"])?
+    assert neg.heading == .Some(false)
+    assert neg.toggle == .Some(cli.Toggle { on: false })
+}

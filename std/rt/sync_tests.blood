@@ -13380,3 +13380,298 @@ test "idle telemetry gate, backoff, and rescue wake invariants keep timed waits 
         assert (st_resume & 127) == 0 && ((st_resume >> 8) & 255) == 0
     }
 }
+
+@derive(Copy)
+priv enum HeldLockKind {
+    Mutex,
+    Semaphore,
+    AllMutex,
+}
+
+/// One arm of the deterministic held-lock `par_map` / `all` test: the holder's own slot waits until
+/// a peer carrier claims the sibling arm, then finishes immediately so the holder enters its join
+/// while the peer stays parked on `release_peer`.
+priv fn held_det_arm(
+    holder_slot: u64, peer_in_par: std.sync.WaitFlag, release_peer: std.sync.WaitFlag,
+) -> u64 {
+    if pool_slot() == holder_slot {
+        let t0 = std.rt.monotonic_ns()
+        while !peer_in_par.is_set() && sub_sat_u64(std.rt.monotonic_ns(), t0) < 3_000_000_000 {
+            pool_yield()
+        }
+        return 1
+    }
+    peer_in_par.notify_all()
+    if !release_peer.wait_timeout(5_000_000_000) { r5_child_exit(82) }
+    1
+}
+
+/// Runs the inner parallel section under `m` or `s` for [[held_lock_par_map_det_child]].
+priv fn held_det_run_inner(
+    kind: HeldLockKind, holder_slot: u64, peer_in_par: std.sync.WaitFlag,
+    release_peer: std.sync.WaitFlag,
+) -> u64 needs { std.tasks.Tasks } {
+    match kind {
+        .AllMutex => {
+            let (a, b) = all {
+                held_det_arm(holder_slot, peer_in_par, release_peer),
+                held_det_arm(holder_slot, peer_in_par, release_peer),
+            }
+            a + b
+        },
+        .Mutex | .Semaphore => {
+            let xs: [u64; 2] = [0, 1]
+            let ys = std.tasks.par_map(xs) { _x =>
+                held_det_arm(holder_slot, peer_in_par, release_peer)
+            }
+            ys[0] + ys[1]
+        },
+    }
+}
+
+/// Acquires `m` or `s` and runs [[held_det_run_inner]] (named fn so `m.with` stays outside `fork`).
+priv fn held_det_holder_body(
+    kind: HeldLockKind, m: std.sync.Mutex<u64>, s: std.sync.Semaphore,
+    seen: std.sync.Atomic<u64>, hs: u64, peer_in_par: std.sync.WaitFlag,
+    release_peer: std.sync.WaitFlag,
+) needs { std.tasks.Tasks } {
+    match kind {
+        .Semaphore => {
+            s.acquire(1)
+            let add = held_det_run_inner(kind, hs, peer_in_par, release_peer)
+            let _ = seen.fetch_add(add, .AcqRel)
+            s.release(1)
+        },
+        .Mutex | .AllMutex => {
+            m.with { mut v => v += held_det_run_inner(kind, hs, peer_in_par, release_peer) }
+        },
+    }
+}
+
+/// Acquires `m` or `s` and adds 100 (named fn so `m.with` stays outside `fork`).
+priv fn held_det_contender_body(
+    kind: HeldLockKind, m: std.sync.Mutex<u64>, s: std.sync.Semaphore,
+    seen: std.sync.Atomic<u64>,
+) {
+    match kind {
+        .Semaphore => {
+            s.acquire(1)
+            let _ = seen.fetch_add(100, .AcqRel)
+            s.release(1)
+        },
+        .Mutex | .AllMutex => {
+            m.with { mut v => v += 100 }
+        },
+    }
+}
+
+/// Deterministic regression for #4416 on a full 3-slot pool (`pool_carriers_full`): a worker
+/// holding a `Mutex` or `Semaphore` permit while waiting in `par_map` (or `all`) must deep-park and
+/// ignore an unrelated queued sibling that asks for the same lock or permit, even after an explicit
+/// wakeup.
+priv fn held_lock_par_map_det_child(kind: HeldLockKind) -> i32 {
+    if sync02_fixed_pool(3) != 3 { return 70 }
+    let page = pool_at(0)
+    let m = std.sync.Mutex.new(0u64)
+    let s = std.sync.Semaphore.new(1)
+    let seen = std.sync.Atomic.new(0u64)
+    let holder_slot = std.sync.Atomic.new(0u64)
+    let contender_started = std.sync.Atomic.new(0u64)
+    let h_started = std.sync.WaitFlag.new()
+    let p_started = std.sync.WaitFlag.new()
+    let p_go = std.sync.WaitFlag.new()
+    let h_go = std.sync.WaitFlag.new()
+    let peer_in_par = std.sync.WaitFlag.new()
+    let release_peer = std.sync.WaitFlag.new()
+    let rc: i32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let holder = fork {
+                let hs = pool_slot()
+                holder_slot.store(hs, .Release)
+                h_started.notify_all()
+                if !h_go.wait_timeout(5_000_000_000) { r5_child_exit(83) }
+                held_det_holder_body(kind, m, s, seen, hs, peer_in_par, release_peer)
+            }
+            if !h_started.wait_timeout(5_000_000_000) { r5_child_exit(71) }
+            let primer = fork {
+                p_started.notify_all()
+                if !p_go.wait_timeout(5_000_000_000) { r5_child_exit(84) }
+            }
+            if !p_started.wait_timeout(5_000_000_000) { r5_child_exit(72) }
+            p_go.notify_all()
+            primer.join_ok()
+            if !pool_carriers_full(page) { r5_child_exit(73) }
+            let hs = holder_slot.load(.Acquire)
+            if hs == 0 || hs >= 3 { r5_child_exit(74) }
+            h_go.notify_all()
+            if !peer_in_par.wait_timeout(5_000_000_000) { r5_child_exit(75) }
+            let bit = 1u64 << hs
+            let dh = page_deque_at(page, hs)
+            let t0 = std.rt.monotonic_ns()
+            let (wl0, init_shallow) = loop {
+                let wl = std.rt.atomic_load_at<u64>(dh + DQ_WAIT_LIVE, .Acquire)
+                let pk = std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .Acquire)
+                let dpk = std.rt.atomic_load_at<u64>(page + POOL_DEEP_PARKED_OFF, .Acquire)
+                if wl != 0 && ((pk | dpk) & bit) != 0 { break (wl, (pk & bit) != 0) }
+                if sub_sat_u64(std.rt.monotonic_ns(), t0) > 3_000_000_000 { break (0, false) }
+                pool_yield()
+            }
+            if wl0 == 0 { r5_child_exit(76) }
+            // Queue an unrelated outer sibling requesting the held lock/permit, then force a full
+            // wake -> rescan -> repark cycle verified by `DQ_WAIT_SEQ` advancing across both
+            // `pool_wait_meta_clear` (+2) and `pool_wait_meta_set` (+2).
+            let contender = fork {
+                contender_started.store(1, .Release)
+                held_det_contender_body(kind, m, s, seen)
+            }
+            let seq0 = std.rt.atomic_load_at<u64>(dh + DQ_WAIT_SEQ, .SeqCst)
+            pool_wake_at(page, hs)
+            let t1 = std.rt.monotonic_ns()
+            let last_poke = t1
+            let saw_shallow = init_shallow
+            let reparked_deep = loop {
+                let seq1 = std.rt.atomic_load_at<u64>(dh + DQ_WAIT_SEQ, .Acquire)
+                let wl = std.rt.atomic_load_at<u64>(dh + DQ_WAIT_LIVE, .Acquire)
+                let pk = std.rt.atomic_load_at<u64>(page + POOL_PARKED_OFF, .Acquire)
+                let dpk = std.rt.atomic_load_at<u64>(page + POOL_DEEP_PARKED_OFF, .Acquire)
+                if (pk & bit) != 0 { saw_shallow = true }
+                if seq1 >= seq0 + 4 && (seq1 & 1) == 0 && wl == wl0
+                    && (dpk & bit) != 0 && (pk & bit) == 0
+                {
+                    break true
+                }
+                let now = std.rt.monotonic_ns()
+                if sub_sat_u64(now, t1) > 3_000_000_000 { break false }
+                if sub_sat_u64(now, last_poke) >= 50_000_000 {
+                    pool_wake_at(page, hs)
+                    last_poke = now
+                }
+                pool_yield()
+            }
+            if saw_shallow || !reparked_deep { r5_child_exit(77) }
+            if contender_started.load(.Acquire) != 0 { r5_child_exit(78) }
+            release_peer.notify_all()
+            holder.join_ok()
+            contender.join_ok()
+            0
+        }
+    }
+    let total = std.sync.Mutex.into_inner(move m) + seen.load(.Acquire)
+    let _ = std.sync.Atomic.into_inner(move seen)
+    let _ = std.sync.Atomic.into_inner(move holder_slot)
+    let _ = std.sync.Atomic.into_inner(move contender_started)
+    std.sync.WaitFlag.close(move h_started)
+    std.sync.WaitFlag.close(move p_started)
+    std.sync.WaitFlag.close(move p_go)
+    std.sync.WaitFlag.close(move h_go)
+    std.sync.WaitFlag.close(move peer_in_par)
+    std.sync.WaitFlag.close(move release_peer)
+    if rc != 0 { rc } else if total != 102 { 79 } else { 0 }
+}
+
+/// Small CPU step used by [[held_lock_par_map_stress_child]] to overlap `par_map` chunks.
+priv fn held_stress_step(x: u64) -> u64 {
+    let s = x
+    for i in 0..20_000u64 {
+        s = std.u64.wrapping_add(std.u64.wrapping_mul(s, 6364136223846793005), i)
+    }
+    1 + s / std.u64.MAX
+}
+
+/// Inner 2-item `par_map` (named fn so the inner closure stays outside the outer `par_map`).
+priv fn held_stress_pair(x: u64) -> u64 needs { std.tasks.Tasks } {
+    let pair: [u64; 2] = [x, x + 10]
+    let zs = std.tasks.par_map(pair) { z => held_stress_step(z) }
+    zs[0] + zs[1]
+}
+
+/// Nested `par_map` sum (4 outer x 2 inner = 8) so the stress test also covers nested liveness.
+priv fn held_stress_total(xs: [u64]) -> u64 needs { std.tasks.Tasks } {
+    let ys = std.tasks.par_map(xs) { x => held_stress_pair(x) }
+    let n: u64 = 0
+    for y in ys { n += y }
+    n
+}
+
+/// One contended task of [[held_lock_par_map_stress_child]] (named fn for `m.with`).
+priv fn held_stress_one(
+    kind: HeldLockKind, m: std.sync.Mutex<u64>, s: std.sync.Semaphore,
+    seen: std.sync.Atomic<u64>, xs: [u64],
+) needs { std.tasks.Tasks } {
+    match kind {
+        .Semaphore => {
+            s.acquire(1)
+            let _ = seen.fetch_add(held_stress_total(xs), .AcqRel)
+            s.release(1)
+        },
+        .Mutex | .AllMutex => {
+            m.with { mut v => v += held_stress_total(xs) }
+        },
+    }
+}
+
+/// Concurrent regression for #4416 on a saturated 4-slot pool: 20 tasks contend on one `Mutex` or
+/// `Semaphore` and run a nested `par_map` while holding it.
+priv fn held_lock_par_map_stress_child(kind: HeldLockKind) -> i32 {
+    if sync02_fixed_pool(4) != 4 { return 80 }
+    let xs: [u64; 4] = [1, 2, 3, 4]
+    for _round in 0..10 {
+        let m = std.sync.Mutex.new(0u64)
+        let s = std.sync.Semaphore.new(1)
+        let seen = std.sync.Atomic.new(0u64)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.for_n_unordered(20, 20) { _i =>
+                held_stress_one(kind, m, s, seen, xs)
+            }
+        }
+        let got = std.sync.Mutex.into_inner(move m) + seen.load(.Acquire)
+        let _ = std.sync.Atomic.into_inner(move seen)
+        if got != 160 { return 81 }
+    }
+    0
+}
+
+@derive(Copy)
+priv enum HeldRunMode {
+    Deterministic,
+    Stress,
+}
+
+/// Runs one #4416 child scenario under a 15-second `alarm` so a hang never stalls CI.
+priv fn held_lock_run_child(
+    kind: HeldLockKind, mode: HeldRunMode,
+) -> i32 needs { std.test.Asserts } fails { std.os.Errno } {
+    provide { A17WaitUnwindChild } {
+        let pid = A17WaitUnwindChild.fork()
+        assert pid >= 0
+        if pid == 0 {
+            let _ = A17WaitUnwindChild.alarm(15)
+            let code = match mode {
+                .Deterministic => held_lock_par_map_det_child(kind),
+                .Stress => held_lock_par_map_stress_child(kind),
+            }
+            A17WaitUnwindChild.exit_now(code)
+        }
+        let st = std.sys.SpawnStatus { value: 0 }
+        loop {
+            let got: std.os.Attempt<i32> = try {
+                .Done(A17WaitUnwindChild.waitpid(pid, mut st, 0)?)
+            } catch {
+                std.os.Errno { code } => std.os.interrupted<i32>(code),
+            }
+            if std.os.settle(got)? is .Some { break }
+        }
+        assert (st.value & 127) == 0
+        (st.value >> 8) & 255
+    }
+}
+
+test "par_map and all under a held Mutex or Semaphore never run unrelated jobs when pool is full" {
+    if std.os.target_os() >= 2 { return }
+    assert (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) == 0
+    assert held_lock_run_child(.Mutex, .Deterministic)? == 0
+    assert held_lock_run_child(.Semaphore, .Deterministic)? == 0
+    assert held_lock_run_child(.AllMutex, .Deterministic)? == 0
+    assert held_lock_run_child(.Mutex, .Stress)? == 0
+    assert held_lock_run_child(.Semaphore, .Stress)? == 0
+}

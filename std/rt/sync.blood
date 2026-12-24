@@ -4459,8 +4459,9 @@ priv fn pool_blocking_retry_slice_ns_on(page: u64) -> u64 {
 }
 
 /// Whether no additional carrier thread can currently start on `page` (either every slot up to
-/// `POOL_WIDTH_OFF` is spawned or the shared OS-thread budget is exhausted): a waiter without a
-/// specific boxed task then helps with any job, since no new carrier can take its token.
+/// `POOL_WIDTH_OFF` is spawned or the shared OS-thread budget is exhausted): a widening waiter
+/// ([[WaitHelp.WidenWhenFull]], such as [[pool_wait_place]]) then helps with any job, since no new
+/// carrier can take its token.
 @overflow(trap)
 priv fn pool_carriers_full(page: u64) -> bool {
     let sp: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.SeqCst);
@@ -4469,8 +4470,8 @@ priv fn pool_carriers_full(page: u64) -> bool {
 }
 
 /// Once every carrier slot (or shared budget) is full, wakes live waiters deep-parked on their own
-/// subtree so they recheck: they may now help with any job ([[pool_wait_local]]). Pairs with the
-/// recheck after the deep mark in [[pool_park_inner_on]].
+/// scope so widening waiters recheck and may now help with any job ([[pool_wait_local]]). Pairs
+/// with the recheck after the deep mark in [[pool_park_inner_on]].
 @overflow(trap)
 priv fn pool_full_wake_deep_on(page: u64) {
     std.sync.fence(std.sync.Ordering.SeqCst)
@@ -8421,7 +8422,7 @@ priv fn pool_deques_top_hold_on(page: u64, want_live: u64, want_cell: u64, want_
 fn pool_runnable_on(page: u64, me: u64, d: u64, live: u64, cell: u64, local_only: bool) -> bool {
     if pool_recoverable_wait(live) || local_only {
         if pool_owns_run(d, live, cell) { return true }
-        // The awaited subtree's own jobs stay runnable at any help depth ([[pool_help_on]]) and
+        // Matching jobs of the awaited scope stay runnable at any help depth ([[pool_help_on]]) and
         // whatever this slot's `IoSlot` holds: the waiter is about to park on them, so it cannot
         // go back to its `IoSlot` turn until they finish. Only unrelated work defers to the turn.
         let want_tag: u32 = if me == 0 { current_root_tag(page) } else { 0 };
@@ -8434,14 +8435,27 @@ fn pool_runnable_on(page: u64, me: u64, d: u64, live: u64, cell: u64, local_only
     pool_any_work_on(page)
 }
 
+/// Whether a waiter on `(live, cell)` stays on its own `live` scope's jobs or widens to unrelated
+/// queued jobs once [[pool_carriers_full]] holds.
+@derive(Copy)
+priv enum WaitHelp {
+    /// Run only jobs matching `(live, cell)`, even when no further carrier can start.
+    OwnOnly,
+    /// Run matching jobs first, then widen to unrelated jobs once [[pool_carriers_full]] holds
+    /// (unless `cell != 0`, past [[HELP_DEPTH_MAX]], or inside a recoverable export).
+    WidenWhenFull,
+}
+
 /// Runs one job this thread can find on `page`: its own newest, else (while it is not too deep in
-/// stolen jobs) another thread's oldest. `top` is a worker between jobs, whose sanitized runs tear its
-/// arena down after every job. A waiter on `(live, cell)` helps only its own subtree; when
-/// `cell != 0` (joining one boxed task), it strictly matches exact `(live, cell)` across its local
-/// bottom, the injector, and active deque tops and never widens to arbitrary siblings even when
+/// stolen jobs) another thread's oldest. `top` is a worker between jobs, whose sanitized runs tear
+/// its arena down after every job. A waiter on `(live, cell)` checks matching jobs across its local
+/// bottom, the injector, and active deque tops/interiors first; when `help` is `.OwnOnly` or
+/// `cell != 0` (joining one boxed task), it never widens to unrelated jobs even when
 /// [[pool_carriers_full]] holds. Whether it ran one.
 @overflow(trap)
-priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64) -> bool {
+priv fn pool_help_on(
+    page: u64, me: u64, top: bool, live: u64, cell: u64, help: WaitHelp = .WidenWhenFull,
+) -> bool {
     let d: u64 = page_deque_at(page, me);
     // The awaited task/scope's own jobs first, wherever they wait; anything else only once widened.
     let mine = live == 0 || pool_owns_run(d, live, cell)
@@ -8450,7 +8464,9 @@ priv fn pool_help_on(page: u64, me: u64, top: bool, live: u64, cell: u64) -> boo
     let search_peers: bool = live != 0 && (cell != 0 || !pool_recoverable_wait(live));
     if search_peers && pool_help_steal_own_on(page, me, d, live, cell, top) { return true }
     if search_peers && pool_help_interior_on(page, me, d, live, cell, top) { return true }
-    if pool_recoverable_wait(live) || (!top && pool_wait_local(page, d, live, cell)) { return false }
+    if pool_recoverable_wait(live) || (!top && pool_wait_local(page, d, live, cell, help)) {
+        return false
+    }
     let depth: u64 = rt_load_u64(d, DQ_HELP);
     let want_tag: u32 = if me == 0 { current_root_tag(page) } else { 0 };
     if !mine && pool_pop_run_on(page, me, d, top) { return true }
@@ -8494,11 +8510,15 @@ priv fn pool_help_inj_own_on(page: u64, me: u64, d: u64, live: u64, cell: u64, t
 }
 
 /// Whether a waiter on `(live, cell)` runs only matching work instead of widening to arbitrary
-/// siblings/strangers: always true when joining a specific boxed task (`cell != 0`), past
-/// `HELP_DEPTH_MAX`, inside a recoverable export, or while another carrier slot can still start.
+/// siblings/strangers: always true when `help` is `.OwnOnly`, when joining a specific boxed task
+/// (`cell != 0`), past `HELP_DEPTH_MAX`, inside a recoverable export, or while another carrier slot
+/// can still start.
 @overflow(trap)
-priv fn pool_wait_local(page: u64, d: u64, live: u64, cell: u64) -> bool {
-    live != 0 && (cell != 0 || rt_load_u64(d, DQ_HELP) >= HELP_DEPTH_MAX || pool_recoverable_wait(live) || !pool_carriers_full(page))
+priv fn pool_wait_local(
+    page: u64, d: u64, live: u64, cell: u64, help: WaitHelp = .WidenWhenFull,
+) -> bool {
+    live != 0 && (help is .OwnOnly || cell != 0 || rt_load_u64(d, DQ_HELP) >= HELP_DEPTH_MAX
+        || pool_recoverable_wait(live) || !pool_carriers_full(page))
 }
 
 /// Runs a locally popped job carrying [[JOB_PAY_MIGRATED_BIT]] while recording `job.live` in
@@ -9081,10 +9101,11 @@ priv fn pool_ext_help_deques_on(page: u64, live: u64, cell: u64) -> bool {
 }
 
 
-/// Runs jobs until the wait [[pool_waited]] names is over: its own subtree only (and when
-/// `cell != 0`, only that joined boxed task — never a same-scope sibling), stealing only once no
-/// further carrier can start ([[pool_wait_local]]). A recoverable export runs only this scope's own
-/// jobs. Out of work, it pauses briefly in user space, gives its runnable token to a carrier
+/// Runs jobs until the wait [[pool_waited]] names is over: direct jobs matching `live` (and when
+/// `cell != 0`, only that joined boxed task, never a same-scope sibling) across local, injector,
+/// and peer deques first, widening to unrelated jobs only once no further carrier can start
+/// ([[pool_wait_local]]). A recoverable export runs only this scope's own jobs. Out of work, it
+/// pauses briefly in user space, gives its runnable token to a carrier
 /// ([[pool_p_handoff]]), then parks on its own futex wake word, tagged on the live word so the child
 /// whose end it waits for wakes it, and takes its token back when it wakes. A thread with no slot
 /// runs matching injected jobs ([[pool_inj_run_on]]) or steals/claims matching peer-deque jobs
@@ -9093,6 +9114,21 @@ priv fn pool_ext_help_deques_on(page: u64, live: u64, cell: u64) -> bool {
 /// [[pool_wait_check_trap]] may re-trap into an enclosing `@export`.
 @overflow(trap)
 pub fn pool_wait(live: u64, cell: u64, cap: u64) {
+    pool_wait_with(live, cell, cap, .WidenWhenFull)
+}
+
+/// Like [[pool_wait]], but runs only direct jobs counted on `live`, even once
+/// [[pool_carriers_full]] holds. This prevents the wait itself from running an unrelated queued job
+/// inline that may contend for a `Mutex`, `Semaphore` permit, or other resource held by the caller.
+@overflow(trap)
+pub fn pool_wait_own(live: u64, cap: u64) {
+    pool_wait_with(live, 0, cap, .OwnOnly)
+}
+
+/// Shared body of [[pool_wait]], [[pool_wait_own]], and [[task_native_join]] parameterized by
+/// [[WaitHelp]].
+@overflow(trap)
+priv fn pool_wait_with(live: u64, cell: u64, cap: u64, help: WaitHelp) {
     if pool_waited(live, cell, cap) {
         pool_slot0_release();
         pool_wait_check_trap(live, cell);
@@ -9131,7 +9167,7 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
             // rescans avoids cache-line churn while the owning carrier runs the job; waking from
             // a park restarts at `spins == 0`.
             if (cell == 0u64 || spins == 0u64 || spins >= SPIN_SCANS)
-                && pool_help_on(page, me, false, live, cell)
+                && pool_help_on(page, me, false, live, cell, help)
             {
                 continue(0, woken_ext)
             }
@@ -9148,11 +9184,11 @@ pub fn pool_wait(live: u64, cell: u64, cap: u64) {
         }
         let gave = me < POOL_MAX_SLOTS && pool_p_release_on(page, me);
         let ext: bool = if me < POOL_MAX_SLOTS {
-            pool_park_on(page, me, live, cell, cap)
+            pool_park_on(page, me, live, cell, cap, help)
         } else {
-            let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap);
+            let _ = pool_park_ext_on(page, POOL_MAX_SLOTS, live, cell, cap, help)
             false
-        };
+        }
         if gave && !defer_s0 { pool_p_retake(page, me) }
         continue(0, woken_ext || ext)
     }
@@ -9181,9 +9217,10 @@ priv const PLACE_SLICE_NS: u64 = 50_000_000;
 /// meanwhile, since the places other children free would stay empty until that job ends, and the job
 /// may wait for a child the owner has yet to fork. It lends its token to a carrier ([[park_point]]).
 ///
-/// Once no further carrier can start ([[pool_carriers_full]]) it runs jobs after all, as every other
-/// wait does then, since the queued ones may have nobody else to run them. For a single place it
-/// always does: there every child must end before the next fork.
+/// Once no further carrier can start ([[pool_carriers_full]]) it falls back to [[pool_wait]] and
+/// may run other queued jobs (including nested descendant scopes), since queued jobs may have
+/// nobody else to run them. For a single place it always does: there every child must end before
+/// the next fork.
 @overflow(trap)
 pub fn pool_wait_place(live: u64, cap: u64) {
     let page: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0);
@@ -9606,7 +9643,7 @@ pub fn task_native_join(task_id: u64, cell: u64) {
         return ()
     }
     if tag == TASK_ID_SCHED_POOL {
-        pool_wait(live, cell, 1u64);
+        pool_wait_with(live, cell, 1, .OwnOnly)
     } else if tag == TASK_ID_SCHED_BLOCKING {
         blocking_wait(live, cell, 1u64);
     } else {
@@ -9704,15 +9741,20 @@ priv fn pool_slot_peek(page: u64) -> u64 {
 /// before the park is never lost. Returns `true` when a non-deep parked slot's `POOL_PARKED_OFF` bit
 /// was cleared externally.
 @overflow(trap)
-priv fn pool_park_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> bool {
-    pool_park_inner_on(page, me, live, cell, cap, 0).0
+priv fn pool_park_on(
+    page: u64, me: u64, live: u64, cell: u64, cap: u64, help: WaitHelp = .WidenWhenFull,
+) -> bool {
+    pool_park_inner_on(page, me, live, cell, cap, 0, help).0
 }
 
 /// [[pool_park_on]] for at most `idle_ns` (`0`: until woken). Returns
 /// `(woken_ext, did_park, seq_changed)` so [[pool_park_idle_on]] only treats an un-woken, timed-out
 /// sleep whose wake sequence stayed unchanged as an idle timeout.
 @overflow(trap)
-priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, idle_ns: u64) -> (bool, bool, bool) {
+priv fn pool_park_inner_on(
+    page: u64, me: u64, live: u64, cell: u64, cap: u64, idle_ns: u64,
+    help: WaitHelp = .WidenWhenFull,
+) -> (bool, bool, bool) {
     let d: u64 = page_deque_at(page, me);
     let wake: u64 = d + DQ_WAKE;
     let seq: u32 = std.rt.atomic_load_at<u32>(wake, std.sync.Ordering.SeqCst);
@@ -9728,9 +9770,9 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
             if won { break 1 }
         };
         if state == 0 { return (false, false, false) }
-        if state == 2 { return (pool_park_ext_on(page, me, live, cell, cap), true, false) }
+        if state == 2 { return (pool_park_ext_on(page, me, live, cell, cap, help), true, false) }
     }
-    let deep: bool = pool_wait_local(page, d, live, cell);
+    let deep = pool_wait_local(page, d, live, cell, help)
     let park_word: u64 = if deep {
         page_mask_word_at(page, POOL_DEEP_PARKED_OFF, CH_DEEP_PARKED_OFF, me >> 6u64)
     } else {
@@ -9743,8 +9785,8 @@ priv fn pool_park_inner_on(page: u64, me: u64, live: u64, cell: u64, cap: u64, i
     if me > 0u64 && pool_slot_holds_p_seqcst(page, me) { let _ = pool_p_release_on(page, me) }
     let over: bool = live != 0 && pool_waited(live, cell, cap);
     let work: bool = pool_runnable_on(page, me, d, live, cell, deep) && (live != 0 || pool_p_free(page) != 0);
-    // The last carrier slot filled after this waiter chose a deep park: it may help anyone now.
-    let widened: bool = deep && !pool_wait_local(page, d, live, cell);
+    // The last carrier slot filled after a widening waiter chose a deep park: it may widen now.
+    let widened = deep && !pool_wait_local(page, d, live, cell, help)
     let did_park: bool = !over && !work && !widened;
     if did_park {
         let rns: u64 = if live != 0 { pool_wait_slice_ns_on(page) } else { 0 };
@@ -11324,10 +11366,12 @@ priv fn pool_inj_holds_tag_on(page: u64, want_tag: u32) -> bool {
 /// so deque work is never stranded on 2-slot or full-width pools. Returns `true` when a non-deep
 /// in-pool waiter's `POOL_PARKED_OFF` bit was cleared externally.
 @overflow(trap)
-priv fn pool_park_ext_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> bool {
+priv fn pool_park_ext_on(
+    page: u64, me: u64, live: u64, cell: u64, cap: u64, help: WaitHelp = .WidenWhenFull,
+) -> bool {
     let in_pool: bool = me < POOL_MAX_SLOTS && pool_slot_chunk_ready(page, me);
     let d: u64 = if in_pool { page_deque_at(page, me) } else { 0u64 };
-    let deep: bool = in_pool && pool_wait_local(page, d, live, cell);
+    let deep = in_pool && pool_wait_local(page, d, live, cell, help)
     let park_word: u64 = if !in_pool {
         0u64
     } else if deep {
@@ -11353,7 +11397,7 @@ priv fn pool_park_ext_on(page: u64, me: u64, live: u64, cell: u64, cap: u64) -> 
                 && (pool_deques_top_hold_on(page, live, cell, 0)
                     || pool_deques_interior_hold_on(page, live, cell, 0)))
     } else { pool_runnable_on(page, me, d, live, cell, deep) };
-    let widened = deep && !pool_wait_local(page, d, live, cell)
+    let widened = deep && !pool_wait_local(page, d, live, cell, help)
     let sliced_ext: bool = false;
     if !over && !work && !widened {
         let rns: u64 = pool_wait_slice_ns_on(page);

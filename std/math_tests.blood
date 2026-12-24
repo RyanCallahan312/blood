@@ -1724,7 +1724,11 @@ test "f32 and f64 clamp, lerp, and smoothstep handle endpoints, overflow, and sp
         (5.0, 5.0, 0.37, 5.0), (1.0, inf64, 0.5, inf64), (1.0, 2.0, inf64, inf64), (1.0, 2.0, ninf64, ninf64),
     ]
     for (a, b, tv, want) in lerp64 { assert std.f64.black_box(a).lerp(std.f64.black_box(b), tv) == want }
-    for (a, b, tv) in [(5.0f64, 5.0f64, inf64), (inf64, inf64, 0.5), (std.f64.NAN, 1.0, 1.0), (1.0, std.f64.NAN, 0.0), (5.0, 5.0, std.f64.NAN)] {
+    let lerp64_nan: [(f64, f64, f64); 4] = [
+        (5.0, 5.0, inf64), (std.f64.NAN, 1.0, 1.0),
+        (1.0, std.f64.NAN, 0.0), (5.0, 5.0, std.f64.NAN),
+    ]
+    for (a, b, tv) in lerp64_nan {
         assert std.f64.black_box(a).lerp(b, tv).is_nan()
     }
     for (a, b, tv, want) in [(1.0f32, 5.0f32, 0.25f32, 2.0f32), (1.0, 1.0e-20, 1.0, 1.0e-20), (-1.0e38, 1.0e38, 0.5, 0.0), (2.0, 4.0, -0.5, 1.0), (2.0, 4.0, 1.5, 5.0)] {
@@ -2044,9 +2048,10 @@ priv fn check_scalar_laws64(x: f64, y: f64, a_ord: f64, b_ord: f64, a_fin: f64, 
         assert clamped >= lo
         assert clamped <= hi
     }
-    assert a_fin.lerp(b_fin, 0.0) == a_fin
-    assert a_fin.lerp(b_fin, 1.0) == b_fin
-    assert a_fin.lerp(a_fin, t_fin) == a_fin
+    assert a_fin.lerp(b_fin, 0.0).to_bits() == a_fin.to_bits()
+    assert a_fin.lerp(b_fin, -0.0).to_bits() == a_fin.to_bits()
+    assert a_fin.lerp(b_fin, 1.0).to_bits() == b_fin.to_bits()
+    assert a_fin.lerp(a_fin, t_fin).to_bits() == a_fin.to_bits()
     let lo_f = std.f64.minimum(a_fin, b_fin)
     let hi_f = std.f64.maximum(a_fin, b_fin)
     let mid = lo_f.lerp(hi_f, u)
@@ -2112,9 +2117,10 @@ priv fn check_scalar_laws32(x: f32, y: f32, a_ord: f32, b_ord: f32, a_fin: f32, 
     let hi = std.f32.maximum(a_ord, b_ord)
     let clamped = x.clamp(lo, hi)
     if x.is_nan() { assert clamped.is_nan() } else { assert clamped.to_bits() == std.num.clamp(x, lo, hi).to_bits() }
-    assert a_fin.lerp(b_fin, 0.0) == a_fin
-    assert a_fin.lerp(b_fin, 1.0) == b_fin
-    assert a_fin.lerp(a_fin, t_fin) == a_fin
+    assert a_fin.lerp(b_fin, 0.0).to_bits() == a_fin.to_bits()
+    assert a_fin.lerp(b_fin, -0.0).to_bits() == a_fin.to_bits()
+    assert a_fin.lerp(b_fin, 1.0).to_bits() == b_fin.to_bits()
+    assert a_fin.lerp(a_fin, t_fin).to_bits() == a_fin.to_bits()
     let lo_f = std.f32.minimum(a_fin, b_fin)
     let hi_f = std.f32.maximum(a_fin, b_fin)
     let mid = lo_f.lerp(hi_f, u)
@@ -2406,5 +2412,129 @@ test "f64 and f32 atan2 symmetry, f64 inverse trig, and f64 pow identities" (see
             assert_ulp64(std.f64.pow(ax, 2.0), ax * ax, 1)
             assert_ulp64(std.f64.pow(ax, -1.0), 1.0 / ax, 1)
         }
+    }
+}
+
+priv fn lerp32_rt(a: f32, b: f32, t: f32) -> f32 {
+    std.f32.black_box(a).lerp(std.f32.black_box(b), std.f32.black_box(t))
+}
+
+priv fn lerp64_rt(a: f64, b: f64, t: f64) -> f64 {
+    std.f64.black_box(a).lerp(std.f64.black_box(b), std.f64.black_box(t))
+}
+
+test "f32 and f64 lerp handle extrapolation overflow, signed zero, and inf symmetry" {
+    // Same-sign extrapolation where t * (b - a) overflows while the result fits.
+    let p127 = std.f32.from_bits(0x7f00_0000)
+    let p126 = std.f32.from_bits(0x7e80_0000)
+    let p127_half = std.f32.from_bits(0x7f40_0000)
+    let max32 = std.f32.MAX
+    let inf32 = std.f32.INFINITY
+    let ninf32 = std.f32.NEG_INFINITY
+    let nan32_bits = std.f32.NAN.to_bits()
+    assert lerp32_rt(p127, p126, 4.0).to_bits() == 0xff00_0000
+    assert lerp32_rt(-p127, -p126, 4.0).to_bits() == 0x7f00_0000
+    assert lerp32_rt(p127, p127_half, -4.0).to_bits() == 0xff00_0000
+    assert lerp32_rt(max32, max32 * 0.5, 4.0).to_bits() == (-max32).to_bits()
+    assert lerp32_rt(p127, p126, 6.0).to_bits() == ninf32.to_bits()
+
+    let p1023 = std.f64.from_bits(0x7fe0_0000_0000_0000)
+    let p1022 = std.f64.from_bits(0x7fd0_0000_0000_0000)
+    let p1023_half = std.f64.from_bits(0x7fe8_0000_0000_0000)
+    let max64 = std.f64.MAX
+    let inf64 = std.f64.INFINITY
+    let ninf64 = std.f64.NEG_INFINITY
+    let nan64_bits = std.f64.NAN.to_bits()
+    assert lerp64_rt(p1023, p1022, 4.0).to_bits() == 0xffe0_0000_0000_0000
+    assert lerp64_rt(-p1023, -p1022, 4.0).to_bits() == 0x7fe0_0000_0000_0000
+    assert lerp64_rt(p1023, p1023_half, -4.0).to_bits() == 0xffe0_0000_0000_0000
+    assert lerp64_rt(max64, max64 * 0.5, 4.0).to_bits() == (-max64).to_bits()
+    assert lerp64_rt(max64, max64 * 0.5, 6.0).to_bits() == ninf64.to_bits()
+    // Exact -f64.MAX boundary where 2 * (a/2 + t * (d/2)) would double-round to -inf.
+    let p970 = std.f64.from_bits(0x7c90_0000_0000_0000)
+    let p997 = std.f64.from_bits(0x7e40_0000_0000_0000)
+    let t_edge = std.f64.from_bits(0xc1a0_0000_0200_0000)
+    assert lerp64_rt(p970, p997, t_edge).to_bits() == (-max64).to_bits()
+    let t_lo = std.f64.from_bits((4.0f64).to_bits() - 1)
+    let t_hi = std.f64.from_bits((4.0f64).to_bits() + 1)
+    let r_lo = lerp64_rt(p1023, p1022, t_lo)
+    let r_mid = lerp64_rt(p1023, p1022, 4.0)
+    let r_hi = lerp64_rt(p1023, p1022, t_hi)
+    assert r_hi.is_finite()
+    assert r_lo > r_mid
+    assert r_mid > r_hi
+
+    // Signed-zero endpoints, equal endpoints, and subnormals (including overflow path).
+    let nz32 = std.f32.from_bits(std.f32.SIGN)
+    let sub32 = std.f32.from_bits(1)
+    assert lerp32_rt(nz32, 2.0, 0.0).to_bits() == std.f32.SIGN
+    assert lerp32_rt(nz32, 2.0, nz32).to_bits() == std.f32.SIGN
+    assert lerp32_rt(0.0, 2.0, nz32).to_bits() == 0
+    assert lerp32_rt(1.0, nz32, 1.0).to_bits() == std.f32.SIGN
+    assert lerp32_rt(nz32, nz32, 2.0).to_bits() == std.f32.SIGN
+    assert lerp32_rt(nz32, 0.0, 0.0).to_bits() == std.f32.SIGN
+    assert lerp32_rt(nz32, 0.0, 1.0).to_bits() == 0
+    assert lerp32_rt(nz32, 0.0, -1.0).to_bits() == std.f32.SIGN
+    assert lerp32_rt(nz32, 0.0, 0.5).to_bits() == 0
+    assert lerp32_rt(nz32, 0.0, 2.0).to_bits() == 0
+    assert lerp32_rt(nz32, sub32, 0.0).to_bits() == std.f32.SIGN
+
+    let nz64 = std.f64.from_bits(std.f64.SIGN)
+    let sub64 = std.f64.from_bits(1)
+    assert lerp64_rt(nz64, 2.0, 0.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(nz64, 2.0, nz64).to_bits() == std.f64.SIGN
+    assert lerp64_rt(0.0, 2.0, nz64).to_bits() == 0
+    assert lerp64_rt(1.0, nz64, 1.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(nz64, nz64, 2.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(nz64, 0.0, 0.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(nz64, 0.0, 1.0).to_bits() == 0
+    assert lerp64_rt(nz64, 0.0, -1.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(nz64, 0.0, 0.5).to_bits() == 0
+    assert lerp64_rt(nz64, 0.0, 2.0).to_bits() == 0
+    assert lerp64_rt(nz64, sub64, 0.0).to_bits() == std.f64.SIGN
+    assert lerp64_rt(sub64, 2.0, max64).to_bits() == inf64.to_bits()
+    assert lerp64_rt(sub64, 2.0, -max64).to_bits() == ninf64.to_bits()
+
+    // Symmetric non-finite behavior across zero crossings, endpoint flips, and -0.0 / +-inf.
+    let cases32: [(f32, f32, f32, f32); 20] = [
+        (0.0, 1.0, inf32, inf32), (1.0, 0.0, inf32, ninf32), (1.0, 2.0, inf32, inf32),
+        (0.0, 1.0, ninf32, ninf32), (1.0, 0.0, ninf32, inf32), (inf32, 1.0, 1.0, 1.0),
+        (inf32, -1.0, 1.0, -1.0), (inf32, -1.0, 0.0, inf32), (inf32, 1.0, nz32, inf32),
+        (1.0, inf32, 0.0, 1.0), (-1.0, inf32, nz32, -1.0), (ninf32, 1.0, 0.5, ninf32),
+        (inf32, 1.0, 0.5, inf32), (inf32, -1.0, 0.5, inf32), (inf32, inf32, 0.5, inf32),
+        (inf32, ninf32, 2.0, ninf32), (inf32, ninf32, 0.0, inf32), (inf32, ninf32, 1.0, ninf32),
+        (inf32, 1.0, inf32, ninf32), (inf32, 1.0, ninf32, inf32),
+    ]
+    for (a, b, tv, want) in cases32 {
+        assert lerp32_rt(a, b, tv).to_bits() == want.to_bits()
+    }
+    assert lerp32_rt(nz32, 0.0, inf32).to_bits() == nan32_bits
+    assert lerp32_rt(inf32, inf32, 2.0).to_bits() == nan32_bits
+    assert lerp32_rt(inf32, ninf32, 0.5).to_bits() == nan32_bits
+    assert lerp32_rt(std.f32.from_bits(0xffc0_0042), 1.0, 1.0).to_bits() == nan32_bits
+    assert lerp32_rt(1.0, std.f32.from_bits(0x7f80_0001), 0.0).to_bits() == nan32_bits
+
+    let cases64: [(f64, f64, f64, f64); 25] = [
+        (0.0, 1.0, inf64, inf64), (1.0, 0.0, inf64, ninf64), (-2.0, -1.0, inf64, inf64),
+        (0.0, 1.0, ninf64, ninf64), (1.0, 0.0, ninf64, inf64), (inf64, 1.0, 1.0, 1.0),
+        (inf64, -1.0, 1.0, -1.0), (inf64, -1.0, 0.0, inf64), (inf64, 1.0, nz64, inf64),
+        (1.0, inf64, 0.0, 1.0), (-1.0, inf64, nz64, -1.0), (ninf64, 1.0, 0.5, ninf64),
+        (inf64, 1.0, 0.5, inf64), (inf64, -1.0, 0.5, inf64), (inf64, inf64, 0.5, inf64),
+        (ninf64, ninf64, 0.5, ninf64), (inf64, ninf64, 2.0, ninf64), (inf64, ninf64, -1.0, inf64),
+        (inf64, ninf64, 0.0, inf64), (inf64, ninf64, 1.0, ninf64),
+        (inf64, max64, max64, ninf64), (inf64, 1.0, inf64, ninf64), (inf64, 1.0, ninf64, inf64),
+        (1.0, inf64, inf64, inf64), (1.0, inf64, ninf64, ninf64),
+    ]
+    for (a, b, tv, want) in cases64 {
+        assert lerp64_rt(a, b, tv).to_bits() == want.to_bits()
+    }
+    let nan64: [(f64, f64, f64); 7] = [
+        (nz64, 0.0, inf64), (inf64, inf64, 2.0), (inf64, inf64, -1.0),
+        (inf64, ninf64, 0.5), (inf64, inf64, inf64),
+        (std.f64.from_bits(0xfff8_0000_0000_0042), 1.0, 1.0),
+        (1.0, std.f64.from_bits(0x7ff0_0000_0000_0001), 0.0),
+    ]
+    for (a, b, tv) in nan64 {
+        assert lerp64_rt(a, b, tv).to_bits() == nan64_bits
     }
 }

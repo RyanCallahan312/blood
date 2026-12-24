@@ -298,36 +298,43 @@ pub fn std.f64.fma(a: f64, b: f64, c: f64) -> f64 {
 }
 
 /// Linear interpolation between `a` (at `t = 0`) and `b` (at `t = 1`), extrapolating outside
-/// `[0, 1]`. Exact at `t == 0` and `t == 1` for finite endpoints, monotonic on `[0, 1]`,
-/// preserves equal finite endpoints for finite `t`, and avoids spurious overflow in `b - a` when
-/// `a` and `b` have opposite signs. Any NaN or indeterminate infinite operation yields NaN.
+/// `[0, 1]`. Widens non-NaN inputs to `f64` and delegates to [[std.f64.lerp]] so intermediate
+/// differences and extrapolation products do not overflow spuriously, then converts back to `f32`
+/// (monotonic and within ~0.5 ulp, though not strictly single-rounded).
 @inline
 pub fn std.f32.lerp(a: f32, b: f32, t: f32) -> f32 {
     if a.is_nan() || b.is_nan() || t.is_nan() { return std.f32.NAN }
-    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
-        return t * b + (1.0 - t) * a
-    }
-    if t == 1.0 { return b }
-    let x: f32 = a + t * (b - a)
-    if (t > 1.0) == (b > a) {
-        if b > x { b } else { x }
-    } else {
-        if b < x { b } else { x }
-    }
+    std.f64.lerp(a.to_f64(), b.to_f64(), t.to_f64()).to_f32()
 }
 
 /// Linear interpolation between `a` (at `t = 0`) and `b` (at `t = 1`), extrapolating outside
-/// `[0, 1]`. Exact at `t == 0` and `t == 1` for finite endpoints, monotonic on `[0, 1]`,
-/// preserves equal finite endpoints for finite `t`, and avoids spurious overflow in `b - a` when
-/// `a` and `b` have opposite signs. Any NaN or indeterminate infinite operation yields NaN.
+/// `[0, 1]`. Returns canonical `NAN` if any argument is NaN; returns `a` at `t == 0` and `b` at
+/// `t == 1` bit-for-bit (preserving `-0.0`) for all non-NaN arguments; preserves equal finite bit
+/// patterns for finite `t`; is monotonic on `[0, 1]`; and avoids spurious overflow in `b - a` and
+/// `t * (b - a)` when the result fits (using [[std.f64.fma]] when `t * (b - a)` overflows). Other
+/// non-finite inputs follow the symmetric extended-real limit of `(1 - t) * a + t * b`, yielding
+/// canonical `NAN` when equal endpoints meet infinite `t` or opposite infinities cancel for finite
+/// `t`.
 @inline
 pub fn std.f64.lerp(a: f64, b: f64, t: f64) -> f64 {
     if a.is_nan() || b.is_nan() || t.is_nan() { return std.f64.NAN }
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    if t.is_infinite() {
+        return if a == b { std.f64.NAN } else if b > a { t } else { -t }
+    }
+    if a.is_infinite() || b.is_infinite() {
+        let la = if a.is_infinite() { if t < 1.0 { a } else { -a } } else { 0.0 }
+        let lb = if b.is_infinite() { if t > 0.0 { b } else { -b } } else { 0.0 }
+        return if la == -lb { std.f64.NAN } else { la + lb }
+    }
+    if a.to_bits() == b.to_bits() { return a }
     if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) {
         return t * b + (1.0 - t) * a
     }
-    if t == 1.0 { return b }
-    let x: f64 = a + t * (b - a)
+    let d = b - a
+    let p = t * d
+    let x = if p.is_infinite() { std.f64.fma(t, d, a) } else { a + p }
     if (t > 1.0) == (b > a) {
         if b > x { b } else { x }
     } else {

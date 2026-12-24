@@ -642,7 +642,7 @@ test "worktree parent validation checks real directories and propagates fault ki
         let below_path = std.path.join_in(flavor, fail_path, "file.txt")
         let verified: Option<str> = .None
         let below = provide { Fs.StatFault(below_calls, .Some((fail_path, .NotDir))) } {
-            check_worktree_entry_below(root, "sub/file.txt", b"sub/file.txt", flavor, below_path, ix, 0, 0, mut verified)?
+            check_worktree_entry_below(root, "sub/file.txt", b"sub/file.txt", flavor, below_path, ix, 0, 0, .Track, mut verified)?
         }
         assert below is .Some
         let .Some(below_diff) = below else { return }
@@ -655,7 +655,7 @@ test "worktree parent validation checks real directories and propagates fault ki
         defer std.sync.Shared.release_atomic(move zero_calls)
         let zero_verified: Option<str> = .None
         let invalid_below = provide { Fs.StatFault(zero_calls, .None) } {
-            check_worktree_entry_below(root, "/etc", b"/etc", flavor, "/etc", invalid_ix, 0, 0, mut zero_verified)?
+            check_worktree_entry_below(root, "/etc", b"/etc", flavor, "/etc", invalid_ix, 0, 0, .Track, mut zero_verified)?
         }
         assert invalid_below is .Some
         let .Some(invalid_diff) = invalid_below else { return }

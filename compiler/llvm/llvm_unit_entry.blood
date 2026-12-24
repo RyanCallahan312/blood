@@ -1147,8 +1147,8 @@ priv fn entry_emit_main(spec: EntryIrSpec, target: LlvmTarget, buf_flush: Option
             if spec.prop_rt is Option.Some(prt) {
                 push_entry_prop_loop(mut out, dispatch_sym, prt, res, spec.arena, spec.arena_sym, nparams, pal)
             }
-            out.push("tb_done:\n  %tb_r = load i8, ptr $res, align 1\n  %tb_rc = zext i8 %tb_r to i32\n  %tb_ok = icmp eq i8 %tb_r, 0\n  br i1 %tb_ok, label %tb_print, label %tb_exit\ntb_print:\n")
-            out.push("  %pu_0 = call i32 (ptr, ...) @printf(ptr nonnull @.str_unit)\n  %nl = call i32 (ptr, ...) @printf(ptr nonnull @.str_nl)\n  br label %tb_exit\ntb_exit:\n")
+            out.push("tb_done:\n  %tb_r = load i8, ptr $res, align 1\n")
+            out.push("  %tb_rc = zext i8 %tb_r to i32\n")
             "%tb_rc"
         }
     }

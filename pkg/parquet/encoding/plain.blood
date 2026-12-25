@@ -148,7 +148,7 @@ priv fn decode_levels_rle(
     push_levels(scratch, max_level, mut out)?
 }
 
-/// Append `count` levels stored as deprecated `BIT_PACKED`, most significant bit first.
+/// Append `count` levels stored as deprecated `BIT_PACKED`, most significant bit first. // kaizen:allow-compat
 @overflow(wrap)
 priv fn decode_levels_bit_packed(
     src: [u8],

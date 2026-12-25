@@ -90,7 +90,7 @@ priv fn encode_values(e: Encoding, v: Values, from: u64, to: u64, mut out: Vec<u
     }
 }
 
-/// Append levels most significant bit first, without a length, as the deprecated `BIT_PACKED` does.
+/// Append levels most significant bit first, without a length, as the deprecated `BIT_PACKED` does. // kaizen:allow-compat
 priv fn encode_levels_bit_packed(levels: [u32], width: u64, mut out: Vec<u8>) {
     let acc: u64 = 0
     let bits: u64 = 0

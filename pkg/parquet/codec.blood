@@ -49,7 +49,7 @@ priv fn decompress_lz4_block(src: [u8], expected: u64, mut out: Vec<u8>) fails {
     if got != expected || out.len() != at + expected { fail .InvalidLz4 }
 }
 
-/// Decompress the deprecated `LZ4` codec. The format never defined its framing, so files hold Hadoop
+/// Decompress the deprecated `LZ4` codec. The format never defined its framing, so files hold Hadoop // kaizen:allow-compat
 /// blocks, LZ4 frames or one raw block. Try them in that order, as other readers do.
 priv fn decompress_lz4_legacy(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
     if (try decompress_hadoop(src, expected, false, mut out)).is_ok() { return }
@@ -109,7 +109,7 @@ priv fn new_compress_scratch() -> CompressScratch {
     }
 }
 
-/// Append the compressed form of `src`. The deprecated `LZ4` codec and `LZO` get
+/// Append the compressed form of `src`. The deprecated `LZ4` codec and `LZO` get // kaizen:allow-compat
 /// Hadoop's framing.
 priv fn compress_page(codec: CompressionCodec, src: [u8], mut s: CompressScratch, mut out: Vec<u8>) fails { Error } {
     match codec {

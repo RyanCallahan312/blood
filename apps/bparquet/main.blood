@@ -30,7 +30,7 @@ priv fn dump_rows(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } 
 }
 
 /// Encoding, codec and page version for `--copy`, as `ENCODING,CODEC,VERSION`. Version
-/// `1-bit-packed` writes V1 pages with the deprecated level encoding.
+/// `1-bit-packed` writes V1 pages with the deprecated level encoding. // kaizen:allow-compat
 priv fn copy_options(text: str) -> Option<(Option<parquet.Encoding>, parquet.WriteOptions)> {
     let parts = text.split(",")
     if parts.len() != 3 { return .None }

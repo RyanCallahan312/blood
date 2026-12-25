@@ -233,7 +233,7 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
             .Some(fpp) if leaf.phys_type != .Boolean => .Some(build_bloom(columns[i].values, fpp)),
             _ => .None,
         })
-        // file_offset is deprecated, and the format asks writers to store 0.
+        // file_offset is deprecated, and the format asks writers to store 0. // kaizen:allow-compat
         let crypto: Option<ColumnCryptoMetaData> = match w.options.encryption {
             .Some(o) => column_crypto(o, leaf),
             .None => .None,

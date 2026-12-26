@@ -97,8 +97,11 @@ page indexes. It drops a dictionary when nearly all values are distinct.
 
 ### Query functions
 
-These run faster than decoding whole columns, but only on flat files with `INT32`, `INT64`, `DOUBLE` and
-`BYTE_ARRAY` columns:
+These scan `BOOLEAN`, `INT32`, `INT64`, `DOUBLE` and `BYTE_ARRAY` columns without building whole columns.
+Use a dotted path such as `address.city` for a leaf inside a struct. A leaf must have no repeated fields and
+at most one optional field along its path (`max_rep == 0`, `max_def <= 1`).
+
+In this example, both `region` and `price` are integer columns.
 
 ```blood
 fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
@@ -116,8 +119,9 @@ fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult f
 - `filter_sum_slice`: sums over the rows that match every predicate.
 - `row_group_can_match` and `stats_can_match`: whether statistics rule a predicate out.
 
-Unsigned columns use their full unsigned value, while integer literals in predicates are signed 64-bit. These
-functions read `PLAIN`, dictionary and `DELTA_BINARY_PACKED` values, have fixed size limits, and refuse
+Unsigned columns use their full unsigned value, while integer literals in predicates are signed 64-bit. A
+file may have nested columns beside the ones you query. These functions read every encoding and codec, and are
+fastest with `PLAIN`, dictionary and `DELTA_BINARY_PACKED` values. They have fixed size limits, and refuse
 encrypted files and chunks stored in other files. Use `read_column` for anything else.
 
 ## Limits and refusals

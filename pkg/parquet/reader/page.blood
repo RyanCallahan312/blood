@@ -110,6 +110,61 @@ priv struct PreparedPage {
     priv val_len: u64,
 }
 
+/// Type in which the query functions scan a column. Booleans are scanned as the integers 0 and 1.
+priv fn scan_type(pt: PhysicalType) -> PhysicalType {
+    if pt == .Boolean { .Int32 } else { pt }
+}
+
+/// `prepare_data_page` for the query functions, which only know PLAIN, dictionary and DELTA_BINARY_PACKED
+/// values. Pages in other encodings are rewritten as PLAIN, and so are booleans, in their `scan_type`.
+priv fn prepare_scan_page(
+    hdr: PageHeader,
+    body: [u8],
+    codec: CompressionCodec,
+    pt: PhysicalType,
+    is_optional: bool,
+    mut sc: QueryScratch,
+) -> PreparedPage fails { Error } {
+    let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+    let is_direct: bool = match pp.encoding {
+        .Plain | .PlainDictionary | .RleDictionary | .DeltaBinaryPacked => pt != .Boolean,
+        _ => false,
+    }
+    if is_direct || pp.non_null == 0 { return pp }
+    if pt != .Boolean && pt != .Int32 && pt != .Int64 && pt != .Double && pt != .ByteArray { return pp }
+    let values = Values.new(pt, 0)
+    {
+        let raw: [u8] = if pp.in_page_buf { sc.page_buf.view_of() } else { body }
+        let part: [u8] = raw[pp.val_start..pp.val_start + pp.val_len]
+        let lengths: Vec<i64> = []
+        let more_lengths: Vec<i64> = []
+        match pp.encoding {
+            .Plain => decode_plain(part, pp.non_null, MAX_PAGE_BYTES, mut values)?,
+            .Rle => decode_rle_bools(part, pp.non_null, mut values)?,
+            .ByteStreamSplit => decode_byte_stream_split(part, pp.non_null, MAX_PAGE_BYTES, mut values)?,
+            .DeltaLengthByteArray => decode_delta_length(part, pp.non_null, MAX_PAGE_BYTES, mut lengths, mut values)?,
+            .DeltaByteArray => decode_delta_byte_array(part, pp.non_null, MAX_PAGE_BYTES, mut lengths, mut more_lengths, mut values)?,
+            .Alp => decode_alp(part, pp.non_null, mut values)?,
+            other => fail .UnsupportedEncoding { code: encoding_code(other) },
+        }
+    }
+    sc.page_buf.clear()
+    if pt == .Boolean {
+        for b in values.bools { sc.page_buf.push_u32_le(if b { 1 } else { 0 }) }
+    } else {
+        encode_plain(values, 0, pp.non_null, mut sc.page_buf)
+    }
+    PreparedPage {
+        num_values: pp.num_values,
+        non_null: pp.non_null,
+        all_valid: pp.all_valid,
+        encoding: .Plain,
+        in_page_buf: true,
+        val_start: 0,
+        val_len: sc.page_buf.len(),
+    }
+}
+
 /// Decode definition levels into `sc.def_bits` and decompress values into `sc.page_buf`.
 /// Uncompressed values and omitted V2 streams borrow their range from `body` instead.
 priv fn prepare_data_page(

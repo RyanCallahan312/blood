@@ -1,7 +1,7 @@
 /// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
 /// APIs will change.
 ///
-/// AES-128-GCM and AES-256-GCM authenticated encryption (NIST SP 800-38D, RFC 5116 §5.1/§5.2)
+/// AES-128-GCM, AES-192-GCM and AES-256-GCM authenticated encryption (NIST SP 800-38D, RFC 5116 §5.1/§5.2)
 /// with 96-bit nonces and 128-bit authentication tags.
 ///
 /// Zero hidden heap allocations (outputs append into the caller's `std.bytes.Bytes`). On targets
@@ -10,7 +10,7 @@
 /// computes GHASH; each falls back on its own to the pure-Blood path below when the target lacks
 /// it (and always in the BIR VM).
 ///
-/// The pure-Blood path is bit-sliced AES-128/256 (`aes.blood`, Boyar-Peralta S-box circuit with
+/// The pure-Blood path is bit-sliced AES-128/192/256 (`aes.blood`, Boyar-Peralta S-box circuit with
 /// no S-box memory lookups or T-tables, including in the key schedule). GHASH runs directly in
 /// SP 800-38D §6.3 big-endian bit order (`x^128 = 1 + x + x^2 + x^7`) using constant-time
 /// in-register SIMD nibble-LUT `swizzle` (`vpshufb` / `tbl`) with 1/4/8-way aggregation and no
@@ -112,9 +112,9 @@ priv fn gcm_subword(x: u32) -> u32 {
     std.simd.u32x4.lane(r, 0) ^ 0x6363_6363u32
 }
 
-/// Register-resident FIPS 197 §5.2 key expansion for AES-128 and AES-256 via [[gcm_subword]].
-/// Caller supplies zeroed `rk`; returns round count (`10` or `14`).
-priv fn gcm_expand_rk(key: [u8], mut rk: [u8; 240]) -> u64 requires key.len == 16 || key.len == 32 {
+/// Register-resident FIPS 197 §5.2 key expansion for every AES key size via [[gcm_subword]].
+/// Caller supplies zeroed `rk`; returns round count (`10`, `12` or `14`).
+priv fn gcm_expand_rk(key: [u8], mut rk: [u8; 240]) -> u64 requires aes_key_len_ok(key.len) {
     let w0 = std.bytes.load_u32_le(key, 0); let w1 = std.bytes.load_u32_le(key, 4)
     let w2 = std.bytes.load_u32_le(key, 8); let w3 = std.bytes.load_u32_le(key, 12)
     std.bytes.store_u32_le_slice(mut rk, 0, w0); std.bytes.store_u32_le_slice(mut rk, 4, w1)
@@ -132,6 +132,22 @@ priv fn gcm_expand_rk(key: [u8], mut rk: [u8; 240]) -> u64 requires key.len == 1
         return 10u64
     }
     let w4 = std.bytes.load_u32_le(key, 16); let w5 = std.bytes.load_u32_le(key, 20)
+    if key.len == 24 {
+        std.bytes.store_u32_le_slice(mut rk, 16, w4); std.bytes.store_u32_le_slice(mut rk, 20, w5)
+        for r in 1u64..9u64 {
+            let off: u64 = r * 24
+            w0 = w0 ^ gcm_subword(w5.rotate_right(8)) ^ rc
+            w1 = w1 ^ w0; w2 = w2 ^ w1; w3 = w3 ^ w2
+            std.bytes.store_u32_le_slice(mut rk, off, w0); std.bytes.store_u32_le_slice(mut rk, off + 4, w1)
+            std.bytes.store_u32_le_slice(mut rk, off + 8, w2); std.bytes.store_u32_le_slice(mut rk, off + 12, w3)
+            if r < 8u64 {
+                w4 = w4 ^ w3; w5 = w5 ^ w4
+                std.bytes.store_u32_le_slice(mut rk, off + 16, w4); std.bytes.store_u32_le_slice(mut rk, off + 20, w5)
+                rc = rc << 1
+            }
+        }
+        return 12u64
+    }
     let w6 = std.bytes.load_u32_le(key, 24); let w7 = std.bytes.load_u32_le(key, 28)
     std.bytes.store_u32_le_slice(mut rk, 16, w4); std.bytes.store_u32_le_slice(mut rk, 20, w5)
     std.bytes.store_u32_le_slice(mut rk, 24, w6); std.bytes.store_u32_le_slice(mut rk, 28, w7)
@@ -152,7 +168,7 @@ priv fn gcm_expand_rk(key: [u8], mut rk: [u8; 240]) -> u64 requires key.len == 1
 }
 
 /// Out-of-line software `H = E_K(0^128)` fallback so [[gcm_precompute_key]] keeps a tiny HW frame.
-priv fn gcm_precompute_h_sw(rk: [u8; 240], rounds: u64, mut ghash_h: [u8]) requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+priv fn gcm_precompute_h_sw(rk: [u8; 240], rounds: u64, mut ghash_h: [u8]) requires aes_rounds_ok(rounds) && ghash_h.len >= 16 {
     let keys: [u8; 3840] = [0; 3840]; let batch: [u8; 256] = [0; 256]
     aes_rk_to_planes(rk, rounds, mut keys); aes_encrypt(keys, rounds, mut batch)
     let _ = std.slice.copy_bytes(mut ghash_h[0..16], batch[0..16])
@@ -161,7 +177,7 @@ priv fn gcm_precompute_h_sw(rk: [u8; 240], rounds: u64, mut ghash_h: [u8]) requi
 
 /// Expands `key` into zeroed `rk` and writes `H = E_K(0^128)` into `ghash_h[0..16]` in hardware
 /// when present.
-priv fn gcm_precompute_key(key: [u8], mut rk: [u8; 240], mut ghash_h: [u8]) -> u8 requires (key.len == 16 || key.len == 32) && ghash_h.len >= 16 {
+priv fn gcm_precompute_key(key: [u8], mut rk: [u8; 240], mut ghash_h: [u8]) -> u8 requires aes_key_len_ok(key.len) && ghash_h.len >= 16 {
     let rounds = gcm_expand_rk(key, mut rk)
     if !gcm_hw_ctr(mut ghash_h[0..16], rk[0..16 * (rounds + 1)], GCM_ZERO80[0..16], GCM_ZERO80[0..16]) {
         gcm_precompute_h_sw(rk, rounds, mut ghash_h)
@@ -915,7 +931,7 @@ priv fn gcm_seal_single_hw(
     aad: [u8],
     plain: [u8],
     mut out: std.bytes.Bytes,
-) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+) -> bool requires aes_rounds_ok(rounds) && ghash_h.len >= 16 {
     let rkv: [u8] = rk[0..16 * (rounds + 1)]
     let mark: u64 = out.len()
     let add: u64 = plain.len + AEAD_TAG_LEN
@@ -1012,7 +1028,7 @@ priv fn gcm_seal_spans_hw(
     s1: [u8],
     s2: [u8],
     mut out: std.bytes.Bytes,
-) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+) -> bool requires aes_rounds_ok(rounds) && ghash_h.len >= 16 {
     let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
     let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
     if s1.len == 0 && s2.len == 0 {
@@ -1074,7 +1090,7 @@ priv fn gcm_open_hw(
     cipher: [u8],
     want: [u8],
     mut out: std.bytes.Bytes,
-) -> bool fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && want.len == AEAD_TAG_LEN {
+) -> bool fails { AeadError } requires aes_rounds_ok(rounds) && ghash_h.len >= 16 && want.len == AEAD_TAG_LEN {
     let rkv: [u8] = rk[0..16 * (rounds + 1)]
     let ctr: [u8; 16] = [0; 16]
     gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
@@ -1199,7 +1215,7 @@ priv fn gcm_ctr_xor_slice(
     pos: u64,
     src: [u8],
     mut dst: [u8],
-) -> (u64, u64) requires (rounds == 10 || rounds == 14) && dst.len >= src.len {
+) -> (u64, u64) requires aes_rounds_ok(rounds) && dst.len >= src.len {
     let b = base
     let p = pos
     let at: u64 = 0
@@ -1229,7 +1245,7 @@ priv fn gcm_seal_spans_hoisted(
     s2: [u8],
     mut out: std.bytes.Bytes,
 ) fails { AeadError }
-    requires (rounds == 10 || rounds == 14) && ((powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096)) {
+    requires aes_rounds_ok(rounds) && ((powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096)) {
     if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
     let total_len: u64 = s0.len + s1.len + s2.len
     let batch: [u8; 256] = [0; 256]
@@ -1262,7 +1278,7 @@ priv fn gcm_seal_spans_sw(
     s1: [u8],
     s2: [u8],
     mut out: std.bytes.Bytes,
-) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+) fails { AeadError } requires aes_rounds_ok(rounds) && ghash_h.len >= 16 {
     let planes: [u8; 3840] = [0; 3840]
     defer gcm_zero_prefix(mut planes, 256 * (rounds + 1))
     aes_rk_to_planes(rk, rounds, mut planes)
@@ -1295,7 +1311,7 @@ priv fn gcm_seal_spans_precomputed(
     s1: [u8],
     s2: [u8],
     mut out: std.bytes.Bytes,
-) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
+) fails { AeadError } requires aes_rounds_ok(rounds) && ghash_h.len >= 16 {
     if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
     if gcm_seal_spans_hw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out) { return }
     gcm_seal_spans_sw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out)?
@@ -1315,7 +1331,7 @@ priv fn gcm_open_precomputed(
     if sealed.len < AEAD_TAG_LEN { fail AeadError.BadTag }
     let n: u64 = sealed.len - AEAD_TAG_LEN
     if n > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
-    if rounds != 10 && rounds != 14 { fail AeadError.BadTag }
+    if !aes_rounds_ok(rounds) { fail AeadError.BadTag }
     let opened = gcm_open_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, sealed[0..n], sealed[n..sealed.len], mut out)?
     if opened { return }
     let nonce: [u8; 12] = [0; 12]
@@ -1343,7 +1359,7 @@ priv fn gcm_open_precomputed(
     }
 }
 
-/// Precomputed AES-128-GCM or AES-256-GCM key schedule (compact FIPS 197 round keys, GHASH subkey
+/// Precomputed AES-GCM key schedule for any AES key size (compact FIPS 197 round keys, GHASH subkey
 /// `H = E_K(0^128)`, and—when hardware carry-less multiply is present—precomputed reflected powers
 /// `H^1..H^16`), zero heap allocations.
 ///
@@ -1363,22 +1379,22 @@ priv fn AesGcmKey.blank() -> AesGcmKey {
     AesGcmKey { rk: [0u8; 240], ghash: GhashTable { bytes: [0u8; 272] }, rounds: 0u8, ghash_ready: 0u8 }
 }
 
-/// Expands a 16-byte (AES-128) or 32-byte (AES-256) `key` into a new [[AesGcmKey]].
+/// Expands a 16-byte (AES-128), 24-byte (AES-192) or 32-byte (AES-256) `key` into a new [[AesGcmKey]].
 /// Fails [[AeadError.InvalidKeyLength]] for any other length.
 pub fn AesGcmKey.new(key: [u8]) -> AesGcmKey fails { AeadError } {
-    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    if !aes_key_len_ok(key.len) { fail AeadError.InvalidKeyLength }
     let k = AesGcmKey.blank()
     k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
     k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
     k
 }
 
-/// Wipes `k`'s previous round keys and GHASH table in place, then expands `key` (16 or 32 bytes)
+/// Wipes `k`'s previous round keys and GHASH table in place, then expands `key` (16, 24 or 32 bytes)
 /// directly into `k` with zero heap allocation and no return copy. Fails
 /// [[AeadError.InvalidKeyLength]] (leaving `k` wiped) for any other key length.
 pub fn AesGcmKey.init_in_place(mut k: AesGcmKey, key: [u8]) fails { AeadError } {
     k.wipe()
-    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    if !aes_key_len_ok(key.len) { fail AeadError.InvalidKeyLength }
     k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
     k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
 }
@@ -1403,7 +1419,7 @@ pub fn AesGcmKey.is_wiped(k: AesGcmKey) -> bool {
     acc == 0u8
 }
 
-/// Number of AES rounds (`10` for AES-128, `14` for AES-256, or `0` when wiped).
+/// Number of AES rounds (`10` for AES-128, `12` for AES-192, `14` for AES-256, or `0` when wiped).
 @inline
 pub fn AesGcmKey.rounds(k: AesGcmKey) -> u8 { k.rounds }
 
@@ -1417,7 +1433,7 @@ pub fn AesGcmKey.planes_len(k: AesGcmKey) -> u64 {
 /// Whether this target executes AES-CTR for `k` in hardware (so callers such as TLS may call
 /// [[AesGcmKey.seal_spans]] directly without allocating or zeroing hoisted software bit-plane and
 /// GHASH tables). Dispatch is invariant for a given process and target.
-pub fn AesGcmKey.has_hw(k: AesGcmKey) -> bool requires k.rounds == 10u8 || k.rounds == 14u8 {
+pub fn AesGcmKey.has_hw(k: AesGcmKey) -> bool requires aes_rounds_ok(k.rounds.to_u64()) {
     let rounds: u64 = k.rounds.to_u64()
     let zero16: [u8; 16] = [0; 16]
     let empty: [u8; 1] = [0]
@@ -1458,13 +1474,13 @@ pub fn AesGcmHoisted.zeroize(mut h: AesGcmHoisted) {
 /// [[AesGcmHoisted.seal_spans]]. On targets where [[AesGcmKey.has_hw]] is true, leaves `planes`
 /// and `tbl` zeroed because [[AesGcmHoisted.seal_spans]] takes the hardware path directly.
 pub fn AesGcmKey.prepare_hoisted(k: AesGcmKey, mut h: AesGcmHoisted, powers: u64)
-    requires (k.rounds == 10u8 || k.rounds == 14u8) && (powers == 1 || powers == 4 || powers == 8) {
+    requires aes_rounds_ok(k.rounds.to_u64()) && (powers == 1 || powers == 4 || powers == 8) {
     gcm_hoist_fill(k, mut h, powers)
 }
 
 /// Namespace-level so it may write both [[AesGcmHoisted]]'s and its nested [[AesGcmKey]]'s fields.
 priv fn gcm_hoist_fill(k: AesGcmKey, mut h: AesGcmHoisted, powers: u64)
-    requires (k.rounds == 10u8 || k.rounds == 14u8) && (powers == 1 || powers == 4 || powers == 8) {
+    requires aes_rounds_ok(k.rounds.to_u64()) && (powers == 1 || powers == 4 || powers == 8) {
     h.zeroize()
     let _ = std.slice.copy_bytes(mut h.key.rk, k.rk)
     let _ = std.slice.copy_bytes(mut h.key.ghash.bytes, k.ghash.bytes)
@@ -1491,7 +1507,7 @@ pub fn AesGcmHoisted.seal_spans(
     s2: [u8],
     mut out: std.bytes.Bytes,
 ) fails { AeadError }
-    requires (h.key.rounds == 10u8 || h.key.rounds == 14u8) && (h.powers == 1 || h.powers == 4 || h.powers == 8) {
+    requires aes_rounds_ok(h.key.rounds.to_u64()) && (h.powers == 1 || h.powers == 4 || h.powers == 8) {
     if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
     let rounds = h.key.rounds.to_u64()
     if gcm_seal_spans_hw(h.key.rk, rounds, h.key.ghash.bytes[0..gcm_ghash_len(h.key.ghash_ready)], nonce, aad, s0, s1, s2, mut out) { return }
@@ -1510,7 +1526,7 @@ pub fn AesGcmKey.seal_spans(
     s1: [u8],
     s2: [u8],
     mut out: std.bytes.Bytes,
-) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
+) fails { AeadError } requires aes_rounds_ok(k.rounds.to_u64()) {
     gcm_seal_spans_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], nonce, aad, s0, s1, s2, mut out)?
 }
 
@@ -1525,7 +1541,7 @@ pub fn AesGcmKey.seal(
     aad: [u8],
     plain: [u8],
     mut out: std.bytes.Bytes,
-) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
+) fails { AeadError } requires aes_rounds_ok(k.rounds.to_u64()) {
     if nonce.len != AEAD_NONCE_LEN { fail AeadError.InvalidNonceLength }
     if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
     let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
@@ -1548,7 +1564,7 @@ pub fn AesGcmKey.seal_into(
     plain: [u8],
     mut out: [u8],
 ) fails { AeadError }
-    requires (k.rounds == 10u8 || k.rounds == 14u8) && out.len >= 16 && out.len - 16 == plain.len {
+    requires aes_rounds_ok(k.rounds.to_u64()) && out.len >= 16 && out.len - 16 == plain.len {
     if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
     let rounds = k.rounds.to_u64()
     let rkv: [u8] = k.rk[0..16 * (rounds + 1)]
@@ -1560,7 +1576,7 @@ pub fn AesGcmKey.seal_into(
 }
 
 priv fn gcm_seal_into_sw(rk: [u8; 240], rounds: u64, ghash_h: [u8], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: [u8])
-    requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && out.len == plain.len + AEAD_TAG_LEN {
+    requires aes_rounds_ok(rounds) && ghash_h.len >= 16 && out.len == plain.len + AEAD_TAG_LEN {
     let j0: [u8; 16] = [0; 16]; let tag: [u8; 16] = [0; 16]
     let planes: [u8; 3840] = [0; 3840]; let batch: [u8; 256] = [0; 256]
     aes_rk_to_planes(rk, rounds, mut planes); gcm_batch_ctr(planes, rounds, nonce, 1, mut batch)
@@ -1603,7 +1619,7 @@ impl Wipe for AesGcmKey {
 }
 
 /// One-shot AES-GCM (NIST SP 800-38D) seal: appends the ciphertext, as long as `plain`, then the
-/// 16-byte tag. `key` must be 16 or 32 bytes and `nonce` 12 bytes. Fails
+/// 16-byte tag. `key` must be 16, 24 or 32 bytes and `nonce` 12 bytes. Fails
 /// [[AeadError.InvalidKeyLength]], [[AeadError.InvalidNonceLength]], or [[AeadError.InputTooLong]]
 /// with `out` untouched. For repeated operations under one key, prefer [[AesGcmKey]]. Never use a
 /// nonce twice with the same key: one repeat breaks the encryption.
@@ -1614,7 +1630,7 @@ pub fn aes_gcm_seal(
     plain: [u8],
     mut out: std.bytes.Bytes,
 ) fails { AeadError } {
-    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    if !aes_key_len_ok(key.len) { fail AeadError.InvalidKeyLength }
     let n12 = aead_nonce_from_slice(nonce)?
     if aad.len > AES_GCM_MAX_AAD || plain.len > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
     let rk: [u8; 240] = [0; 240]
@@ -1638,7 +1654,7 @@ pub fn aes_gcm_open(
     sealed: [u8],
     mut out: std.bytes.Bytes,
 ) fails { AeadError } {
-    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    if !aes_key_len_ok(key.len) { fail AeadError.InvalidKeyLength }
     let n12 = aead_nonce_from_slice(nonce)?
     if aad.len > AES_GCM_MAX_AAD { fail AeadError.InputTooLong }
     if sealed.len < AEAD_TAG_LEN { fail AeadError.BadTag }

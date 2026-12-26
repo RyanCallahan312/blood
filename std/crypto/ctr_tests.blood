@@ -1,0 +1,104 @@
+/// AES-CTR and AES-192 against published vectors and digests of PyCryptodome 3 output.
+namespace std.crypto;
+
+priv fn ctrt_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn ctrt_data(n: u64) -> Vec<u8> {
+    [((i * 7 + 3) & 255).to_u8() for i in 0..n]
+}
+
+priv fn ctrt_lengths() -> Vec<u64> {
+    let out: Vec<u64> = [n for n in 0..70u64]
+    for n in [255u64, 256, 257, 1000, 4097] { out.push(n) }
+    out
+}
+
+test "AES-CTR matches the examples in SP 800-38A F.5" {
+    let plain = ctrt_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")
+    let cases: [(str, str); 3] = [
+        ("2b7e151628aed2a6abf7158809cf4f3c", "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff5ae4df3edbd5d35e5b4f09020db03eab1e031dda2fbe03d1792170a0f3009cee"),
+        ("8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b", "1abc932417521ca24f2b0459fe7e6e0b090339ec0aa6faefd5ccc2c6f4ce8e941e36b26bd1ebc670d1bd1d665620abf74f78a7f6d29809585a97daec58c6b050"),
+        ("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4", "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c52b0930daa23de94ce87017ba2d84988ddfc9c58db67aada613c2dd08457941a6"),
+    ]
+    let iv: [u8; 16] = [0; 16]
+    for i in 0..16u64 { iv[i] = 0xf0 + i.to_u8() }
+    for c in cases {
+        let out: Vec<u8> = Vec.filled(plain.len(), 0)
+        aes_ctr_xor(ctrt_hex(c.0), iv, plain, mut out)?
+        assert std.enc.hex_str(out) == c.1
+    }
+}
+
+test "AES-192-GCM matches test cases 7 and 8 of the GCM specification" {
+    let key: Vec<u8> = Vec.filled(24, 0)
+    let nonce: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.new()
+    aes_gcm_seal(key, nonce, b"", b"", mut out)?
+    assert std.enc.hex_str(out.view_of()) == "cd33b28ac773f74ba00ed1f312572435"
+    out.clear()
+    let zero: [u8; 16] = [0; 16]
+    aes_gcm_seal(key, nonce, b"", zero, mut out)?
+    assert std.enc.hex_str(out.view_of()) == "98e7247c07f0fe411c267e4384b0f6002ff58d80033927ab8ef4d4587514f0fb"
+}
+
+test "hardware and bit-sliced code agree with PyCryptodome for every key size" {
+    let gcm: [str; 3] = [
+        "caace706dfe4853226d55a7d287c41a43a5f61b08d6466e7259a25566d206a4a",
+        "642e7a5761a1f67a6044d35e3f036c3ee004811d235bed9184ad49be13eb5815",
+        "dbb670396749b8c296419eebb90dcd3078ea882e09a16b64d7d86c98b9b58cac",
+    ]
+    let ctr: [str; 3] = [
+        "820c2d4db88fbeda5e78fbf64d34bbd41eb8077b7e672d143aa25668c284db06",
+        "409c83f593e8e18ff37334108fefdaada13640866163d708d2275ffcff0b55a3",
+        "3752c597d75e7eac0744ea21228d9f3dab6ca75a1409fbe40b16cb1a7d9f9bf1",
+    ]
+    let master: Vec<u8> = [i.to_u8() for i in 1..33u64]
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12u64 { nonce[i] = 100 + i.to_u8() }
+    for size in 0..3u64 {
+        let key: [u8] = master.view_of()[0..16 + 8 * size]
+        let any = std.bytes.Bytes.new()
+        let soft = std.bytes.Bytes.new()
+        let k = AesGcmKey.new(key)?
+        for n in ctrt_lengths() {
+            let plain = ctrt_data(n)
+            for a in [0u64, 5, 16, 40] {
+                let at: u64 = any.len()
+                k.seal(nonce, ctrt_data(a), plain, mut any)?
+                gcm_seal_spans_sw(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..16], nonce, ctrt_data(a), plain, "", "", mut soft)?
+                let back = std.bytes.Bytes.new()
+                k.open(nonce, ctrt_data(a), any.view_of()[at..any.len()], mut back)?
+                assert std.bytes.eq(back.view_of(), plain)
+            }
+        }
+        assert std.enc.hex_str(std.crypto.sha256(any.view_of())) == gcm[size]
+        assert std.enc.hex_str(std.crypto.sha256(soft.view_of())) == gcm[size]
+        let all: Vec<u8> = []
+        for which in 0..3u64 {
+            let iv: [u8; 16] = [255; 16]
+            if which == 0 {
+                for i in 0..12u64 { iv[i] = nonce[i] }
+                for i in 12..16u64 { iv[i] = if i == 15 { 1 } else { 0 } }
+            }
+            if which == 1 {
+                for i in 0..11u64 { iv[i] = 1 }
+            }
+            for n in ctrt_lengths() {
+                let plain = ctrt_data(n)
+                let out: Vec<u8> = Vec.filled(n, 0)
+                aes_ctr_xor(key, iv, plain, mut out)?
+                all.push_bytes(out)
+                if which == 0 {
+                    ctr_xor_soft(k.rk, k.rounds.to_u64(), iv, plain, mut out)
+                    let again: Vec<u8> = Vec.filled(n, 0)
+                    aes_ctr_xor(key, iv, plain, mut again)?
+                    assert again == out
+                }
+            }
+        }
+        assert std.enc.hex_str(std.crypto.sha256(all)) == ctr[size]
+        k.wipe()
+    }
+    let out: [u8; 1] = [0]
+    assert (try aes_ctr_xor(master.view_of()[0..20], [0u8; 16], b"x", mut out)) is .Err(.InvalidKeyLength)
+}

@@ -35,7 +35,7 @@ priv fn decompress_page(
         },
         .Lz4Raw => decompress_lz4_block(src, expected, mut out)?,
         .Lz4 => decompress_lz4_legacy(src, expected, mut out)?,
-        other => fail .UnsupportedCodec { code: codec_code(other) },
+        .Lzo => decompress_hadoop(src, expected, true, mut out)?,
     }
     if out.len() != expected { fail .InvalidPage }
 }
@@ -52,7 +52,7 @@ priv fn decompress_lz4_block(src: [u8], expected: u64, mut out: Vec<u8>) fails {
 /// Decompress the deprecated `LZ4` codec. The format never defined its framing, so files hold Hadoop
 /// blocks, LZ4 frames or one raw block. Try them in that order, as other readers do.
 priv fn decompress_lz4_legacy(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
-    if (try decompress_hadoop_lz4(src, expected, mut out)).is_ok() { return }
+    if (try decompress_hadoop(src, expected, false, mut out)).is_ok() { return }
     out.clear()
     if src.len() >= 4 && std.bytes.load_u32_le(src, 0) == 0x184d2204 {
         let got = lz4.decompress_frame_into(src, expected, mut out) catch { _ => fail .InvalidLz4 }
@@ -62,26 +62,32 @@ priv fn decompress_lz4_legacy(src: [u8], expected: u64, mut out: Vec<u8>) fails 
     decompress_lz4_block(src, expected, mut out)?
 }
 
-/// Hadoop framing: big-endian decompressed length, then compressed chunks that each start with their
-/// own big-endian length.
-priv fn decompress_hadoop_lz4(src: [u8], expected: u64, mut out: Vec<u8>) fails { Error } {
+/// Hadoop framing for LZO and LZ4: big-endian decompressed length, then compressed chunks that each
+/// start with their own big-endian length.
+priv fn decompress_hadoop(src: [u8], expected: u64, is_lzo: bool, mut out: Vec<u8>) fails { Error } {
+    let bad: Error = if is_lzo { .InvalidLzo } else { .InvalidLz4 }
     let pos: u64 = 0
     while pos < src.len() {
-        if src.len() - pos < 8 { fail .InvalidLz4 }
+        if src.len() - pos < 8 { fail bad }
         let block: u64 = std.bytes.load_u32_be(src, pos).to_u64()
         pos += 4
-        if block > expected - out.len() { fail .InvalidLz4 }
+        if block > expected - out.len() { fail bad }
         let end: u64 = out.len() + block
         while out.len() < end {
-            if src.len() - pos < 4 { fail .InvalidLz4 }
+            if src.len() - pos < 4 { fail bad }
             let size: u64 = std.bytes.load_u32_be(src, pos).to_u64()
             pos += 4
-            if size == 0 || size > src.len() - pos { fail .InvalidLz4 }
-            let _ = lz4.decompress_block_into(src[pos..pos + size], end - out.len(), mut out) catch { _ => fail .InvalidLz4 }
+            if size == 0 || size > src.len() - pos { fail bad }
+            let chunk: [u8] = src[pos..pos + size]
+            if is_lzo {
+                let _ = lzo.decompress_block_into(chunk, end - out.len(), mut out) catch { _ => fail .InvalidLzo }
+            } else {
+                let _ = lz4.decompress_block_into(chunk, end - out.len(), mut out) catch { _ => fail .InvalidLz4 }
+            }
             pos += size
         }
     }
-    if out.len() != expected { fail .InvalidLz4 }
+    if out.len() != expected { fail bad }
 }
 
 /// Buffers reused from page to page.
@@ -90,6 +96,7 @@ priv struct CompressScratch {
     priv snappy: snappy.CompressScratch,
     priv lz4: lz4.CompressScratch,
     priv deflate: std.compress.deflate.CompressScratch,
+    priv lzo: lzo.CompressScratch,
 }
 
 priv fn new_compress_scratch() -> CompressScratch {
@@ -98,10 +105,12 @@ priv fn new_compress_scratch() -> CompressScratch {
         snappy: snappy.CompressScratch.new(),
         lz4: lz4.CompressScratch.new(),
         deflate: std.compress.deflate.CompressScratch.new(),
+        lzo: lzo.CompressScratch.new(),
     }
 }
 
-/// Append the compressed form of `src`. The deprecated `LZ4` codec gets Hadoop's framing.
+/// Append the compressed form of `src`. The deprecated `LZ4` codec and `LZO` get
+/// Hadoop's framing.
 priv fn compress_page(codec: CompressionCodec, src: [u8], mut s: CompressScratch, mut out: Vec<u8>) fails { Error } {
     match codec {
         .Uncompressed => out.push_bytes(src),
@@ -124,6 +133,21 @@ priv fn compress_page(codec: CompressionCodec, src: [u8], mut s: CompressScratch
             let size = lz4.compress_block_into(src, mut s.lz4, mut out) catch { _ => fail .SizeLimit }
             out.put_u32_be(at + 4, size.to_u32())
         },
-        other => fail .UnsupportedCodec { code: codec_code(other) },
+        .Brotli => {
+            let _ = brotli.compress_into(src, mut out)
+        },
+        .Lzo => {
+            // Hadoop's decoders hold a block in a fixed buffer, so keep blocks small.
+            let from: u64 = 0
+            while from < src.len() {
+                let end: u64 = std.num.min(from + 65536, src.len())
+                let at: u64 = out.len()
+                out.push_u32_be((end - from).to_u32())
+                out.push_u32_be(0)
+                let size = lzo.compress_block_into(src[from..end], mut s.lzo, mut out)
+                out.put_u32_be(at + 4, size.to_u32())
+                from = end
+            }
+        },
     }
 }

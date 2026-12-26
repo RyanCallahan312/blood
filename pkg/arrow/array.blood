@@ -1,9 +1,9 @@
 /// Apache Arrow columnar arrays (owned `Array` and zero-copy borrowed views).
 ///
 /// Supports Null, Boolean, all fixed-width Primitives (Int8..64, UInt8..64,
-/// Float32/64, Date32/64, Time32/64, Timestamp, Duration, Decimal128),
+/// Float16/32/64, Date32/64, Time32/64, Timestamp, Duration, Interval, Decimal32..256),
 /// Utf8/LargeUtf8/Binary/LargeBinary, FixedSizeBinary, List/LargeList,
-/// FixedSizeList, Struct, and Dictionary arrays.
+/// FixedSizeList, Map, Struct, and Dictionary arrays.
 ///
 /// Slicing:
 /// - `Array.into_slice(move a, offset, len)` is zero-copy on underlying buffers: O(1) and
@@ -68,10 +68,13 @@ pub struct FixedSizeBinaryArray {
     priv len: u64
 }
 
-/// Owned variable-length list (`i32` offsets) or large list (`i64` offsets) array.
+/// Owned variable-length list (`i32` offsets) or large list (`i64` offsets) array. A map is a list of
+/// key and value structs.
 pub struct ListArray {
     priv item_field: Field
     priv is_large: bool
+    /// For a map, whether its keys are sorted.
+    priv map_sorted: Option<bool> = .None
     priv offsets: Buffer
     priv values: Box<Array>
     priv nulls: NullBuffer
@@ -1106,6 +1109,16 @@ pub fn ListArray.from_parts(
     }
 }
 
+/// Turn a list of key and value structs into a map.
+pub fn ListArray.into_map(move a: ListArray, keys_sorted: bool) -> ListArray fails { Error } {
+    if a.is_large || !is_map_entry(a.item_field.data_type) { fail .TypeMismatch }
+    a.map_sorted = .Some(keys_sorted)
+    a
+}
+
+@inline(always)
+pub fn ListArray.is_map(a: ListArray) -> bool { a.map_sorted.is_some() }
+
 @inline(always)
 pub fn ListArray.len(a: ListArray) -> u64 { a.len }
 
@@ -1156,6 +1169,7 @@ pub fn ListArray.into_slice(move a: ListArray, offset: u64, len: u64) -> ListArr
     ListArray {
         item_field: move a.item_field,
         is_large: a.is_large,
+        map_sorted: a.map_sorted,
         offsets: move a.offsets,
         values: move a.values,
         nulls: move next_nulls,
@@ -1173,6 +1187,7 @@ pub fn ListArray.slice(a: ListArray, offset: u64, len: u64) -> ListArray fails {
     ListArray {
         item_field: a.item_field.clone(),
         is_large: a.is_large,
+        map_sorted: a.map_sorted,
         offsets: move offsets,
         values: Box.new(move child),
         nulls: move next_nulls,
@@ -1525,7 +1540,9 @@ pub fn Array.data_type(a: Array) -> DataType {
         .Binary(x) => x.data_type()
         .FixedSizeBinary(x) => DataType.FixedSizeBinary { byte_width: x.byte_width.to_i32() }
         .List(x) => {
-            if x.is_large {
+            if x.map_sorted is .Some(keys_sorted) {
+                DataType.Map { item: Box.new(x.item_field.clone()), keys_sorted }
+            } else if x.is_large {
                 DataType.LargeList { item: Box.new(x.item_field.clone()) }
             } else {
                 DataType.List { item: Box.new(x.item_field.clone()) }
@@ -1549,8 +1566,9 @@ priv fn array_matches_type(a: Array, dt: DataType) -> bool {
     match a {
         .Primitive(p) => p.data_type == dt
         .List(l) => match dt {
-            .List { item } => !l.is_large && !item.is_empty() && l.item_field == item.view()
+            .List { item } => !l.is_large && !l.is_map() && !item.is_empty() && l.item_field == item.view()
             .LargeList { item } => l.is_large && !item.is_empty() && l.item_field == item.view()
+            .Map { item, keys_sorted } => l.map_sorted == .Some(keys_sorted) && !item.is_empty() && l.item_field == item.view()
             _ => false
         }
         .FixedSizeList(l) => match dt {
@@ -1627,6 +1645,12 @@ pub fn Array.new_empty(dt: DataType) -> Array fails { Error } {
             let f: Field = item.get()
             let child: Array = Array.new_empty(f.data_type)?
             Array.List(ListArray.from_parts(move f, false, Buffer.zeroed(4u64), move child, NullBuffer.none(0u64), 0u64, 0u64)?)
+        }
+        .Map { item, keys_sorted } => {
+            let f: Field = item.get()
+            let child: Array = Array.new_empty(f.data_type)?
+            let list = ListArray.from_parts(move f, false, Buffer.zeroed(4u64), move child, NullBuffer.none(0u64), 0u64, 0u64)?
+            Array.List(ListArray.into_map(move list, keys_sorted)?)
         }
         .LargeList { item } => {
             let f: Field = item.get()

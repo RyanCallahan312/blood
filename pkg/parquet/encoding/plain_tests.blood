@@ -27,18 +27,18 @@ test "a dictionary index past the end is an error" {
     let dict = Values.new(.Int64, 0)
     dict.i64s = [10, 20]
     let out = Values.new(.Int64, 0)
-    decode_dictionary(dict, [1u32, 0, 1], 100, mut out)?
+    decode_dictionary_page(dict, [3u8, 0b101], 1, 3, 100, mut out)?
     assert out.i64s == [20, 10, 20]
-    assert (try decode_dictionary(dict, [2u32], 100, mut out)) is .Err(.InvalidDictionary)
+    assert (try decode_dictionary_page(dict, [2u8, 2], 2, 1, 100, mut out)) is .Err(.InvalidDictionary)
 }
 
 test "levels decode from both encodings and reject values above the maximum" {
     let scratch: Vec<u32> = []
     let out: Vec<u16> = []
     // One RLE run: four copies of level 2, two bits wide.
-    assert decode_levels_rle([8u8, 2], 2, 4, mut scratch, mut out)? == 4
+    assert decode_levels_rle([8u8, 2], 2, 4, mut out)? == 4
     assert out == [2, 2, 2, 2]
-    assert (try decode_levels_rle([8u8, 3], 2, 4, mut scratch, mut out)) is .Err(.InvalidLevels)
+    assert (try decode_levels_rle([8u8, 3], 2, 4, mut out)) is .Err(.InvalidLevels)
     out.clear()
     // 0, 1, 2, 1 as two-bit fields, most significant bit first.
     assert decode_levels_bit_packed([0b0001_1001u8], 2, 4, mut scratch, mut out)? == 1

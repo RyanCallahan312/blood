@@ -130,15 +130,10 @@ priv fn decode_byte_stream_split(src: [u8], count: u64, max_bytes: u64, mut out:
 }
 
 /// Append `count` booleans from a length-prefixed RLE/bit-packed hybrid stream.
-priv fn decode_rle_bools(src: [u8], count: u64, mut scratch: Vec<u32>, mut out: Values) fails { Error } {
+priv fn decode_rle_bools(src: [u8], count: u64, mut out: Values) fails { Error } {
     if out.phys_type != .Boolean { fail .UnsupportedEncoding { code: 3 } }
     if src.len() < 4 { fail .Truncated }
     let n: u64 = std.bytes.load_u32_le(src, 0).to_u64()
     if n > src.len() - 4 { fail .Truncated }
-    let _ = decode_rle_limited(src[4..4 + n], 1, count, count, mut scratch)?
-    out.bools.reserve(count)
-    for v in scratch {
-        if v > 1 { fail .InvalidRle }
-        out.bools.push(v == 1)
-    }
+    decode_hybrid_bools(src[4..4 + n], count, mut out.bools)?
 }

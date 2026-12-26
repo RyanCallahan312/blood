@@ -324,7 +324,7 @@ Compared with PyArrow 27.0.0 and DuckDB 2.0.1 on 2026-12-24. The scripts aren't 
 | Files rewritten here in rotating encodings, codecs and page versions | PyArrow read 1,184 with the same values and DuckDB 1,198 |
 | Encrypted files written here | PyArrow read 1,035 with the same values; 120 of 120 wrong keys were refused |
 | parquet-testing files converted to Arrow | 75 with the same values as PyArrow |
-| 6,240 damaged copies of test files | no crash, no timeout, none over 600 MB of memory |
+| 4,440 damaged copies of test files | no crash, no timeout, none over 600 MB of memory |
 
 What differed:
 

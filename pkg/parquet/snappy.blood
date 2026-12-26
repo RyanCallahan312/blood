@@ -89,6 +89,6 @@ priv fn decompress_page_into(
                 fail .InvalidGzip
             }
         },
-        other => fail .UnsupportedCodec { code: codec_code(other) },
+        _ => decompress_page(codec, src, expected_len, MAX_PAGE_BYTES, mut zstd_scratch, mut out)?,
     }
 }

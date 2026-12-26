@@ -1,0 +1,10 @@
+/// `mysql_adbc.example`: runs one query and writes the result to stdout as an Arrow IPC stream.
+Package {
+    name: "mysql_adbc.example"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "arrow", caps: [] }
+        Dep { name: "mysql_adbc", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

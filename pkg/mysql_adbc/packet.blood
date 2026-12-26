@@ -1,0 +1,92 @@
+/// Splits received bytes into packets, however the network split them. Pure; no I/O.
+namespace mysql_adbc
+
+/// A payload this long continues in the next packet.
+priv const MAX_CHUNK: u64 = 0xff_ffff
+
+/// Where one payload lies: in `Inbox.joined` when it spanned packets, else in `Inbox.bytes`.
+@derive(Copy)
+priv struct Payload { priv from: u64, priv to: u64, priv joined: bool }
+
+priv struct Inbox {
+    priv bytes: std.bytes.Bytes
+    priv at: u64
+    priv sequence: u8
+    /// Off under compression, where the server numbers only the compressed packets reliably.
+    priv check_sequence: bool
+    priv limit: u64
+    priv joined: std.bytes.Bytes
+    priv joining: bool
+}
+
+priv fn inbox_new(limit: u64) -> Inbox {
+    Inbox {
+        bytes: std.bytes.Bytes.new(), at: 0, sequence: 0, check_sequence: true, limit,
+        joined: std.bytes.Bytes.new(), joining: false,
+    }
+}
+
+/// The next whole payload, or `None` until more bytes arrive.
+@inline
+priv fn inbox_pop(mut p: Inbox) -> Option<Payload> fails { Error } {
+    while true {
+        let have: u64 = p.bytes.len() - p.at
+        if have < 4 { return .None }
+        let head: u32 = std.bytes.load_u32_le(p.bytes.view_of(), p.at)
+        let len: u64 = (head & 0xff_ffff).to_u64()
+        if len > p.limit { fail too_large() }
+        if have - 4 < len { return .None }
+        if p.check_sequence && (head >> 24).to_u8() != p.sequence { fail .Protocol("packets arrived out of order") }
+        p.sequence = after((head >> 24).to_u8())
+        let from: u64 = p.at + 4
+        p.at = from + len
+        if !p.joining && len < MAX_CHUNK { return .Some(Payload { from, to: from + len, joined: false }) }
+        if !p.joining {
+            p.joined.clear()
+            p.joining = true
+        }
+        if p.joined.len() + len > p.limit { fail too_large() }
+        p.joined.push_bytes(p.bytes.view_range(from, from + len))
+        if len < MAX_CHUNK {
+            p.joining = false
+            return .Some(Payload { from: 0, to: p.joined.len(), joined: true })
+        }
+    }
+    .None
+}
+
+@cold
+priv fn too_large() -> Error { .Protocol("a packet is larger than max_packet_bytes") }
+
+@inline(always)
+priv fn inbox_view(p: Inbox, at: Payload) -> [u8] from { p } {
+    if at.joined { p.joined.view_range(at.from, at.to) } else { p.bytes.view_range(at.from, at.to) }
+}
+
+/// Drops consumed bytes so that a read has room without growing the buffer.
+priv fn inbox_compact(mut p: Inbox) {
+    if p.at == p.bytes.len() { p.bytes.clear() } else if p.at > 0 { p.bytes.consume(p.at) }
+    p.at = 0
+}
+
+/// Starts a new command: the server answers with sequence 1.
+priv fn inbox_begin(mut p: Inbox) { p.sequence = 1 }
+
+/// Whether every received byte has been used.
+priv fn inbox_is_drained(p: Inbox) -> bool { p.at == p.bytes.len() && !p.joining }
+
+/// Appends `payload` as packets numbered from `sequence`, and answers the next number.
+priv fn push_packets(mut out: std.bytes.Bytes, payload: [u8], sequence: u8) -> u8 {
+    let next: u8 = sequence
+    let at: u64 = 0
+    while true {
+        let n: u64 = std.num.min<u64>(payload.len() - at, MAX_CHUNK)
+        out.push_u24_le(n.to_u32())
+        out.push_byte(next)
+        out.push_bytes(payload[at..at + n])
+        next = after(next)
+        at += n
+        if n < MAX_CHUNK { break }
+    }
+    next
+}

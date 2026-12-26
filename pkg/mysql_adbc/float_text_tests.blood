@@ -1,0 +1,49 @@
+namespace mysql_adbc
+
+test "six significant digits, not the widened f32" {
+    assert float_as_printed(0.1f32, 31) == 0.1
+    assert float_as_printed(16_777_216.0f32, 31) == 16_777_200.0
+    assert float_as_printed(-1.5f32, 31) == -1.5
+    assert float_as_printed(3.402_823_5e38f32, 31) == 3.40282e38
+    assert float_as_printed(std.f32.from_bits(1), 31) == 1.4013e-45
+    assert float_as_printed(1.0e-7f32, 31) == 1.0e-7
+}
+
+test "exact ties go to the even digit" {
+    // 1000000.5 and 8388607.5 are exact in f32.
+    assert float_as_printed(1_000_005.0f32, 31) == 1_000_000.0
+    assert float_as_printed(1_000_015.0f32, 31) == 1_000_020.0
+    assert float_as_printed(0.125f32, 2) == 0.12
+    assert float_as_printed(0.375f32, 2) == 0.38
+}
+
+test "a fixed scale keeps every integer digit" {
+    assert float_as_printed(16_777_216.0f32, 3) == 16_777_216.0
+    assert float_as_printed(0.001f32, 2) == 0.0
+    assert float_as_printed(-0.05f32, 1) == -0.1
+}
+
+test "a rounded carry moves the point" {
+    assert float_as_printed(999_999.5f32, 31) == 1_000_000.0
+    assert float_as_printed(9.999_999e20f32, 31) == 1.0e21
+}
+
+test "the fast paths agree with exact decimal rounding" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let seen: u64 = 0
+    for _ in 0..4000u64 {
+        let x = std.f32.from_bits(rng.next().to_u32())
+        if x.is_finite() && x != 0.0 {
+            seen += 1
+            let v: f64 = x.to_f64()
+            assert float_as_printed(x, 31).to_bits() == decimal_round(v, 6, false).to_bits()
+            assert float_as_printed(x, 3).to_bits() == decimal_round(v, 3, true).to_bits()
+        }
+        let y: f32 = (rng.next() % 40_000_000).to_f32() / 1000.0
+        if y != 0.0 {
+            assert float_as_printed(y, 31).to_bits() == decimal_round(y.to_f64(), 6, false).to_bits()
+            assert float_as_printed(y, 2).to_bits() == decimal_round(y.to_f64(), 2, true).to_bits()
+        }
+    }
+    assert seen > 3000
+}

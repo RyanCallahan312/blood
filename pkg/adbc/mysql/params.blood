@@ -1,0 +1,107 @@
+/// Arrow rows as query parameters.
+namespace adbc.mysql
+
+/// One entry per row of `batch`, each with a value for every column.
+pub fn params_of(batch: arrow.RecordBatch) -> Vec<Vec<mysql_adbc.Param>> fails { adbc.Error } {
+    let rows: Vec<Vec<mysql_adbc.Param>> = Vec.with_capacity(batch.num_rows())
+    for row in 0..batch.num_rows() {
+        let values: Vec<mysql_adbc.Param> = Vec.with_capacity(batch.num_columns())
+        for column in 0..batch.num_columns() { values.push(param_at(batch.column(column), row)?) }
+        rows.push(values)
+    }
+    rows
+}
+
+priv fn param_at(a: arrow.Array, i: u64) -> mysql_adbc.Param fails { adbc.Error } {
+    if !a.is_valid(i) { return .Null }
+    match a {
+        .Null(_) => .Null
+        .Boolean(x) => .Int(if x.value(i) { 1 } else { 0 })
+        .Primitive(x) => primitive_param(x, i)?
+        .Binary(x) => if x.is_utf8() { .Text(std.text.from_utf8_lossy(x.bytes_at(i))) } else { .Bytes(x.bytes_at(i).to_vec()) }
+        .FixedSizeBinary(x) => .Bytes(x.bytes_at(i).to_vec())
+        .Dictionary(x) => param_at(x.values(), x.key_index(i))?
+        _ => fail adbc.not_implemented("a parameter that is a list or a struct")
+    }
+}
+
+priv fn primitive_param(x: arrow.PrimitiveArray, i: u64) -> mysql_adbc.Param fails { adbc.Error } {
+    match x.data_type() {
+        .Int8 => .Int(x.i8_at(i).to_i64())
+        .Int16 => .Int(x.i16_at(i).to_i64())
+        .Int32 => .Int(x.i32_at(i).to_i64())
+        .Int64 => .Int(x.i64_at(i))
+        .UInt8 => .UInt(x.u8_at(i).to_u64())
+        .UInt16 => .UInt(x.u16_at(i).to_u64())
+        .UInt32 => .UInt(x.u32_at(i).to_u64())
+        .UInt64 => .UInt(x.u64_at(i))
+        .Float32 => .Double(x.f32_at(i).to_f64())
+        .Float64 => .Double(x.f64_at(i))
+        .Decimal128 { scale, .. } => {
+            let (low, high) = x.decimal128_at(i)
+            .Decimal(decimal_text(low, high, scale)?)
+        }
+        .Date32 => .Date(x.i32_at(i))
+        .Time32 { unit } => .Time(micros(x.i32_at(i).to_i64(), unit)?)
+        .Time64 { unit } => .Time(micros(x.i64_at(i), unit)?)
+        .Timestamp { unit, timezone } => {
+            if timezone is .Some(_) { fail adbc.not_implemented("a timestamp parameter with a time zone") }
+            .DateTime(micros(x.i64_at(i), unit)?)
+        }
+        _ => fail adbc.not_implemented("a parameter that is a date in milliseconds or a duration")
+    }
+}
+
+priv fn micros(v: i64, unit: arrow.TimeUnit) -> i64 fails { adbc.Error } {
+    let by: i64 = match unit {
+        .Second => 1_000_000
+        .Millisecond => 1000
+        .Microsecond => 1
+        .Nanosecond => {
+            if v % 1000 != 0 { fail adbc.Error.new(.InvalidData, "a parameter is finer than a microsecond") }
+            return v / 1000
+        }
+    }
+    if v > std.i64.MAX / by || v < std.i64.MIN / by { fail adbc.Error.new(.InvalidData, "a time or timestamp parameter is out of range") }
+    v * by
+}
+
+/// The most places a MySQL `DECIMAL` can have after its point.
+priv const MAX_SCALE: u64 = 30
+
+/// A 128-bit count of units of 10^-`scale`, written out without needless zeros.
+priv fn decimal_text(low: u64, high: i64, scale: i8) -> str fails { adbc.Error } {
+    let (lo, hi): (u64, u64) = if high >= 0 { (low, high.to_u64()) } else {
+        (0u64.wrapping_sub(low), (~high.to_u64()).wrapping_add(if low == 0 { 1 } else { 0 }))
+    }
+    // Four 32-bit limbs, highest first, divided by ten until nothing is left.
+    let limbs: [u64; 4] = [hi >> 32, hi & 0xffff_ffff, lo >> 32, lo & 0xffff_ffff]
+    let digits: Vec<u8> = []
+    while limbs[0] | limbs[1] | limbs[2] | limbs[3] != 0 {
+        let rest: u64 = 0
+        for k in 0..4u64 {
+            let part: u64 = (rest << 32) | limbs[k]
+            limbs[k] = part / 10
+            rest = part % 10
+        }
+        digits.push('0' + rest.to_u8())
+    }
+    let places: u64 = if scale > 0 { scale.to_u64() } else { 0 }
+    if digits.len() <= places { digits.resize_u8(places + 1, '0') }
+    digits.reverse()
+    if scale < 0 { for _ in 0..(-scale.to_i64()).to_u64() { digits.push('0') } }
+    let kept: u64 = places
+    while kept > 0 && digits[digits.len() - 1] == '0' {
+        digits.truncate(digits.len() - 1)
+        kept -= 1
+    }
+    if kept > MAX_SCALE { fail adbc.Error.new(.InvalidData, "a decimal parameter has more places than MySQL keeps") }
+    let out = std.bytes.Bytes.with_capacity(digits.len() + 2)
+    if high < 0 { out.push_byte('-') }
+    out.push_bytes(digits[..digits.len() - kept])
+    if kept > 0 {
+        out.push_byte('.')
+        out.push_bytes(digits[digits.len() - kept..])
+    }
+    out.into_str_lossy()
+}

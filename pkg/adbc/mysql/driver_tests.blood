@@ -1,0 +1,97 @@
+namespace adbc.mysql
+
+test "an identifier can't leave its quotes" {
+    assert quoted("a")? == "`a`"
+    assert quoted("a`; DROP TABLE b; -- ")? == "`a``; DROP TABLE b; -- `"
+    assert quoted("`a``")? == "```a`````"
+    assert (try quoted("")) is .Err(_)
+}
+
+test "options apply whatever order they are set in, and unknown ones are refused" {
+    let d = Database.new()
+    d.set(adbc.Setting { key: "adbc.mysql.tls", value: "disabled" })?
+    d.set(adbc.Setting { key: "adbc.mysql.batch_rows", value: "7" })?
+    d.set(adbc.Setting { key: "password", value: "new" })?
+    d.set(adbc.Setting { key: "uri", value: "mysql://u:old@h/db" })?
+    assert (try d.target()) is .Err(_)
+    d.init()?
+    let t = d.target()?
+    assert t.config.user == "u" && t.config.password == "new" && t.config.tls is .Disabled && t.options.batch_rows == 7
+    assert (try d.set(adbc.Setting { key: "uri", value: "mysql://u@h" })) is .Err(_)
+    for key in ["adbc.mysql.nope", "nope", "adbc.mysql.tls_cert_file"] {
+        let other = Database.new()
+        other.set(adbc.Setting { key: "uri", value: "mysql://u@h" })?
+        other.set(adbc.Setting { key: key.clone(), value: "x" })?
+        let Result.Err(e) = (try other.init()) else { fail adbc.Error.new(.Unknown, key) }
+        assert e.status is .NotImplemented
+    }
+}
+
+test "a server error keeps its number, SQLSTATE and meaning" {
+    let e = to_adbc(.Server(mysql_adbc.ServerError { code: 1146, sqlstate: "42S02" }))
+    assert e.status is .NotFound && e.vendor_code == 1146 && e.sqlstate == "42S02"
+    assert to_adbc(.Server(mysql_adbc.ServerError { code: 1064, sqlstate: "42000" })).status is .InvalidArgument
+    assert to_adbc(.Cancelled).status is .Cancelled
+}
+
+test "decimals are floats unless asked for" {
+    let d = Database.new()
+    d.set(adbc.Setting { key: "uri", value: "mysql://u@h" })?
+    d.init()?
+    assert d.target()?.options.decimals is .Float64
+    let exact = Database.new()
+    exact.set(adbc.Setting { key: "uri", value: "mysql://u@h" })?
+    exact.set(adbc.Setting { key: "adbc.mysql.decimals", value: "decimal128" })?
+    exact.init()?
+    assert exact.target()?.options.decimals is .Decimal128
+    let wrong = Database.new()
+    wrong.set(adbc.Setting { key: "uri", value: "mysql://u@h" })?
+    wrong.set(adbc.Setting { key: "adbc.mysql.decimals", value: "exact" })?
+    assert (try wrong.init()) is .Err(_)
+}
+
+test "a decimal parameter is written out exactly" {
+    assert decimal_text(0, 0, 0)? == "0" && decimal_text(0, 0, 5)? == "0"
+    assert decimal_text(12_345, 0, 2)? == "123.45" && decimal_text(12_300, 0, 2)? == "123" && decimal_text(5, 0, 3)? == "0.005"
+    assert decimal_text(0u64.wrapping_sub(150), -1, 2)? == "-1.5" && decimal_text(12, 0, -3)? == "12000"
+    // 2^64, its negative, and 38 nines.
+    assert decimal_text(0, 1, 0)? == "18446744073709551616" && decimal_text(0, -1, 0)? == "-18446744073709551616"
+    assert decimal_text(0x098a_223f_ffff_ffff, 0x4b3b_4ca8_5a86_c47a, 0)? == "99999999999999999999999999999999999999"
+    // MySQL keeps 30 places, and never rounds one of ours away.
+    assert decimal_text(10, 0, 31)? == "0.${"0".repeat(29)}1"
+    assert (try decimal_text(1, 0, 31)) is .Err(_)
+}
+
+priv fn row(values: [str]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for v in values { out.push(if v == "-" { .None } else { .Some(v.clone()) }) }
+    out
+}
+
+test "tables find their own columns and constraints, whatever order the server sorts names in" {
+    let catalogs: Vec<Vec<Option<str>>> = [row(["b"]), row(["empty"]), row(["A"])]
+    let tables: Vec<Vec<Option<str>>> = [row(["A", "t", "VIEW"]), row(["b", "t", "BASE TABLE"]), row(["b", "u", "BASE TABLE"])]
+    let columns: Vec<Vec<Option<str>>> = []
+    for (db, table, name) in [("A", "t", "x"), ("b", "u", "y"), ("b", "t", "z"), ("b", "t", "w")] {
+        columns.push(row([db.clone(), table.clone(), name.clone(), "1", "", "int", "int unsigned", "YES", "-", "10", "-", "0", "10", ""]))
+    }
+    let constraints: Vec<Vec<Option<str>>> = [
+        row(["b", "t", "one", "FOREIGN KEY", "z", "b", "u", "y"]), row(["b", "t", "one", "FOREIGN KEY", "w", "b", "u", "v"]),
+        row(["b", "t", "two", "CHECK", "-", "-", "-", "-"]),
+    ]
+    let found = objects_batch(adbc.ObjectFilter {}, catalogs, tables, columns, constraints)?
+    assert found.num_rows() == 3
+    let .List(schemas) = found.column(1) else { fail adbc.Error.new(.Unknown, "schemas") }
+    let .Struct(schema) = schemas.values() else { fail adbc.Error.new(.Unknown, "schema") }
+    let .List(lists) = schema.column(1) else { fail adbc.Error.new(.Unknown, "tables") }
+    assert lists.values().len() == 3
+    let .Struct(table) = lists.values() else { fail adbc.Error.new(.Unknown, "table") }
+    let .List(column_lists) = table.column(2) else { fail adbc.Error.new(.Unknown, "columns") }
+    let .List(constraint_lists) = table.column(3) else { fail adbc.Error.new(.Unknown, "constraints") }
+    // In the order the catalogs came: b.t, b.u, A.t.
+    assert column_lists.value_range(0) == (0, 2) && column_lists.value_range(1) == (2, 3) && column_lists.value_range(2) == (3, 4)
+    assert constraint_lists.value_range(0) == (0, 2) && constraint_lists.value_range(1) == (2, 2)
+    let .Struct(column) = column_lists.values() else { fail adbc.Error.new(.Unknown, "column") }
+    let .Binary(names) = column.column(0) else { fail adbc.Error.new(.Unknown, "names") }
+    for (i, want) in [(0u64, "z"), (1, "w"), (2, "y"), (3, "x")] { assert std.text.from_utf8_lossy(names.bytes_at(i)) == want }
+}

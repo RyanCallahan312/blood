@@ -1,0 +1,104 @@
+/// What an ADBC call answers when it fails.
+namespace adbc
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Ok
+    Unknown
+    NotImplemented
+    NotFound
+    AlreadyExists
+    InvalidArgument
+    InvalidState
+    InvalidData
+    Integrity
+    Internal
+    Io
+    Cancelled
+    Timeout
+    Unauthenticated
+    Unauthorized
+}
+
+/// The `AdbcStatusCode` number.
+pub fn Status.code(s: Status) -> u8 {
+    match s {
+        .Ok => 0
+        .Unknown => 1
+        .NotImplemented => 2
+        .NotFound => 3
+        .AlreadyExists => 4
+        .InvalidArgument => 5
+        .InvalidState => 6
+        .InvalidData => 7
+        .Integrity => 8
+        .Internal => 9
+        .Io => 10
+        .Cancelled => 11
+        .Timeout => 12
+        .Unauthenticated => 13
+        .Unauthorized => 14
+    }
+}
+
+@derive(Eq)
+pub struct Error {
+    pub status: Status
+    pub message: str
+    /// The database's own error number, or 0.
+    pub vendor_code: i32 = 0
+    /// Five characters, or empty.
+    pub sqlstate: str = ""
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+pub fn Error.new(status: Status, message: str) -> Error { Error { status, message: message.clone() } }
+
+pub fn not_implemented(what: str) -> Error { Error.new(.NotImplemented, "$what is not implemented") }
+
+pub const OPTION_URI: str = "uri"
+pub const OPTION_USERNAME: str = "username"
+pub const OPTION_PASSWORD: str = "password"
+pub const OPTION_AUTOCOMMIT: str = "adbc.connection.autocommit"
+pub const OPTION_READ_ONLY: str = "adbc.connection.readonly"
+pub const OPTION_CATALOG: str = "adbc.connection.catalog"
+pub const OPTION_DB_SCHEMA: str = "adbc.connection.db_schema"
+pub const OPTION_ISOLATION: str = "adbc.connection.transaction.isolation_level"
+
+/// `ConnectionGetInfo`'s codes.
+pub const INFO_VENDOR_NAME: u32 = 0
+pub const INFO_VENDOR_VERSION: u32 = 1
+pub const INFO_DRIVER_NAME: u32 = 100
+pub const INFO_DRIVER_VERSION: u32 = 101
+pub const INFO_ADBC_VERSION: u32 = 103
+
+/// `ADBC_VERSION_1_1_0`.
+pub const VERSION: i64 = 1_001_000
+
+/// An option as set, before anything has read it.
+@derive(Eq)
+pub struct Setting { pub key: str, pub value: str }
+
+pub fn parse_flag(s: Setting) -> bool fails { Error } {
+    if s.value == "true" { return true }
+    if s.value == "false" { return false }
+    fail Error.new(.InvalidArgument, "option ${s.key} must be 'true' or 'false'")
+}
+
+/// How far down `ConnectionGetObjects` looks.
+@derive(Copy, Eq, Show)
+pub enum Depth { Catalogs, DbSchemas, Tables, Columns }
+
+/// What to look for. A name can hold `%` and `_`, as in SQL's `LIKE`. `None` finds everything.
+pub struct ObjectFilter {
+    pub depth: Depth = .Columns
+    pub catalog: Option<str> = .None
+    pub db_schema: Option<str> = .None
+    pub table: Option<str> = .None
+    /// Exact table types. Empty finds every type.
+    pub table_types: Vec<str> = []
+    pub column: Option<str> = .None
+}

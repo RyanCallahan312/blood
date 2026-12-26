@@ -1,0 +1,8 @@
+/// `adbc`: the vocabulary of ADBC 1.1.0 (statuses, errors, option names), with no driver in it.
+Package {
+    name: "adbc"
+    src: "."
+    batches: [
+        Batch { name: "adbc", include: ["pkg/adbc/*.blood"], exclude: ["pkg/adbc/*_tests.blood"] }
+    ]
+}

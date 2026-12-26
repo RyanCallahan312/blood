@@ -1,0 +1,31 @@
+namespace mysql_adbc.example
+
+/// `MYSQL_URI=mysql://... mysql-example SQL [TEXT_PARAMETER...] > result.arrows`
+pub fn main() -> u8 {
+    provide { mysql_adbc.Host, std.sys.SystemEnv, std.sys.SystemStdio } {
+        try {
+            run()?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(std.text.show(e))
+                1
+            }
+        }
+    }
+}
+
+priv fn run() needs { mysql_adbc.Host, std.sys.Env, std.sys.Stdio } fails { mysql_adbc.Error } {
+    let .Some(uri) = std.sys.Env.var("MYSQL_URI") else { fail .Config("set MYSQL_URI") }
+    let .Some(sql) = std.sys.Env.arg(0) else { fail .Config("give a query") }
+    let params: Vec<mysql_adbc.Param> = []
+    while std.sys.Env.arg(params.len() + 1) is .Some(value) { params.push(.Text(value)) }
+    let conn = mysql_adbc.Conn.connect(mysql_adbc.Config.from_uri(uri)?)?
+    defer conn.close()
+    let _ = conn.run("SET NAMES utf8mb4")?
+    let _ = conn.query(sql, params, mysql_adbc.QueryOptions {})?
+    let batches: Vec<arrow.RecordBatch> = []
+    while conn.next_batch()? is .Some(batch) { batches.push(batch) }
+    let bytes = try { arrow.write_stream(conn.schema(), batches)? } catch { _ => fail .Value("the result could not be written") }
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => fail .Io("writing to stdout failed") }
+}

@@ -30,7 +30,7 @@ priv fn dump_rows(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } 
 }
 
 /// Encoding, codec and page version for `--copy`, as `ENCODING,CODEC,VERSION`. Version
-/// `1-bit-packed` writes V1 pages with the deprecated level encoding.
+/// `1-bit-packed` writes V1 pages with the deprecated level encoding. // kaizen:allow-compat
 priv fn copy_options(text: str) -> Option<(Option<parquet.Encoding>, parquet.WriteOptions)> {
     let parts = text.split(",")
     if parts.len() != 3 { return .None }
@@ -110,14 +110,15 @@ priv fn from_arrow(file: [u8]) -> Vec<u8> fails { parquet.Error } {
     bytes
 }
 
-priv const USAGE: str = "usage: bparquet [--rows] FILE\n       bparquet --copy ENCODING,CODEC,VERSION FILE OUT\n       bparquet --to-arrow FILE OUT\n       bparquet --from-arrow STREAM OUT"
+priv const USAGE: str = "usage: bparquet [--rows] FILE\n       bparquet --copy ENCODING,CODEC,VERSION FILE OUT\n       bparquet --time ENCODING,CODEC,VERSION RUNS FILE\n       bparquet --to-arrow FILE OUT\n       bparquet --from-arrow STREAM OUT"
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
     let rows: bool = args.len() == 2 && args[0] == "--rows"
     let copy: bool = args.len() == 4 && args[0] == "--copy"
     let arrow_mode: bool = args.len() == 3 && (args[0] == "--to-arrow" || args[0] == "--from-arrow")
-    if args.len() != 1 && !rows && !copy && !arrow_mode {
+    let timed: bool = args.len() == 4 && args[0] == "--time"
+    if args.len() != 1 && !rows && !copy && !arrow_mode && !timed {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
@@ -142,6 +143,26 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             },
         }
         return 0
+    }
+    if timed {
+        let out = std.bytes.Bytes.new()
+        let runs = std.text.parse_u64(args[2]) ?? 1
+        if copy_options(args[1]) is .Some(chosen) {
+            let (encoding, options) = chosen
+            let codec = options.column.codec
+            let plain = parquet.WriteOptions {
+                page_version: options.page_version,
+                column: parquet.ColumnOptions { codec, encoding, dictionary: encoding is .None },
+            }
+            if (try time_columns(file, runs, plain, mut out)) is .Err(e) {
+                std.sys.Stdio.eprintln("bparquet: ${e}")
+                return 1
+            }
+            std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1, }
+            return 0
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
     }
     if copy {
         let chosen = copy_options(args[1])

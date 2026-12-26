@@ -183,6 +183,29 @@ priv fn refuses(file: [u8]) -> bool {
     false
 }
 
+test "the conformance checklist names tests that exist" {
+    provide { std.sys.SystemFs } {
+        let checklist = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/CONFORMANCE.md")?)?
+        let rows: u64 = 0
+        for line in checklist.split("\n") {
+            // Rows look like "| feature | yes | yes | [test name](file) |".
+            let cells = line.split(" | ")
+            if cells.len() != 4 || cells[1] == "Read" { continue }
+            assert (cells[1] == "yes" || cells[1] == "n/a") && (cells[2] == "yes" || cells[2] == "n/a")
+            let links = cells[3].split("[")
+            assert links.len() > 1
+            for k in 1..links.len() {
+                let parts = links[k].split("](")
+                let file = parts[1].split(")")[0].clone()
+                let source = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/${file}")?)?
+                assert source.contains("test \"${parts[0]}\" {")
+            }
+            rows += 1
+        }
+        assert rows > 180
+    }
+}
+
 test "malformed files are refused" {
     provide { std.sys.SystemFs } {
         for name in [

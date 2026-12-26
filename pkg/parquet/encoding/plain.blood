@@ -1,12 +1,27 @@
 /// PLAIN values, dictionary lookups and repetition or definition levels for any column type.
 namespace parquet
 
+/// Append `load(src, i)` for each `i` below `count`. It fills a small block and then copies that, because
+/// adding values one by one checks the capacity each time.
 @inline(always)
 @overflow(wrap)
-priv fn push_loaded<T: std.Copy>(src: [u8], count: u64, mut out: Vec<T>, load: ([u8], u64) -> T) {
+priv fn push_loaded<T: std.Copy>(src: [u8], count: u64, zero: T, mut out: Vec<T>, load: ([u8], u64) -> T) {
+    push_blocks(count, zero, mut out) { i => load(src, i) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_blocks<T: std.Copy>(count: u64, zero: T, mut out: Vec<T>, value_at: u64 -> T) {
+    if count == 0 { return }
     out.reserve(count)
-    for i in 0..count {
-        out.push(load(src, i))
+    let block: Vec<T> = Vec.filled(std.num.min(count, 1024), zero.clone())
+    let at: u64 = 0
+    while at < count {
+        let n: u64 = std.num.min(block.len(), count - at)
+        block.truncate(n)
+        for i in 0..n { block[i] = value_at(at + i) }
+        out.append_copy(block)
+        at += n
     }
 }
 
@@ -21,24 +36,23 @@ priv fn require_fixed(src: [u8], count: u64, width: u64) fails { Error } {
 priv fn decode_plain(src: [u8], count: u64, max_bytes: u64, mut out: Values) fails { Error } {
     match out.phys_type {
         .Boolean => {
-            if count > src.len() * 8 { fail .Truncated }
-            push_loaded(src, count, mut out.bools) { s, i => (s[i >> 3] >> (i & 7).to_u8()) & 1 == 1 }
+            decode_plain_bools(src, count, mut out.bools)?
         },
         .Int32 => {
             require_fixed(src, count, 4)?
-            push_loaded(src, count, mut out.i32s) { s, i => std.bytes.load_i32_le(s, i * 4) }
+            push_fixed(src, count, 4, 0i32, mut out.i32s) { s, i => std.bytes.load_i32_le(s, i * 4) }
         },
         .Int64 => {
             require_fixed(src, count, 8)?
-            push_loaded(src, count, mut out.i64s) { s, i => std.bytes.load_i64_le(s, i * 8) }
+            push_fixed(src, count, 8, 0i64, mut out.i64s) { s, i => std.bytes.load_i64_le(s, i * 8) }
         },
         .Float => {
             require_fixed(src, count, 4)?
-            push_loaded(src, count, mut out.f32s) { s, i => std.f32.from_bits(std.bytes.load_u32_le(s, i * 4)) }
+            push_fixed(src, count, 4, 0.0f32, mut out.f32s) { s, i => std.f32.from_bits(std.bytes.load_u32_le(s, i * 4)) }
         },
         .Double => {
             require_fixed(src, count, 8)?
-            push_loaded(src, count, mut out.f64s) { s, i => std.f64.from_bits(std.bytes.load_u64_le(s, i * 8)) }
+            push_fixed(src, count, 8, 0.0f64, mut out.f64s) { s, i => std.f64.from_bits(std.bytes.load_u64_le(s, i * 8)) }
         },
         .ByteArray => decode_plain_byte_arrays(src, count, max_bytes, mut out)?,
         .Int96 | .FixedLenByteArray => {
@@ -47,67 +61,6 @@ priv fn decode_plain(src: [u8], count: u64, max_bytes: u64, mut out: Values) fai
             if size > max_bytes || out.bytes.len() > max_bytes - size { fail .SizeLimit }
             out.bytes.push_bytes(src[0..size])
             out.fixed_count += count
-        },
-    }
-}
-
-priv fn decode_plain_byte_arrays(src: [u8], count: u64, max_bytes: u64, mut out: Values) fails { Error } {
-    if count > src.len() / 4 { fail .Truncated }
-    let size: u64 = src.len() - count * 4
-    if size > max_bytes || out.bytes.len() > max_bytes - size { fail .SizeLimit }
-    out.offsets.reserve(count)
-    out.bytes.reserve_u8(size)
-    let pos: u64 = 0
-    for _ in 0..count {
-        if src.len() - pos < 4 { fail .Truncated }
-        let n: u64 = std.bytes.load_u32_le(src, pos).to_u64()
-        pos += 4
-        if n > src.len() - pos { fail .Truncated }
-        out.bytes.push_bytes(src[pos..pos + n])
-        pos += n
-        out.offsets.push(out.bytes.len())
-    }
-}
-
-@inline(always)
-priv fn push_looked_up<T: std.Copy>(dict: [T], indices: [u32], mut out: Vec<T>) {
-    out.reserve(indices.len())
-    for i in indices {
-        out.push(dict[i.to_u64()].clone())
-    }
-}
-
-/// Append the dictionary entry for each index.
-priv fn decode_dictionary(dict: Values, indices: [u32], max_bytes: u64, mut out: Values) fails { Error } {
-    if dict.phys_type != out.phys_type || dict.width != out.width { fail .InvalidDictionary }
-    let highest: u32 = 0
-    for i in indices {
-        if i > highest { highest = i }
-    }
-    if indices.len() > 0 && highest.to_u64() >= dict.len() { fail .InvalidDictionary }
-    match out.phys_type {
-        .Boolean => push_looked_up(dict.bools, indices, mut out.bools),
-        .Int32 => push_looked_up(dict.i32s, indices, mut out.i32s),
-        .Int64 => push_looked_up(dict.i64s, indices, mut out.i64s),
-        .Float => push_looked_up(dict.f32s, indices, mut out.f32s),
-        .Double => push_looked_up(dict.f64s, indices, mut out.f64s),
-        .ByteArray => {
-            out.offsets.reserve(indices.len())
-            for i in indices {
-                let entry: [u8] = dict.bytes_at(i.to_u64())
-                if entry.len() > max_bytes || out.bytes.len() > max_bytes - entry.len() { fail .SizeLimit }
-                out.bytes.push_bytes(entry)
-                out.offsets.push(out.bytes.len())
-            }
-        },
-        .Int96 | .FixedLenByteArray => {
-            let size: u64 = indices.len() * out.width
-            if size > max_bytes || out.bytes.len() > max_bytes - size { fail .SizeLimit }
-            out.bytes.reserve_u8(size)
-            for i in indices {
-                out.bytes.push_bytes(dict.bytes_at(i.to_u64()))
-            }
-            out.fixed_count += indices.len()
         },
     }
 }
@@ -122,18 +75,36 @@ priv fn level_bit_width(max_level: u64) -> u64 {
 }
 
 /// Append `count` levels from an RLE/bit-packed hybrid stream, returning how many equal `max_level`.
-priv fn decode_levels_rle(
-    src: [u8],
-    max_level: u64,
-    count: u64,
-    mut scratch: Vec<u32>,
-    mut out: Vec<u16>,
-) -> u64 fails { Error } {
-    let _ = decode_rle_limited(src, level_bit_width(max_level), count, count, mut scratch)?
-    push_levels(scratch, max_level, mut out)?
+@overflow(wrap)
+priv fn decode_levels_rle(src: [u8], max_level: u64, count: u64, mut out: Vec<u16>) -> u64 fails { Error } {
+    if max_level == 1 { return decode_bit_levels(src, count, mut out)? }
+    let r = HybridReader { width: level_bit_width(max_level), left: count }
+    let top: u32 = max_level.to_u32()
+    let codes: [u32; 512] = [0; 512]
+    let block: [u16; 512] = [0; 512]
+    let at_max: u64 = 0
+    loop {
+        match read_batch(mut r, src, std.u64.MAX, mut codes)? {
+            .Run { value, n } => {
+                if value > top { fail .InvalidLevels }
+                if value == top { at_max += n }
+                push_repeated(value.to_u16(), n, mut out)
+            },
+            .Block { n } => {
+                if highest_of(codes, n) > top { fail .InvalidLevels }
+                for i in 0..n {
+                    at_max += if codes[i] == top { 1u64 } else { 0u64 }
+                    block[i] = codes[i].to_u16()
+                }
+                grow_for(mut out, n)
+                push_block(block, n, mut out)
+            },
+            .Done => return at_max,
+        }
+    }
 }
 
-/// Append `count` levels stored as deprecated `BIT_PACKED`, most significant bit first.
+/// Append `count` levels stored as deprecated `BIT_PACKED`, most significant bit first. // kaizen:allow-compat
 @overflow(wrap)
 priv fn decode_levels_bit_packed(
     src: [u8],
@@ -162,12 +133,11 @@ priv fn push_levels(levels: [u32], max_level: u64, mut out: Vec<u16>) -> u64 fai
     let at_max: u64 = 0
     let highest: u32 = 0
     let top: u32 = max_level.to_u32()
-    out.reserve(levels.len())
     for level in levels {
-        if level > highest { highest = level }
-        if level == top { at_max += 1 }
-        out.push(level.to_u16())
+        highest = std.num.max(highest, level)
+        at_max += if level == top { 1u64 } else { 0u64 }
     }
     if highest > top { fail .InvalidLevels }
+    push_blocks(levels.len(), 0u16, mut out) { i => levels[i].to_u16() }
     at_max
 }

@@ -51,7 +51,7 @@ test "invalid file references are refused" {
 }
 
 /// Whether vectors of two floats can be written and come back the same.
-priv fn stores(offsets: Vec<u64>, valid: Vec<bool>, xs: Vec<f32>) -> bool {
+priv fn stores(offsets: Vec<u64>, valid: Vec<bool>, xs: Vec<f32>) -> bool fails { Error } {
     let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
     schema.append_move(schema_vector("v", true, SchemaElement.column("", .Required, .Float), 2))
     try {
@@ -65,18 +65,19 @@ priv fn stores(offsets: Vec<u64>, valid: Vec<bool>, xs: Vec<f32>) -> bool {
         let (file, _) = FileWriter.finish(move w)?
         read_table(file, read_metadata(file, Limits.default())?, 0, [], ReadOptions {})?.columns[0].offsets == offsets
     } catch {
-        _ => false
+        Error.InvalidArgument(_) => false,
+        _ => ?,
     }
 }
 
 test "finite vectors have to be whole and finite" {
-    assert stores([0, 2, 2, 4], [true, false, true], [1.0, 2.0, 3.0, 4.0])
-    assert !stores([0, 1], [true], [1.0])
-    assert !stores([0, 0], [true], [])
-    assert !stores([0, 3], [true], [1.0, 2.0, 3.0])
-    assert !stores([0, 1, 4], [true, true], [1.0, 2.0, 3.0, 4.0])
-    assert !stores([0, 2], [true], [1.0, std.f32.INFINITY])
-    assert !stores([0, 2], [true], [std.f32.NAN, 1.0])
+    assert stores([0, 2, 2, 4], [true, false, true], [1.0, 2.0, 3.0, 4.0])?
+    assert !stores([0, 1], [true], [1.0])?
+    assert !stores([0, 0], [true], [])?
+    assert !stores([0, 3], [true], [1.0, 2.0, 3.0])?
+    assert !stores([0, 1, 4], [true, true], [1.0, 2.0, 3.0, 4.0])?
+    assert !stores([0, 2], [true], [1.0, std.f32.INFINITY])?
+    assert !stores([0, 2], [true], [std.f32.NAN, 1.0])?
     for (element, length) in [(SchemaElement.column("", .Required, .ByteArray), 2i32), (SchemaElement.column("", .Required, .Float), 0)] {
         let bad: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
         bad.append_move(schema_vector("v", true, element.clone(), length))

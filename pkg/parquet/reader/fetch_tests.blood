@@ -141,6 +141,17 @@ test "pruning keeps every matching row for each type and order" {
     }
 }
 
+test "pruning works for annotations that need their own length" {
+    let cases: Vec<(LogicalType, i32)> = [(.Float16, 2), (.Uuid, 16), (.Timestamp { utc: true, unit: .Nanos }, 12), (.Decimal { precision: 38, scale: 4 }, 16)]
+    for (lt, length) in cases {
+        let c = Column { values: sample_values(.FixedLenByteArray, length, 400), num_rows: 400 }
+        for total in [false, true] {
+            let element = SchemaElement.column("c", .Required, .FixedLenByteArray).with_length(length).with_logical(lt)
+            assert check_pruning(c, element, WriteOptions { max_page_rows: 50, float_total_order: total })? > 0
+        }
+    }
+}
+
 test "sorted data lets a lookup read one page" {
     let c = Column { values: Values.new(.Int64, 0), num_rows: 100000 }
     for i in 0..100000u64 { c.values.i64s.push((i * 3).to_i64()) }

@@ -103,27 +103,24 @@ priv fn check_column(c: Column, leaf: LeafColumn) fails { Error } {
     }
     let present: u64 = c.values.len()
     if leaf.max_def > 0 {
-        present = 0
-        for level in c.def_levels {
-            if level.to_u64() > leaf.max_def { fail .InvalidArgument { msg: "${path} has a definition level above its maximum" } }
-            if level.to_u64() == leaf.max_def { present += 1 }
-        }
+        let top: u16 = leaf.max_def.to_u16()
+        if highest_level(c.def_levels) > top { fail .InvalidArgument { msg: "${path} has a definition level above its maximum" } }
+        present = count_levels(c.def_levels, top)
     }
     let rows: u64 = c.num_slots()
     if leaf.max_rep > 0 {
-        rows = 0
-        for level in c.rep_levels {
-            if level.to_u64() > leaf.max_rep { fail .InvalidArgument { msg: "${path} has a repetition level above its maximum" } }
-            if level == 0 { rows += 1 }
-        }
+        if highest_level(c.rep_levels).to_u64() > leaf.max_rep { fail .InvalidArgument { msg: "${path} has a repetition level above its maximum" } }
+        rows = count_levels(c.rep_levels, 0)
     }
     if present != c.values.len() { fail .InvalidArgument { msg: "${path} has ${c.values.len()} values for ${present} slots" } }
     if rows != c.num_rows { fail .InvalidArgument { msg: "${path} has ${rows} rows but num_rows is ${c.num_rows}" } }
     if c.values.phys_type == .ByteArray {
-        for i in 0..present {
-            if c.values.offsets[i + 1] < c.values.offsets[i] || c.values.offsets[i + 1] > c.values.bytes.len() {
-                fail .InvalidArgument { msg: "${path} has byte offsets out of order" }
-            }
+        let ends: [u64] = c.values.offsets.view_of()[1..present + 1]
+        let starts: [u64] = c.values.offsets.view_of()[0..present]
+        let bad: u64 = 0
+        for i in 0..present { bad |= if ends[i] < starts[i] { 1u64 } else { 0u64 } }
+        if bad != 0 || c.values.offsets[present] > c.values.bytes.len() {
+            fail .InvalidArgument { msg: "${path} has byte offsets out of order" }
         }
     } else if c.values.bytes.len() != c.values.fixed_count * c.values.width {
         fail .InvalidArgument { msg: "${path} has a partial fixed-length value" }
@@ -206,7 +203,6 @@ priv fn FileWriter.append_row_group(mut w: FileWriter, columns: [Column]) fails 
 /// Write a row group, leaving `append_row_group` to undo it on failure.
 priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { Error } {
     let ordinal: u64 = w.meta.row_groups.len()
-    if ordinal > 32767 { fail .InvalidArgument { msg: "a file holds at most 32768 row groups" } }
     let rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
     let group_start: u64 = w.position()
     let chunks: Vec<ColumnChunk> = []
@@ -217,7 +213,7 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         let leaf = w.meta.leaves[i]
         let base: i64 = w.position().to_i64()
         let cipher = writer_cipher(w, ordinal, i)?
-        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch)?
+        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true, mut w.out)?
         let m = move chunk.meta
         m.data_page_offset += base
         if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
@@ -227,14 +223,13 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         }
         total_bytes += m.total_uncompressed_size
         total_packed += m.total_compressed_size
-        w.out.push_bytes(chunk.bytes)
         w.column_indexes.push(move chunk.column_index)
         w.offset_indexes.push(move chunk.offset_index)
         blooms.push(match w.options.for_column(leaf.dotted_path()).bloom_filter_fpp {
             .Some(fpp) if leaf.phys_type != .Boolean => .Some(build_bloom(columns[i].values, fpp)),
             _ => .None,
         })
-        // file_offset is deprecated, and the format asks writers to store 0.
+        // file_offset is deprecated, and the format asks writers to store 0. // kaizen:allow-compat
         let crypto: Option<ColumnCryptoMetaData> = match w.options.encryption {
             .Some(o) => column_crypto(o, leaf),
             .None => .None,
@@ -268,7 +263,8 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         file_offset: .Some(group_start.to_i64()),
         total_compressed_size: .Some(total_packed),
         sorting_columns: w.options.sorting_columns.clone(),
-        ordinal: .Some(ordinal.to_i16()),
+        // Only encryption needs the ordinal, and it has its own check.
+        ordinal: if ordinal <= 32767 { .Some(ordinal.to_i16()) } else { .None },
     })
 }
 

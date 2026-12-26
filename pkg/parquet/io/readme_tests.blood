@@ -1,0 +1,82 @@
+/// The code in `pkg/parquet/README.md`, so that it stays correct.
+namespace parquet.io
+
+/// Store prices with a dictionary for the region, a bloom filter and Zstandard compression.
+priv fn write_prices(path: str, regions: [str], prices: Vec<f64>) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let schema: Vec<parquet.SchemaElement> = [
+        parquet.SchemaElement.group("schema", .Required, 2),
+        parquet.SchemaElement.column("region", .Required, .ByteArray).with_logical(.String),
+        parquet.SchemaElement.column("price", .Required, .Double),
+    ]
+    let options = parquet.WriteOptions { column: parquet.ColumnOptions { codec: .Zstd, bloom_filter_fpp: .Some(0.01) } }
+    let _ = parquet.io.write_file(path, move schema, move options) { mut w =>
+        let names = parquet.Values.new(.ByteArray, 0)
+        for r in regions {
+            names.bytes.push_bytes(r)
+            names.offsets.push(names.bytes.len())
+        }
+        let numbers = parquet.Values.new(.Double, 0)
+        numbers.f64s = prices.clone()
+        // Call this as often as you like. Finished row groups go to disk right away.
+        w.write_batch([
+            parquet.Column { values: move names, num_rows: regions.len },
+            parquet.Column { values: move numbers, num_rows: prices.len() },
+        ])?
+    }?
+}
+
+/// Prices of one region. Statistics, page indexes and bloom filters keep most of the file unread.
+priv fn prices_in(path: str, name: str) -> Vec<f64> needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let file = parquet.io.FileReader.open(path, parquet.ReadOptions {})?
+    defer parquet.io.FileReader.close(move file)
+    let found: Vec<f64> = []
+    for rg in 0..file.metadata().row_groups.len() {
+        let wanted: Vec<parquet.Condition> = [.Compare { column: 0, op: .Eq, value: std.bytes.of_str(name) }]
+        let rows = file.find_rows(rg, wanted)?
+        if rows.is_empty() { continue }
+        found.append_copy(file.read_column(rg, 1, .Some(move rows))?.values.f64s)
+    }
+    found
+}
+
+priv fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    let region_col = parquet.find_column(meta, "region")?
+    let price_col = parquet.find_column(meta, "price")?
+    let preds: Vec<parquet.Predicate> = [parquet.Predicate { col_index: region_col, op: .Eq, value: .Int { v: region_id } }]
+    let sums: Vec<u64> = [price_col]
+    parquet.filter_sum_slice(file, meta, preds, sums)?
+}
+
+test "the README's examples work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-readme")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path: str = "${temp.path()}/prices.parquet"
+        write_prices(path, ["north", "south", "north"], [1.5, 2.5, 3.5])?
+        assert prices_in(path, "north")? == [1.5, 3.5]
+        assert prices_in(path, "west")?.is_empty()
+        let schema: Vec<parquet.SchemaElement> = [
+            parquet.SchemaElement.group("schema", .Required, 2), parquet.SchemaElement.column("region", .Required, .Int64),
+            parquet.SchemaElement.column("price", .Required, .Int64),
+        ]
+        let _ = write_file(path, move schema, parquet.WriteOptions {}) { mut w =>
+            let regions = parquet.Values.new(.Int64, 0)
+            regions.i64s = [1, 2, 1]
+            let prices = parquet.Values.new(.Int64, 0)
+            prices.i64s = [10, 20, 30]
+            w.write_batch([parquet.Column { values: move regions, num_rows: 3 }, parquet.Column { values: move prices, num_rows: 3 }])?
+        }?
+        let r = sum_price_for_region(std.sys.Fs.read(path)?, 1)?
+        assert "${r}".contains("40")
+        // Each example in the README has to be the code above.
+        let readme = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/README.md")?)?
+        let source = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/io/readme_tests.blood")?)?
+        let parts = readme.split("```blood\n")
+        assert parts.len() == 4
+        for i in 1..parts.len() {
+            let code = parts[i].split("\n```")[0].clone()
+            assert source.replace("priv fn ", "fn ").contains(code)
+        }
+    }
+}

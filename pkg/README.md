@@ -15,7 +15,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
-- `parquet` (early): reads Apache Parquet files
+- `parquet`, `parquet.io`, `parquet.arrow` (early): Parquet files
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
 - `semver` (early): semantic versions and version requirements
@@ -25,8 +25,8 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 
 ## Compression and archives
 
-- `brotli`: decodes Brotli
-- `lz4` (early): LZ4 blocks and frames
+- `brotli`: Brotli
+- `lz4`, `lzo` (early): LZ4 blocks and frames, LZO1X
 - `snappy` (early): Snappy blocks and frames
 - `tar`: tar archives (USTAR, PAX and GNU)
 - `xz` (early): XZ and LZMA2

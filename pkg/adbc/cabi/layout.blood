@@ -1,0 +1,47 @@
+/// The C structs of `adbc.h` that aren't Arrow's. Pointers are `u64`: C may leave any of them NULL.
+namespace adbc.cabi
+
+/// `struct AdbcError` as ADBC 1.0.0 has it. 1.1.0 adds two pointers, there only when the caller set
+/// `vendor_code` to `EXTENDED_ERROR`.
+@repr(C) @derive(Copy)
+priv struct AdbcError {
+    priv message: u64
+    priv vendor_code: i32
+    priv sqlstate: [u8; 5]
+    priv release: u64
+}
+
+priv const EXTENDED_ERROR: i32 = std.i32.MIN
+priv const ERROR_PRIVATE_DATA: u64 = 32
+
+/// `AdbcDatabase`, `AdbcConnection` and `AdbcStatement` all start with this.
+priv fn handle_of(object: u64) -> u64 needs { std.Unsafe } { if object == 0 { 0 } else { arrow.cabi.get<u64>(object) } }
+
+/// The handle behind an `ArrowArrayStream`.
+priv fn stream_handle(stream: u64) -> u64 needs { std.Unsafe } { if stream == 0 { 0 } else { arrow.cabi.get<u64>(stream + arrow.cabi.STREAM_PRIVATE_AT) } }
+
+/// Callbacks C receives, as C function pointers.
+priv shareable extern service Symbols {
+    @c_symbol("adbc_blood_error_release") fn error_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_stream_get_schema") fn stream_get_schema() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_stream_get_next") fn stream_get_next() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_stream_get_last_error") fn stream_get_last_error() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_stream_release") fn stream_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_info_get_schema") fn info_get_schema() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_info_get_next") fn info_get_next() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_info_get_last_error") fn info_get_last_error() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_info_release") fn info_release() -> std.ffi.CFn<u64>;
+}
+
+/// Says what went wrong with Arrow data in ADBC's terms.
+priv fn of_arrow(e: arrow.cabi.Error, what: str) -> adbc.Error {
+    match e {
+        .Arrow(.UnsupportedType) => adbc.not_implemented("$what of this Arrow type")
+        .Arrow(.InvalidUtf8) => adbc.Error.new(.InvalidData, "$what is not UTF-8")
+        .Arrow(_) | .Malformed => adbc.Error.new(.InvalidArgument, "$what is not valid Arrow data")
+        .Released => adbc.Error.new(.InvalidArgument, "$what is missing or already released")
+        .Stream(_) => adbc.Error.new(.Io, "$what could not be read from its stream")
+        .Capacity => adbc.Error.new(.Internal, "too many open handles")
+        .Closed => adbc.Error.new(.InvalidState, "$what is no longer open")
+    }
+}

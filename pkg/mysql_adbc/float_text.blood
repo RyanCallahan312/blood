@@ -1,0 +1,145 @@
+/// `FLOAT` as the number MySQL prints, computed from the raw `f32` the binary protocol sends.
+///
+/// MySQL prints a `FLOAT` with `my_gcvt` at `FLT_DIG` (6) significant digits, or with `my_fcvt` at
+/// D decimals for `FLOAT(M,D)`. Both round the exact binary value half to even. Parsing that text
+/// gives the `f64` a text-protocol client sees: 0.1, where widening the `f32` gives
+/// 0.10000000149011612. Everything here is exact integer or correctly rounded arithmetic.
+namespace mysql_adbc
+
+/// `decimals` in a column definition when the type has no fixed scale.
+priv const NOT_FIXED: u8 = 31
+
+/// 10^0 to 10^22, each exact in `f64`.
+priv const POW10: [f64; 23] = [
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+]
+
+priv const TWO53: f64 = 9_007_199_254_740_992.0
+
+/// The `f64` nearest the text MySQL prints for `x` in a column with this many `decimals`.
+pub fn float_as_printed(x: f32, decimals: u8) -> f64 {
+    let v: f64 = x.to_f64()
+    if v == 0.0 || !v.is_finite() { return v }
+    if decimals < NOT_FIXED { fixed(v, decimals.to_u64()) } else { six_digits(v) }
+}
+
+/// Rounds a value below 2^53 half to even: adding 2^52 leaves no room for a fraction.
+@inline(always)
+priv fn round_even(a: f64) -> f64 {
+    let magic: f64 = 4_503_599_627_370_496.0
+    if a >= magic { a } else { (a + magic) - magic }
+}
+
+@inline
+priv fn six_digits(v: f64) -> f64 {
+    let a: f64 = v.abs()
+    // An f32 has 24 significant bits and 10^k needs at most 28 for k <= 12, so every product
+    // below fits in 53 bits and is exact. The quotient of two exact values rounds once.
+    if a >= 1e-7 && a < 1e6 {
+        let k: u64 = 0
+        while k < 12 && a * POW10[k] < 1e5 { k += 1 }
+        if a * POW10[k] >= 1e5 {
+            let r = round_even(a * POW10[k]) / POW10[k]
+            return if v < 0.0 { -r } else { r }
+        }
+    }
+    slow_digits(v)
+}
+
+@inline
+priv fn fixed(v: f64, d: u64) -> f64 {
+    let a: f64 = v.abs()
+    if d <= 12 {
+        let scaled: f64 = a * POW10[d]
+        if scaled < TWO53 {
+            let r = round_even(scaled) / POW10[d]
+            return if v < 0.0 { -r } else { r }
+        }
+    }
+    decimal_round(v, d, true)
+}
+
+@inline(never)
+priv fn slow_digits(v: f64) -> f64 { decimal_round(v, 6, false) }
+
+/// Rounds the exact decimal expansion of `v`: to `n` places after the point when `places`, else to
+/// `n` significant digits. Reached only by very large, very small or high-scale values.
+@inline(never)
+priv fn decimal_round(v: f64, n: u64, places: bool) -> f64 {
+    let digits: Vec<u8> = []
+    let point: i64 = exact_decimal(v.abs(), mut digits)
+    // `digits` is d1 d2 ..., worth 0.d1d2... * 10^point.
+    let keep: i64 = if places { point + n.to_i64() } else { n.to_i64() }
+    if keep < 0 { return if v < 0.0 { -0.0 } else { 0.0 } }
+    let k: u64 = keep.to_u64()
+    if k < digits.len() {
+        let up: bool = digits[k] > 5
+        if digits[k] == 5 {
+            for i in k + 1..digits.len() { if digits[i] != 0 { up = true } }
+            if !up && k > 0 { up = digits[k - 1] & 1 == 1 }
+        }
+        digits.truncate(k)
+        if up {
+            let i: u64 = k
+            while i > 0 && digits[i - 1] == 9 {
+                digits[i - 1] = 0
+                i -= 1
+            }
+            if i > 0 {
+                digits[i - 1] += 1
+            } else {
+                digits.clear()
+                digits.push(1)
+                point += 1
+            }
+        }
+    }
+    let text: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len() + 16)
+    if v < 0.0 { text.push_byte('-') }
+    text.push_str("0.")
+    for d in digits { text.push_byte(d + '0') }
+    if digits.len() == 0 { text.push_byte('0') }
+    text.push_byte('e')
+    text.push_i64(point)
+    std.num.parse_f64_bytes(text.view_of()) ?? 0.0
+}
+
+/// Writes the exact decimal digits of a finite positive `a` that came from an `f32`, most
+/// significant first, and answers where the point goes. At most about 150 digits.
+priv fn exact_decimal(a: f64, mut digits: Vec<u8>) -> i64 {
+    let bits: u64 = a.to_bits()
+    let exp: i64 = ((bits >> 52) & 0x7ff).to_i64() - 1075
+    let m: u64 = (bits & 0xf_ffff_ffff_ffff) | 0x10_0000_0000_0000
+    let zeros: u64 = m.trailing_zeros()
+    m = m >> zeros
+    exp += zeros.to_i64()
+    // Little-endian base-10^9 limbs of m * 2^exp, or of m * 5^-exp worth 10^exp.
+    let limbs: Vec<u32> = []
+    while m > 0 {
+        limbs.push((m % 1_000_000_000).to_u32())
+        m = m / 1_000_000_000
+    }
+    let factor: u64 = if exp >= 0 { 2 } else { 5 }
+    for _ in 0..exp.abs().to_u64() {
+        let carry: u64 = 0
+        for limb in mut limbs {
+            let t: u64 = limb.to_u64() * factor + carry
+            limb = (t % 1_000_000_000).to_u32()
+            carry = t / 1_000_000_000
+        }
+        if carry > 0 { limbs.push(carry.to_u32()) }
+    }
+    let at: u64 = limbs.len()
+    while at > 0 {
+        at -= 1
+        let limb: u32 = limbs[at]
+        let place: u32 = 100_000_000
+        while place > 0 {
+            let d: u8 = ((limb / place) % 10).to_u8()
+            if d != 0 || digits.len() > 0 { digits.push(d) }
+            place = place / 10
+        }
+    }
+    digits.len().to_i64() + (if exp < 0 { exp } else { 0 })
+}

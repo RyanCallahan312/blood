@@ -1,0 +1,109 @@
+/// Array streams, to C and back.
+namespace arrow.cabi
+
+/// Behind a stream `export_batches` made.
+priv struct Batches {
+    priv schema: arrow.Schema
+    priv batches: Vec<arrow.RecordBatch>
+    priv lender: Lender
+}
+
+/// Fills the `ArrowArrayStream` at `out` with a stream of batches that are all here already. For one
+/// that is still arriving, fill the struct with callbacks of your own and lend each batch.
+pub fn export_batches(move schema: arrow.Schema, move batches: Vec<arrow.RecordBatch>, out: u64) needs { Symbols, std.sys.Clock, std.Unsafe } fails { Error } {
+    let waiting: Vec<arrow.RecordBatch> = batches
+    waiting.reverse()
+    let lender = Lender.new()?
+    let handle = match std.hot.try_box_new_shared<Batches>(Batches { schema, batches: waiting, lender }) {
+        .Ok(h) => h
+        .Err(_) => { lender.close() ?? (); fail .Capacity }
+    }
+    put<ArrowArrayStream>(out, ArrowArrayStream {
+        get_schema: Symbols.stream_get_schema().raw(), get_next: Symbols.stream_get_next().raw(),
+        get_last_error: Symbols.stream_get_last_error().raw(), release: Symbols.stream_release().raw(),
+        private_data: handle,
+    })
+}
+
+/// A stream callback's answer. The only way these fail is a stream that isn't open.
+priv fn errno_of(done: Result<(), Error>) -> i32 { if done is .Ok(_) { 0 } else { std.os.EINVAL } }
+
+@c_fn("arrow_c_stream_get_schema")
+pub fn stream_get_schema(stream: u64, out: u64) -> i32 {
+    provide { Heap, Symbols, std.sys.Clock.Live, std.Unsafe } {
+        let done: Result<(), Error> = try {
+            let handle: u64 = get<u64>(stream + STREAM_PRIVATE_AT)
+            let s: Batches = claim<Batches>(handle)?
+            export_schema(s.schema, out)
+            std.hot.box_put(handle, move s)
+        }
+        errno_of(done)
+    }
+}
+
+@c_fn("arrow_c_stream_get_next")
+pub fn stream_get_next(stream: u64, out: u64) -> i32 {
+    provide { Heap, Symbols, Memory, std.sys.Clock.Live, std.Unsafe } {
+        let done: Result<(), Error> = try {
+            let handle: u64 = get<u64>(stream + STREAM_PRIVATE_AT)
+            let s: Batches = claim<Batches>(handle)?
+            let next: Option<arrow.RecordBatch> = if s.batches.is_empty() { .None } else { (try s.batches.pop()).ok() }
+            let lender: Lender = s.lender
+            std.hot.box_put(handle, move s)
+            match move next {
+                .Some(batch) => lender.lend(move batch, out)?
+                .None => put<ArrowArray>(out, NO_ARRAY)
+            }
+        }
+        errno_of(done)
+    }
+}
+
+@c_fn("arrow_c_stream_get_last_error")
+pub fn stream_get_last_error(_stream: u64) -> u64 { 0 }
+
+@c_fn("arrow_c_stream_release")
+pub fn stream_release(stream: u64) {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        if stream == 0 { return }
+        let handle: u64 = get<u64>(stream + STREAM_PRIVATE_AT)
+        put<u64>(stream + STREAM_RELEASE_AT, 0)
+        let ended: Result<(), Error> = try {
+            let s: Batches = claim<Batches>(handle)?
+            let lender: Lender = s.lender
+            std.hot.box_put(handle, move s)
+            let _ = std.hot.try_box_drop<Batches>(handle)
+            lender.close()?
+        }
+        let _ = ended
+    }
+}
+
+/// Reads the `ArrowArrayStream` at `at` to its end, copying every batch. It stays C's: release it
+/// with `release_stream`.
+pub fn import_batches(at: u64) -> (arrow.Schema, Vec<arrow.RecordBatch>) needs { Heap, Callbacks, Memory, std.Unsafe } fails { Error } {
+    if at == 0 { fail .Released }
+    let s: ArrowArrayStream = get<ArrowArrayStream>(at)
+    if s.release == 0 { fail .Released }
+    let schema: u64 = alloc(SCHEMA_BYTES + ARRAY_BYTES)
+    let array: u64 = schema + SCHEMA_BYTES
+    put<u64>(schema + SCHEMA_RELEASE_AT, 0)
+    let read: Result<(arrow.Schema, Vec<arrow.RecordBatch>), Error> = try {
+        asked(Callbacks.get(s.get_schema, at, schema))?
+        let shape: arrow.Schema = import_schema(schema)?
+        let batches: Vec<arrow.RecordBatch> = []
+        while true {
+            asked(Callbacks.get(s.get_next, at, array))?
+            if get<ArrowArray>(array).release == 0 { break }
+            let batch: Result<arrow.RecordBatch, Error> = try { import_batch(array, schema)? }
+            release_array(array)
+            batches.push(batch?)
+        }
+        (shape, batches)
+    }
+    release_schema(schema)
+    release_memory(schema)
+    read?
+}
+
+priv fn asked(errno: i32) fails { Error } { if errno != 0 { fail .Stream(errno) } }

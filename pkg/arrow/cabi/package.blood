@@ -1,0 +1,13 @@
+/// `arrow.cabi`: the Arrow C data and stream interfaces over `arrow`, for libraries that hand Arrow
+/// to C or take it from C. Export lends a batch's buffers without copying them. Import copies.
+Package {
+    name: "arrow.cabi"
+    src: "."
+    ffi: Ffi {
+        symbols: ["malloc", "free", "memcpy", "memmove", "arrow_c_*", "@indirect"]
+    }
+    caps: [.Clock]
+    deps: [
+        Dep { name: "arrow", caps: [] }
+    ]
+}

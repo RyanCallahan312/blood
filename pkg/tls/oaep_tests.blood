@@ -1,0 +1,32 @@
+/// Known answer computed with Python's `pow` and `hashlib` for a key generated for this test.
+namespace tls
+
+priv const OAEP_KEY: str = """
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAorV9SNkQJ3VEBnOqcrMZ
+    zDIV5+wVYLhbTsCzbhuUEBCi2Re5hC7/ldn2eBG9603CJm7+hnMKjorVtr4p/TPf
+    kqB2Ob28mIHkKt1aTF5idzzXCSj4Y8hixYyhK6PrItXkXDJWNS5UvKS1LShJq0WU
+    tVdY1Tq7JAyMjJbjhYnsjB/ouKBKAJlf0a2yeV+zVqqtiR3nqI6Km5r4N6ja+v0O
+    G9tqWezhi2ulhlrgf1bajbC6LHdeBrYs54joriAgT6qchFHrlR8iUzQBHN56FkdB
+    aE5u69wY1PQmU0q5oJdVN+NWY4LaSYHcLamSZlIp251Aji9HjpBH9l1j9zKfDHeh
+    wQIDAQAB
+    -----END PUBLIC KEY-----
+    """
+
+test "RSA-OAEP-SHA1 matches an independent implementation" {
+    let seed: [u8; 20] = [0; 20]
+    for i in 0..20u64 { seed[i] = i.to_u8() }
+    let out = rsa_oaep_sha1_encrypt_pem(OAEP_KEY, b"synthetic secret\x00", seed)?
+    let hex = std.bytes.Bytes.new()
+    for b in out { hex.push_hex(b.to_u64(), 2, std.enc.Case.Lower) }
+    assert hex.to_str()? == "2f38ac31a0c58efb39e441f58f36e9235496779d4ab9d270f7a85669410c50636f71340e1c5998da3c257064a5a2e5943640b213fff0358bba2216568146e3243b8af5c2b4aae141bf760b9bd5c538351746f58bbca7896346fdfb19c26ce16d1d9a15da9badd0ff125efb9e305fc29e6575f18cccb4dc9627972bb21a5c5b8a798a2ce73077b4c3e7a3d271a4dbc420e6edabd262a52b12e22ebf3b99e6660a329bd5233fd51406a140a70adf066d712e91370c300d43c4fcbc0f8b0944cdebca04d08e63384303abb745b62be9ccd285e67aaeec0540dcf101045d1bd3aa804b8874a3dcebcab82b58be2220b68e807ff7a0c765962159de29650d3f4c52b1"
+}
+
+test "RSA-OAEP refuses a message that leaves no room for padding, a short seed and a key that isn't one" {
+    let seed: [u8; 20] = [7; 20]
+    let long: Vec<u8> = Vec.filled<u8>(215, 1)
+    assert (try rsa_oaep_sha1_encrypt_pem(OAEP_KEY, long, seed)) is .Err(_)
+    assert (try rsa_oaep_sha1_encrypt_pem(OAEP_KEY, long[1..], seed)) is .Ok(_)
+    assert (try rsa_oaep_sha1_encrypt_pem(OAEP_KEY, b"x", seed[1..])) is .Err(_)
+    assert (try rsa_oaep_sha1_encrypt_pem("nonsense", b"x", seed)) is .Err(_)
+}

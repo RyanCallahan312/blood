@@ -1,0 +1,99 @@
+/// Handles: what C holds instead of Blood's own values.
+namespace adbc.cabi
+
+/// Takes what a handle C holds stands for, waiting up to `patience_ms` for another thread to put it
+/// back. A stale or foreign handle fails instead of touching memory. Every claim ends in
+/// `std.hot.box_put`.
+priv fn claim<T: std.Storable + ?Discard>(handle: u64, what: str, patience_ms: u64) -> T needs { std.sys.Clock } fails { adbc.Error } {
+    let waited: u64 = 0
+    loop {
+        match std.hot.try_box_claim<T>(handle) {
+            .Claimed { value } => return value
+            .Invalid => fail adbc.Error.new(.InvalidState, "the $what is not open")
+            .Busy => {}
+        }
+        if waited >= patience_ms * 20 { fail adbc.Error.new(.InvalidState, "the $what is in use by another thread") }
+        std.time.sleep(std.time.nanos(50_000))
+        waited += 1
+    }
+}
+
+/// Takes what a handle stands for and ends the handle, in one step, so that no other thread can
+/// take it in between. Waits like `claim`, and on failure leaves the handle as it was.
+priv fn retire<T: std.Storable + ?Discard>(handle: u64, what: str, patience_ms: u64) -> T needs { std.sys.Clock } fails { adbc.Error } {
+    loop {
+        if std.hot.try_box_into_inner<T>(handle) is .Some(value) { return value }
+        // Another thread holds it, unless it is gone, which `claim` tells apart.
+        let value: T = claim<T>(handle, what, patience_ms)?
+        std.hot.box_put(handle, move value)
+    }
+}
+
+/// How long to wait for state that is only ever held for a moment.
+priv const BRIEFLY: u64 = 2000
+
+/// How long a release waits for a call still running on another thread.
+priv const PATIENTLY: u64 = 30_000
+
+/// Behind a connection's session handle. A trap abandons the call it happens in, along with everything
+/// the call held, so what it leaves here is `Lost`.
+priv linear enum Slot {
+    Held(Session)
+    Lost
+}
+
+/// What it takes to end a session without its `Connection`.
+priv struct Lifeline { priv canceller: mysql_adbc.Canceller, priv fd: i32 }
+
+priv fn session_claim(handle: u64, patience_ms: u64) -> Session needs { std.sys.Clock } fails { adbc.Error } {
+    match claim<Slot>(handle, "connection", patience_ms)? {
+        .Held(s) => s
+        .Lost => {
+            std.hot.box_put<Slot>(handle, .Lost)
+            fail adbc.Error.new(.InvalidState, "the connection was closed because the driver failed internally")
+        }
+    }
+}
+
+/// Closes a session that has left its handle.
+priv fn slot_close(move s: Slot) needs { mysql_adbc.Host } {
+    match move s {
+        .Held(held) => { let Session { conn, .. } = move held; conn.close() }
+        .Lost => {}
+    }
+}
+
+priv fn session_put(handle: u64, move s: Session) { std.hot.box_put<Slot>(handle, .Held(s)) }
+
+/// Ends the session this thread was using when it trapped, at once: its descriptor here, and its query
+/// and transaction on the server. Answers false if the trap came while the session was not in use.
+priv fn session_lose(handle: u64, life: Lifeline) -> bool needs { mysql_adbc.Host } {
+    match std.hot.try_box_put<Slot>(handle, .Lost) {
+        .None => {
+            // Nothing else can close it: the value that owned it is gone.
+            std.sys.Net.close_quiet(std.os.from_raw(life.fd))
+            life.canceller.end_lost_session()
+            true
+        }
+        .Some(unused) => { slot_close(move unused); false }
+    }
+}
+
+priv shareable extern service Loader {
+    fn find(address: u64, info: u64) -> i32 = "dladdr";
+    fn open(path: u64, flags: i32) -> u64 = "dlopen";
+}
+
+/// Keeps this library loaded until the process ends. Blood leaves a function here for every thread that
+/// has used it to call as it exits, so unloading the library first would crash that thread.
+priv fn stay_loaded() -> bool needs { Loader, Table, arrow.cabi.Heap, std.Unsafe } {
+    // `Dl_info` is four pointers, the first of them the library's path.
+    let info: u64 = arrow.cabi.alloc(32)
+    if info == 0 { return false }
+    let loaded: bool = if Loader.find(Table.driver_release().raw(), info) != 0 {
+        // RTLD_LAZY, RTLD_NOLOAD and RTLD_NODELETE.
+        Loader.open(arrow.cabi.get<u64>(info), if std.os.linux() { 0x1005 } else { 0x91 }) != 0
+    } else { false }
+    arrow.cabi.release_memory(info)
+    loaded
+}

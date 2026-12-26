@@ -1,0 +1,902 @@
+/// Whole connections against a scripted server on this machine: what a failure, a cancel, a deadline
+/// or an early finish leaves behind.
+namespace mysql_adbc
+
+/// The scripted server's end of one connection.
+priv struct Peer { priv fd: std.os.Fd, priv seen: std.bytes.Bytes }
+
+priv const SESSION: str = "27"
+
+/// Accepts a client, greets it as session 27 and lets it in.
+priv fn peer_accept(listener: std.os.Fd) -> Peer needs { std.sys.Net } fails { std.sys.IoError } {
+    let p = Peer { fd: std.sys.Net.accept(listener)?, seen: std.bytes.Bytes.new() }
+    errdefer p.leave()
+    let greeting = try { hex(GREETING)? } catch { _ => fail std.sys.io_of(std.os.EINVAL, "") }
+    p.say(0, greeting.view_of())?
+    let _ = p.hear()?
+    p.say_ok(2)?
+    p
+}
+
+priv fn Peer.say(p: Peer, sequence: u8, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(p.fd, packet(sequence, payload).view_of())?
+}
+
+priv fn Peer.say_ok(p: Peer, sequence: u8) needs { std.sys.Net } fails { std.sys.IoError } { p.say(sequence, [0u8, 0, 0, 2, 0, 0, 0][0..7])? }
+
+priv fn Peer.say_err(p: Peer, sequence: u8, code: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(HEAD_ERR)
+    b.push_u16_le(code)
+    b.push_str("#HY000synthetic")
+    p.say(sequence, b.view_of())?
+}
+
+/// The client's next packet, or nothing once it has hung up.
+priv fn Peer.hear(mut p: Peer) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let b: [u8] = p.seen.view_of()
+        if b.len() >= 4 {
+            let n: u64 = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16)
+            if b.len() >= 4 + n {
+                let payload: Vec<u8> = b[4..4 + n].to_vec()
+                let rest: Vec<u8> = b[4 + n..].to_vec()
+                p.seen.clear()
+                p.seen.push_bytes(rest)
+                return payload
+            }
+        }
+        if std.sys.Net.recv_upto(p.fd, mut p.seen, 4096)? == 0 { return [] }
+    }
+}
+
+/// Whether the client's next packet is command `head` with text `body`.
+priv fn Peer.hears(mut p: Peer, head: u8, body: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let got: Vec<u8> = p.hear()?
+    got.len() > 0 && got[0] == head && std.text.from_utf8_lossy(got[1..]) == body
+}
+
+priv fn Peer.leave(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A one-column BIGINT definition.
+priv fn column() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for part in ["def", "", "", "", "n", ""] {
+        b.push_byte(part.len().to_u8())
+        b.push_str(part)
+    }
+    b.push_byte(12)
+    b.push_u16_le(63)
+    b.push_u32_le(20)
+    b.push_byte(8)
+    b.push_u16_le(0)
+    b.push_byte(0)
+    b.push_u16_le(0)
+    b
+}
+
+/// Answers a prepare: statement 1, one column, no parameters.
+priv fn Peer.say_prepared(p: Peer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let head: Vec<u8> = [0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    p.say(1, head)?
+    p.say(2, column().view_of())?
+}
+
+/// Starts a result, up to its first row.
+priv fn Peer.say_columns(p: Peer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let one: Vec<u8> = [1]
+    p.say(1, one)?
+    p.say(2, column().view_of())?
+}
+
+priv fn Peer.say_row(p: Peer, sequence: u8, n: u8) needs { std.sys.Net } fails { std.sys.IoError } {
+    let row: Vec<u8> = [0, 0, n, 0, 0, 0, 0, 0, 0, 0]
+    p.say(sequence, row)?
+}
+
+priv fn Peer.say_end(p: Peer, sequence: u8) needs { std.sys.Net } fails { std.sys.IoError } {
+    let end: Vec<u8> = [HEAD_EOF, 0, 0, 2, 0, 0, 0]
+    p.say(sequence, end)?
+}
+
+/// Hears a query prepared and executed, and starts its result.
+priv fn Peer.serve_query(mut p: Peer) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let prepared: Vec<u8> = p.hear()?
+    p.say_prepared()?
+    let executed: Vec<u8> = p.hear()?
+    p.say_columns()?
+    prepared.len() > 0 && prepared[0] == COM_STMT_PREPARE && executed.len() > 0 && executed[0] == COM_STMT_EXECUTE
+}
+
+priv fn Peer.hears_close_statement(mut p: Peer) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let got: Vec<u8> = p.hear()?
+    got.len() == 5 && got[0] == COM_STMT_CLOSE
+}
+
+/// Lets in a second connection and hears it send `sql`.
+priv fn serve_kill(listener: std.os.Fd, sql: str) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let heard: bool = k.hears(COM_QUERY, sql)?
+    k.say_ok(1)?
+    // A cancel may repeat its KILL until the query is over.
+    while k.hears(COM_QUERY, sql)? { k.say_ok(1)? }
+    heard
+}
+
+priv fn listening() -> (std.os.Fd, Config) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    (listener, Config { user: "u", password: "p", port, tls: .Disabled, connect_timeout_ms: 5000 })
+}
+
+/// Whether the script ran to its end with every step as expected.
+priv fn passed(move script: std.tasks.Task<bool, std.tasks.NoError>) -> bool needs { std.tasks.Tasks } { std.tasks.Task.join<bool, std.tasks.NoError>(move script) is .Ok(true) }
+
+test "a refused query leaves the session usable, with no deadline left over" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try refuse_then_commit(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { refuse_then_commit_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn refuse_then_commit_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let refused: Result<u64, Error> = try { c.query("SELEC 1", [], QueryOptions { timeout_ms: 60 })? }
+    assert refused is .Err(.Server(_))
+    std.time.sleep(std.time.millis(90))
+    assert c.run("COMMIT")? == 0
+    assert !c.is_broken()
+}
+
+priv fn refuse_then_commit(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let _ = p.hear()?
+    p.say_err(1, 1064)?
+    let commit: bool = p.hears(COM_QUERY, "COMMIT")?
+    std.time.sleep(std.time.millis(30))
+    p.say_ok(1)?
+    commit
+}
+
+test "a cancel between the prepare and the execute is not lost" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let ready = std.sync.WaitFlag.new()
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try cancel_before_execute(listener, ready)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancel_before_execute_client(config, ready)? }
+            (used, passed(move script))
+        }
+        std.sync.WaitFlag.close(move ready)
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn cancel_before_execute_client(config: Config, ready: std.sync.WaitFlag) needs { mysql_adbc.Host, std.tasks.Tasks } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let k: Canceller = c.canceller()
+    scope {
+        let stop = fork { let _ = ready.wait_timeout(5_000_000_000); (try k.cancel_tagged(7)) is .Ok(_) }
+        let got: Result<u64, Error> = try { c.query("SELECT n", [], QueryOptions { tag: 7 })? }
+        assert got is .Err(.Cancelled)
+        assert passed(move stop)
+    }
+    assert !c.is_broken()
+    assert c.run("SET a")? == 0
+}
+
+priv fn cancel_before_execute(listener: std.os.Fd, ready: std.sync.WaitFlag) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let prepared: Vec<u8> = p.hear()?
+    ready.notify_all()
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let killed: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    // As MySQL does for a session between commands: `OK`, and nothing happens.
+    k.say_ok(1)?
+    p.say_prepared()?
+    let closed: bool = p.hears_close_statement()?
+    while k.hears(COM_QUERY, "KILL QUERY $SESSION")? { k.say_ok(1)? }
+    let next: bool = p.hears(COM_QUERY, "SET a")?
+    p.say_ok(1)?
+    prepared[0] == COM_STMT_PREPARE && killed && closed && next
+}
+
+test "a cancel reaches a later run of one statement, even one the server has only just been sent" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let ready = std.sync.WaitFlag.new()
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try cancel_second_run(listener, ready)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancel_second_run_client(config, ready)? }
+            (used, passed(move script))
+        }
+        std.sync.WaitFlag.close(move ready)
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn cancel_second_run_client(config: Config, ready: std.sync.WaitFlag) needs { mysql_adbc.Host, std.tasks.Tasks } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let k: Canceller = c.canceller()
+    let rows: Vec<Vec<Param>> = [[], [], []]
+    scope {
+        let stop = fork { let _ = ready.wait_timeout(5_000_000_000); (try k.cancel()) is .Ok(_) }
+        let got: Result<u64, Error> = try { c.query_each("DO n", rows, QueryOptions {})? }
+        assert got is .Err(.Cancelled)
+        assert passed(move stop)
+    }
+    assert !c.is_broken()
+}
+
+priv fn cancel_second_run(listener: std.os.Fd, ready: std.sync.WaitFlag) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let _ = p.hear()?
+    p.say_prepared()?
+    let _ = p.hear()?
+    p.say_ok(1)?
+    let closed: bool = p.hears_close_statement()?
+    let _ = p.hear()?
+    p.say_prepared()?
+    let executed: Vec<u8> = p.hear()?
+    ready.notify_all()
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    // The first `KILL` arrives before the server has begun the second run, so it does nothing.
+    let first: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    k.say_ok(1)?
+    let second: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    k.say_ok(1)?
+    p.say_err(1, 1317)?
+    while k.hears(COM_QUERY, "KILL QUERY $SESSION")? { k.say_ok(1)? }
+    let ended: bool = p.hears_close_statement()?
+    closed && executed[0] == COM_STMT_EXECUTE && first && second && ended
+}
+
+test "a cancel meant for another query, or for none, changes nothing" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try one_row(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { one_row_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn one_row_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let k: Canceller = c.canceller()
+    assert (try k.cancel()) is .Err(.State(_))
+    let _ = c.query("SELECT n", [], QueryOptions { tag: 2 })?
+    assert (try k.cancel_tagged(1)) is .Err(.State(_))
+    let batch = c.next_batch()?
+    assert batch is .Some(b) && b.num_rows() == 1
+    assert c.next_batch()? is .None
+    assert (try k.cancel_tagged(2)) is .Err(.State(_))
+}
+
+priv fn one_row(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    served && closed
+}
+
+test "an interrupted query is cancelled even when the server says it succeeded" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try interrupted_sleep(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { interrupted_sleep_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn interrupted_sleep_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT SLEEP(1000)", [], QueryOptions {})?
+    c.canceller().cancel()?
+    assert (try c.next_batch()) is .Err(.Cancelled)
+}
+
+priv fn interrupted_sleep(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    let killed: bool = serve_kill(listener, "KILL QUERY $SESSION")?
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let ended: bool = serve_kill(listener, "KILL $SESSION")?
+    served && killed && ended
+}
+
+test "giving up an interrupted result says it was cancelled and keeps the session" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try interrupted_finish(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { interrupted_finish_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn interrupted_finish_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT SLEEP(1000)", [], QueryOptions {})?
+    c.canceller().cancel()?
+    assert c.finish()?
+    assert !c.is_broken()
+    assert c.run("SET a")? == 0
+}
+
+priv fn interrupted_finish(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    let killed: bool = serve_kill(listener, "KILL QUERY $SESSION")?
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    let next: bool = p.hears(COM_QUERY, "SET a")?
+    p.say_ok(1)?
+    served && killed && closed && next
+}
+
+test "a cancel at the very end of a result fails it for good" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try late_cancel(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { late_cancel_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn late_cancel_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions {})?
+    let last: Option<arrow.RecordBatch> = pull_batch(mut c)?
+    let _ = operation_mark(c.operation, .None)?
+    assert (try conclude(mut c, move last)) is .Err(.Cancelled)
+    assert (try c.next_batch()) is .Err(.Broken)
+}
+
+priv fn late_cancel(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    served && closed && serve_kill(listener, "KILL $SESSION")?
+}
+
+test "a session is not reused while an unanswered KILL may still arrive" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try unanswered_kill(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { unanswered_kill_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn unanswered_kill_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(Config { connect_timeout_ms: 1000, ..config.clone() })?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions {})?
+    assert (try c.canceller().cancel()) is .Err(.Timeout(_))
+    assert c.finish()?
+    assert (try c.run("SET a")) is .Err(.Broken)
+}
+
+priv fn unanswered_kill(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let killed: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    // Says nothing, and waits for the canceller to give up.
+    let silent: bool = k.hear()?.len() == 0
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    served && killed && silent && closed
+}
+
+test "a statement's cancel reaches it while only its schema is asked for" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let ready = std.sync.WaitFlag.new()
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try cancel_describe(listener, ready)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancel_describe_client(config, ready)? }
+            (used, passed(move script))
+        }
+        std.sync.WaitFlag.close(move ready)
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn cancel_describe_client(config: Config, ready: std.sync.WaitFlag) needs { mysql_adbc.Host, std.tasks.Tasks } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let k: Canceller = c.canceller()
+    scope {
+        let stop = fork { let _ = ready.wait_timeout(5_000_000_000); (try k.cancel_tagged(7)) is .Ok(_) }
+        let got: Result<(arrow.Schema, u64), Error> = try { c.describe("SELECT n", QueryOptions { tag: 7 })? }
+        assert got is .Err(.Cancelled)
+        assert passed(move stop)
+    }
+    assert !c.is_broken()
+}
+
+priv fn cancel_describe(listener: std.os.Fd, ready: std.sync.WaitFlag) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let prepared: Vec<u8> = p.hear()?
+    ready.notify_all()
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let killed: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    k.say_ok(1)?
+    p.say_err(1, 1317)?
+    while k.hears(COM_QUERY, "KILL QUERY $SESSION")? { k.say_ok(1)? }
+    prepared[0] == COM_STMT_PREPARE && killed
+}
+
+test "a cancelled look at the schema fails even when the server finished it" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let ready = std.sync.WaitFlag.new()
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try finish_describe(listener, ready)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancel_describe_client(config, ready)? }
+            (used, passed(move script))
+        }
+        std.sync.WaitFlag.close(move ready)
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn finish_describe(listener: std.os.Fd, ready: std.sync.WaitFlag) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let prepared: Vec<u8> = p.hear()?
+    ready.notify_all()
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let killed: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    k.say_ok(1)?
+    p.say_prepared()?
+    let closed: bool = p.hears_close_statement()?
+    while k.hears(COM_QUERY, "KILL QUERY $SESSION")? { k.say_ok(1)? }
+    prepared[0] == COM_STMT_PREPARE && killed && closed
+}
+
+test "a drained result fails when the server fails it" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try drain_failure(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { drain_failure_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn drain_failure_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions {})?
+    assert (try c.drain()) is .Err(.Server(_))
+    assert c.is_broken()
+}
+
+priv fn drain_failure(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_err(3, 1242)?
+    served
+}
+
+test "a drained result is waited for, not stopped" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try drain_slow(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { drain_slow_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn drain_slow_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT GET_LOCK('x', 10)", [], QueryOptions {})?
+    c.drain()?
+    assert c.run("SET a")? == 0
+}
+
+priv fn drain_slow(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    // Longer than `finish` waits before it sends a `KILL`, which nothing here would answer.
+    std.time.sleep(std.time.millis(150))
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    let next: bool = p.hears(COM_QUERY, "SET a")?
+    p.say_ok(1)?
+    served && closed && next
+}
+
+test "a cancel of the old result doesn't fail the next query" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try interrupted_finish(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancelled_then_replaced_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn cancelled_then_replaced_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT SLEEP(1000)", [], QueryOptions {})?
+    c.canceller().cancel()?
+    c.give_way()?
+    assert c.run("SET a")? == 0
+}
+
+test "a cancel that arrives while the old result is given up is for the next query" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let ready = std.sync.WaitFlag.new()
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try cancel_give_way(listener, ready)) is .Ok(true) }
+            let used: Result<(), Error> = try { cancel_give_way_client(config, ready)? }
+            (used, passed(move script))
+        }
+        std.sync.WaitFlag.close(move ready)
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn cancel_give_way_client(config: Config, ready: std.sync.WaitFlag) needs { mysql_adbc.Host, std.tasks.Tasks } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let k: Canceller = c.canceller()
+    let _ = c.query("SELECT n", [], QueryOptions { tag: 7 })?
+    // One that was meant for the old result must not hide the one that comes now.
+    let _ = operation_mark(c.operation, .Some(7))?
+    scope {
+        let stop = fork { let _ = ready.wait_timeout(5_000_000_000); (try k.cancel_tagged(7)) is .Ok(_) }
+        assert (try c.give_way()) is .Err(.Cancelled)
+        assert passed(move stop)
+    }
+    assert !c.is_broken()
+}
+
+priv fn cancel_give_way(listener: std.os.Fd, ready: std.sync.WaitFlag) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    let own: Peer = peer_accept(listener)?
+    defer own.leave()
+    let gave_up: bool = own.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    ready.notify_all()
+    let k: Peer = peer_accept(listener)?
+    defer k.leave()
+    let killed: bool = k.hears(COM_QUERY, "KILL QUERY $SESSION")?
+    k.say_ok(1)?
+    own.say_ok(1)?
+    p.say_err(3, 1317)?
+    let closed: bool = p.hears_close_statement()?
+    served && gave_up && killed && closed
+}
+
+test "giving up a result that a deadlock ended ends the session" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try finish_deadlock(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { finish_deadlock_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn finish_deadlock_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n FOR UPDATE", [], QueryOptions {})?
+    assert (try c.finish()) is .Err(.Server(_))
+    assert (try c.run("COMMIT")) is .Err(.Broken)
+}
+
+priv fn finish_deadlock(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_err(3, 1213)?
+    let silent: bool = p.hear()?.len() == 0
+    served && silent
+}
+
+test "a deadline counts while rows are already here" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try three_rows_at_once(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { three_rows_at_once_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn three_rows_at_once_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions { batch_rows: 1, timeout_ms: 150 })?
+    assert c.next_batch()? is .Some(_)
+    std.time.sleep(std.time.millis(200))
+    assert (try c.next_batch()) is .Err(.Timeout(_))
+    assert (try c.next_batch()) is .Err(.Broken)
+}
+
+priv fn three_rows_at_once(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    for i in 0u8..3 { p.say_row(3 + i, i)? }
+    p.say_end(6)?
+    let ended: bool = serve_kill(listener, "KILL $SESSION")?
+    served && ended
+}
+
+test "finishing early stops the query and keeps the session" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try stop_early(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { stop_early_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn stop_early_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions {})?
+    assert !c.finish()?
+    assert !c.is_broken()
+    assert c.run("SET a")? == 0
+}
+
+priv fn stop_early(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_row(3, 1)?
+    let killed: bool = serve_kill(listener, "KILL QUERY $SESSION")?
+    // Rows already on their way come before the error.
+    p.say_row(4, 2)?
+    p.say_err(5, 1317)?
+    let closed: bool = p.hears_close_statement()?
+    let next: bool = p.hears(COM_QUERY, "SET a")?
+    p.say_ok(1)?
+    served && killed && closed && next
+}
+
+test "an error after the first row ends the connection's use" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try fail_after_a_row(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { fail_after_a_row_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn fail_after_a_row_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions { batch_rows: 1 })?
+    assert c.next_batch()? is .Some(_)
+    assert (try c.next_batch()) is .Err(.Server(_))
+    assert c.is_broken()
+    assert (try c.run("SET a")) is .Err(.Broken)
+}
+
+priv fn fail_after_a_row(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let served: bool = p.serve_query()?
+    p.say_row(3, 1)?
+    p.say_err(4, 3024)?
+    let silent: bool = p.hear()?.len() == 0
+    served && silent
+}
+
+priv layer FullBacklog: std.sys.Unix {
+    fn listen(_path: str, _backlog: i32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn listen_with_mode(_path: str, _backlog: i32, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn connect(_path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn connect_nonblocking(_path: str) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.EAGAIN, "") }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn pair_nonblocking() -> (std.os.Fd, std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+    fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
+}
+
+test "a statement the server wants prepared again runs, and only once" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try reprepare(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { reprepare_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn reprepare_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let _ = c.query("SELECT n", [], QueryOptions {})?
+    assert c.next_batch()? is .Some(_)
+    assert c.next_batch()? is .None
+    // Twice in a row is the server's last word, and a procedure may already have begun.
+    for sql in ["SELECT n", "CALL p()"] {
+        assert (try c.query(sql, [], QueryOptions {})) is .Err(.Server(e)) && e.code == ER_NEED_REPREPARE
+        assert !c.is_broken()
+    }
+}
+
+/// Hears a query prepared and executed, and refuses it with 1615.
+priv fn Peer.wants_it_again(mut p: Peer) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let prepared: Vec<u8> = p.hear()?
+    p.say_prepared()?
+    let _ = p.hear()?
+    p.say_err(1, ER_NEED_REPREPARE)?
+    prepared[0] == COM_STMT_PREPARE && p.hears_close_statement()?
+}
+
+priv fn reprepare(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let again: bool = p.wants_it_again()?
+    let served: bool = p.serve_query()?
+    p.say_row(3, 1)?
+    p.say_end(4)?
+    let closed: bool = p.hears_close_statement()?
+    let twice: bool = p.wants_it_again()? && p.wants_it_again()?
+    let called: bool = p.wants_it_again()?
+    let quit: Vec<u8> = p.hear()?
+    again && served && closed && twice && called && quit[0] == COM_QUIT
+}
+
+test "only a statement that can't have begun is prepared again" {
+    for sql in ["SELECT 1", " \n insert into t values (1)", "(SELECT 1)", "WITH a AS (SELECT 1) SELECT * FROM a", "callable"] { assert runs_once(sql) }
+    for sql in ["CALL p()", " call p()", "/* x */ CALL p()", "-- x\nCALL p()", "# x\nCALL p()", "", "CALL(1)"] { assert !runs_once(sql) }
+}
+
+priv layer SlowDns: std.sys.Dns needs { std.sys.Clock } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.time.sleep(std.time.millis(40))
+        ["127.0.0.1"]
+    }
+}
+
+test "a full Unix backlog and a late name lookup both end in a timeout" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live } {
+        provide { FullBacklog, SlowDns } {
+            let dialled: Result<std.os.Fd, Error> = try dial_unix("/synthetic", deadline_after(30))
+            match move dialled {
+                .Err(e) => assert e is .Timeout(_)
+                .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            }
+            assert (try resolve(Config { user: "u", host: "db.example" }, deadline_after(10))) is .Err(.Timeout(_))
+        }
+    }
+}
+
+test "every date from year 0 on survives the round trip" {
+    assert days_from_civil(0, 1, 1) == -719_528
+    assert days_from_civil(1, 1, 1) == -719_162
+    assert days_from_civil(9999, 12, 31) == 2_932_896
+    for days in -719_528i64..-718_700 {
+        let b = std.bytes.Bytes.new()
+        push_ymd(mut b, days)?
+        let d: [u8] = b.view_of()
+        assert days_from_civil(d[0].to_i64() | (d[1].to_i64() << 8), d[2].to_i64(), d[3].to_i64()) == days
+    }
+}

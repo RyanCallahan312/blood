@@ -1,0 +1,307 @@
+/// The client's codecs, driven by bytes recorded from MySQL 8.4.10 running
+/// `SELECT * FROM rec ORDER BY ABS(id)` over a table with one column of each family.
+namespace mysql_adbc
+
+priv const GREETING: str = "0a382e342e3130001b000000522b7632097d2c5100ffffff0200ffdf15000000000000000000000f29236351211056036e0c440063616368696e675f736861325f70617373776f726400"
+priv const COLUMNS: str = "2700000203646566076669787475726503726563037265630269640269640c3f000b000000030350000000250000030364656607666978747572650372656303726563017501750c3f0014000000082000000000250000040364656607666978747572650372656303726563016601660c3f000c0000000400001f0000250000050364656607666978747572650372656303726563016401640c3f00160000000500001f0000250000060364656607666978747572650372656303726563016e016e0c3f000c000000f60000030000250000070364656607666978747572650372656303726563017401740cff0050000000fd0000000000250000080364656607666978747572650372656303726563016201620c3f00ffff0000fc90000000002700000903646566076669787475726503726563037265630264740264740c3f000a0000000a80000000002700000a03646566076669787475726503726563037265630274730274730c3f001a0000000c80000600002700000b036465660766697874757265037265630372656302746d02746d0c3f000a0000000b80000000002500000c0364656607666978747572650372656303726563017901790c3f00040000000d6000000000"
+priv const ROW1: str = "4b00000d000000010000000700000000000000cdcccc3d9a9999999999b93f0631322e333435096875303065396c6c6f0200ff04e807021d0be807021d173b3b40e201000800000000000c2238e807"
+priv const ROW2: str = "0700000e00f81f02000000"
+priv const ROW3: str = "3400000f000000fdffffff00000000000000000000c0bf00000000000004c0062d302e303031000004b1070c1f07b1070c1f173b3b006d07"
+priv const FINISH: str = "07000010fe000022000000"
+
+priv fn hex(s: str) -> std.bytes.Bytes fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+/// An inbox that expects packet `sequence` next and already holds `bytes`.
+priv fn inbox_with(sequence: u8, bytes: [u8]) -> Inbox {
+    let p: Inbox = inbox_new(64_000_000)
+    p.sequence = sequence
+    p.bytes.push_bytes(bytes)
+    p
+}
+
+priv fn recorded_defs() -> Vec<ColumnDef> fails { Error, std.Malformed } {
+    let p: Inbox = inbox_with(2, hex(COLUMNS)?.view_of())
+    let defs: Vec<ColumnDef> = []
+    while inbox_pop(mut p)? is .Some(at) { defs.push(parse_column(inbox_view(p, at))?) }
+    defs
+}
+
+/// Runs `bytes` through a fresh result `step` bytes at a time. Answers the batches, and whether
+/// the result ended.
+priv fn feed(defs: [ColumnDef], bytes: [u8], step: u64, batch: u64) -> (Vec<arrow.RecordBatch>, bool) fails { Error } {
+    let rows: Rows = rows_new(defs, batch, .Error, .Float64)?
+    let p: Inbox = inbox_with(13, "")
+    let out: Vec<arrow.RecordBatch> = []
+    let at: u64 = 0
+    while true {
+        match rows_pull(mut rows, mut p, false)? {
+            .Full => out.push(rows_take(mut rows)?)
+            .End => {
+                if rows.filled > 0 { out.push(rows_take(mut rows)?) }
+                return (out, true)
+            }
+            .NeedBytes => {
+                if at == bytes.len() { return (out, false) }
+                let n: u64 = std.num.min<u64>(step, bytes.len() - at)
+                inbox_compact(mut p)
+                p.bytes.push_bytes(bytes[at..at + n])
+                at += n
+            }
+        }
+    }
+    (out, false)
+}
+
+priv fn packet(sequence: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let _ = push_packets(mut out, payload, sequence)
+    out
+}
+
+priv fn def(kind: u8, flags: u16, charset: u16) -> ColumnDef { ColumnDef { name: "c", kind, flags, charset, length: 20, decimals: 31 } }
+
+/// Decodes one row holding one non-NULL value.
+priv fn decode_one(move d: ColumnDef, value: [u8], dates: InvalidDates) -> arrow.RecordBatch fails { Error } { decode_one_as(move d, value, dates, .Float64)? }
+
+priv fn decode_one_as(move d: ColumnDef, value: [u8], dates: InvalidDates, decimals: Decimals) -> arrow.RecordBatch fails { Error } {
+    let rows: Rows = rows_new([d], 1, dates, decimals)?
+    let payload = std.bytes.Bytes.new()
+    payload.push_u16_le(0)
+    payload.push_bytes(value)
+    let p: Inbox = inbox_with(0, packet(0, payload.view_of()).view_of())
+    let got: Pull = rows_pull(mut rows, mut p, false)?
+    if got != .Full { fail .Protocol("the test row did not fill its batch") }
+    rows_take(mut rows)?
+}
+
+priv fn as_i64(b: arrow.RecordBatch, column: u64, row: u64) -> Option<i64> {
+    match b.column(column) { .Primitive(a) => if a.is_valid(row) { .Some(a.i64_at(row)) } else { .None }, _ => .None }
+}
+
+priv fn as_f64(b: arrow.RecordBatch, column: u64, row: u64) -> Option<f64> {
+    match as_i64(b, column, row) { .Some(v) => .Some(std.f64.from_bits(v.to_u64())), .None => .None }
+}
+
+priv fn as_i32(b: arrow.RecordBatch, column: u64, row: u64) -> Option<i32> {
+    match b.column(column) { .Primitive(a) => if a.is_valid(row) { .Some(a.i32_at(row)) } else { .None }, _ => .None }
+}
+
+test "a recorded result decodes the same however the network splits it" {
+    let defs = recorded_defs()?
+    assert defs.len() == 11
+    let bytes = hex("$ROW1$ROW2$ROW3$FINISH")?
+    for step in [1u64, 2, 3, 7, 64, 1000] {
+        let (batches, ended) = feed(defs, bytes.view_of(), step, 2)?
+        assert ended
+        assert batches.len() == 2
+        let a = batches[0]
+        let b = batches[1]
+        assert a.num_rows() == 2 && b.num_rows() == 1
+        assert as_i64(a, 0, 0) == .Some(1) && as_i64(a, 0, 1) == .Some(2) && as_i64(b, 0, 0) == .Some(-3)
+        assert as_i64(a, 1, 0) == .Some(7)
+        assert as_f64(a, 2, 0) == .Some(0.1)
+        assert as_f64(a, 3, 0) == .Some(0.1)
+        assert as_f64(a, 4, 0) == .Some(12.345) && as_f64(b, 4, 0) == .Some(-0.001)
+        assert as_i32(a, 7, 0) == .Some(19_782) && as_i32(b, 7, 0) == .Some(-1)
+        assert as_i64(a, 8, 0) == .Some(1_709_251_199_123_456) && as_i64(b, 8, 0) == .Some(-1_000_000)
+        assert as_i64(a, 9, 0) == .Some(45_296_000_000)
+        assert as_i64(a, 10, 0) == .Some(2024)
+        for c in 1..11u64 { assert a.column(c).null_count() == 1 && b.column(c).null_count() == 0 }
+    }
+}
+
+test "a result cut off anywhere never looks finished" {
+    let defs = recorded_defs()?
+    let bytes = hex("$ROW1$ROW2$ROW3$FINISH")?
+    for n in 0..bytes.len() {
+        let (_, ended) = feed(defs, bytes.view_range(0, n), 5, 100)?
+        assert !ended
+    }
+}
+
+test "a truncated, padded or misnumbered row is refused" {
+    let defs = recorded_defs()?
+    let row = hex(ROW1)?
+    for n in 1..row.len() - 4 {
+        let cut = packet(13, row.view_range(4, 4 + n))
+        assert (try feed(defs, cut.view_of(), 1000, 10)) is .Err(.Protocol(_))
+    }
+    let long = std.bytes.Bytes.new()
+    long.push_bytes(row.view_range(4, row.len()))
+    long.push_byte(0)
+    assert (try feed(defs, packet(13, long.view_of()).view_of(), 1000, 10)) is .Err(.Protocol(_))
+    assert (try feed(defs, packet(14, row.view_range(4, row.len())).view_of(), 1000, 10)) is .Err(.Protocol(_))
+    assert (try feed(defs, packet(13, "").view_of(), 1000, 10)) is .Err(.Protocol(_))
+    assert (try feed(defs, packet(13, b"\x05abc").view_of(), 1000, 10)) is .Err(.Protocol(_))
+}
+
+test "an error after some rows fails the result and keeps the server's text back" {
+    let defs = recorded_defs()?
+    let bytes = hex(ROW1)?
+    bytes.push_bytes(packet(14, b"\xff\xd0\x0b#HY000secret text").view_of())
+    let Result.Err(e) = (try feed(defs, bytes.view_of(), 9, 10)) else { fail Error.Protocol("the error was lost") }
+    assert std.text.show(e) == "MySQL error 3024 (HY000): max_execution_time exceeded"
+    let killed = packet(13, b"\xff\x25\x05#70100x")
+    assert (try feed(defs, killed.view_of(), 9, 10)) is .Err(.Cancelled)
+}
+
+test "every full batch has exactly the batch size" {
+    let d: [ColumnDef; 1] = [def(0x03, 0, 63)]
+    for count in [0u64, 1, 3, 4, 8, 9] {
+        let bytes = std.bytes.Bytes.new()
+        let sequence: u8 = 13
+        for i in 0..count {
+            sequence = push_packets(mut bytes, [0u8, 0, i.to_u8(), 0, 0, 0], sequence)
+        }
+        let _ = push_packets(mut bytes, b"\xfe\x00\x00\x02\x00\x00\x00", sequence)
+        let (batches, ended) = feed(d, bytes.view_of(), 11, 4)?
+        assert ended && batches.len() == (count + 3) / 4
+        let seen: u64 = 0
+        for i in 0..batches.len() {
+            assert batches[i].num_rows() == (if i + 1 < batches.len() || count % 4 == 0 { 4u64 } else { count % 4 })
+            for row in 0..batches[i].num_rows() {
+                assert as_i64(batches[i], 0, row) == .Some(seen.to_i64())
+                seen += 1
+            }
+        }
+        assert seen == count
+    }
+}
+
+test "integers widen by sign, and an unsigned value that doesn't fit fails" {
+    assert as_i64(decode_one(def(0x01, 0, 63), b"\x80", .Error)?, 0, 0) == .Some(-128)
+    assert as_i64(decode_one(def(0x01, 0x20, 63), b"\x80", .Error)?, 0, 0) == .Some(128)
+    assert as_i64(decode_one(def(0x02, 0, 63), b"\xff\xff", .Error)?, 0, 0) == .Some(-1)
+    assert as_i64(decode_one(def(0x02, 0x20, 63), b"\xff\xff", .Error)?, 0, 0) == .Some(65_535)
+    assert as_i64(decode_one(def(0x09, 0, 63), b"\xff\xff\xff\xff", .Error)?, 0, 0) == .Some(-1)
+    assert as_i64(decode_one(def(0x03, 0x20, 63), b"\xff\xff\xff\xff", .Error)?, 0, 0) == .Some(4_294_967_295)
+    assert as_i64(decode_one(def(0x08, 0x20, 63), b"\xff\xff\xff\xff\xff\xff\xff\x7f", .Error)?, 0, 0) == .Some(std.i64.MAX)
+    assert (try decode_one(def(0x08, 0x20, 63), b"\x00\x00\x00\x00\x00\x00\x00\x80", .Error)) is .Err(.Value(_))
+}
+
+test "a date off the calendar fails, or is NULL only when asked" {
+    let bad: Vec<[u8; 5]> = [[0u8, 0, 0, 0, 0], [4u8, 0xe8, 0x07, 0, 1], [4u8, 0xe8, 0x07, 2, 30], [4u8, 0xe7, 0x07, 2, 29], [4u8, 0xe8, 0x07, 13, 1]]
+    for i in 0..bad.len() {
+        let n: u64 = 1 + bad[i][0].to_u64()
+        assert (try decode_one(def(0x0a, 0, 63), bad[i][0..n], .Error)) is .Err(.Value(_))
+        assert decode_one(def(0x0a, 0, 63), bad[i][0..n], .Null)?.column(0).null_count() == 1
+        assert decode_one(def(0x0c, 0, 63), bad[i][0..n], .Null)?.column(0).null_count() == 1
+    }
+    assert (try decode_one(def(0x0a, 0, 63), b"\x05\xe8\x07\x01\x01\x00", .Null)) is .Err(.Protocol(_))
+    assert (try decode_one(def(0x0b, 0, 63), b"\x08\x01\x00\x00\x00\x00\x01\x00\x00", .Error)) is .Err(.Value(_))
+}
+
+/// A DECIMAL(`precision`, `scale`) decoded exactly, as its low and high halves.
+priv fn exact(text: str, precision: u32, scale: u8) -> (u64, i64) fails { Error } {
+    let d = ColumnDef { length: precision + 1 + (if scale > 0 { 1 } else { 0 }), decimals: scale, ..def(0xf6, 0, 63) }
+    let value = std.bytes.Bytes.new()
+    push_lenenc(mut value, text.len())
+    value.push_str(text)
+    let b = decode_one_as(move d, value.view_of(), .Error, .Decimal128)?
+    match b.column(0) { .Primitive(a) => a.decimal128_at(0), _ => fail .Protocol("not a decimal") }
+}
+
+test "an exact DECIMAL keeps every digit, and too many are an error" {
+    assert exact("12.345", 10, 3)? == (12_345, 0)
+    assert exact("-12.345", 10, 3)? == (0u64.wrapping_sub(12_345), -1)
+    assert exact("0.00", 5, 2)? == (0, 0) && exact("-0.01", 5, 2)? == (std.u64.MAX, -1)
+    // Fewer places than the column has still count in its unit.
+    assert exact("7", 10, 2)? == (700, 0) && exact("7.5", 10, 2)? == (750, 0)
+    // 2^64, and its negative, whose low half is 0.
+    assert exact("18446744073709551616", 20, 0)? == (0, 1) && exact("-18446744073709551616", 20, 0)? == (0, -1)
+    assert exact("99999999999999999999999999999999999999", 38, 0)? == (0x098a_223f_ffff_ffff, 0x4b3b_4ca8_5a86_c47a)
+    assert exact("00000000000000000000000000000000000000000001.5", 65, 1)? == (15, 0)
+    assert (try exact("100000000000000000000000000000000000000", 65, 0)) is .Err(.Value(_))
+    assert (try exact("1000", 3, 0)) is .Err(.Value(_))
+    for bad in ["", "-", ".", "-.", "1.", "1.234", "1e5", "+1", "1..2"] { assert (try exact(bad, 10, 2)) is .Err(.Protocol(_)) }
+}
+
+test "a DECIMAL's type comes from its declaration" {
+    let defs: [ColumnDef; 4] = [
+        ColumnDef { length: 12, decimals: 2, ..def(0xf6, 0, 63) }, ColumnDef { length: 10, decimals: 0, ..def(0xf6, 0x20, 63) },
+        ColumnDef { length: 67, decimals: 30, ..def(0xf6, 0, 63) }, ColumnDef { length: 0, decimals: 4, ..def(0xf6, 0, 63) },
+    ]
+    let want: [(u8, i8); 4] = [(10, 2), (10, 0), (38, 30), (4, 4)]
+    let exact = schema_of(defs, .Decimal128)?
+    let rounded = schema_of(defs, .Float64)?
+    for i in 0..4 {
+        assert exact.fields[i].data_type == arrow.DataType.Decimal128 { precision: want[i].0, scale: want[i].1 }
+        assert rounded.fields[i].data_type == arrow.DataType.Float64
+    }
+}
+
+test "text must be UTF-8 and binary need not be" {
+    assert (try decode_one(def(0xfd, 0, 255), b"\x01\xff", .Error)) is .Err(.Value(_))
+    assert decode_one(def(0xfd, 0, 63), b"\x01\xff", .Error)?.column(0).null_count() == 0
+    assert (try decode_one(def(0xfd, 0, 255), b"\xfb", .Error)) is .Err(.Protocol(_))
+    assert (try decode_one(def(0xfd, 0, 255), b"\xfe\xff\xff\xff\xff\xff\xff\xff\xff", .Error)) is .Err(.Protocol(_))
+    assert (try decode_one(def(0x77, 0, 63), b"\x00", .Error)) is .Err(.Unsupported(_))
+}
+
+test "a payload of 16 MB or more spans packets and comes back whole" {
+    for len in [MAX_CHUNK - 1, MAX_CHUNK, MAX_CHUNK + 1, 2 * MAX_CHUNK] {
+        let payload = std.bytes.Bytes.zeroed(len)
+        payload.set(len - 1, 9)
+        payload.set(len / 2, 7)
+        let sent = std.bytes.Bytes.new()
+        let next: u8 = push_packets(mut sent, payload.view_of(), 254)
+        let packets: u64 = len / MAX_CHUNK + 1
+        assert sent.len() == len + 4 * packets
+        let p: Inbox = inbox_with(254, sent.view_of())
+        let Option.Some(at) = inbox_pop(mut p)? else { fail Error.Protocol("no payload") }
+        assert inbox_view(p, at).eq(payload.view_of())
+        assert p.sequence == next && inbox_is_drained(p)
+    }
+    let small: Inbox = inbox_new(100)
+    small.bytes.push_bytes(b"\x65\x00\x00\x00")
+    assert (try inbox_pop(mut small)) is .Err(.Protocol(_))
+}
+
+test "compressed frames open in any split, and damage is refused" {
+    let packets = std.bytes.Bytes.zeroed(5000)
+    let wire = std.bytes.Bytes.new()
+    let zlib = std.compress.deflate.deflate_zlib(packets.view_of())
+    wire.push_u24_le(zlib.len().to_u32())
+    wire.push_byte(0)
+    wire.push_u24_le(5000)
+    wire.push_bytes(zlib)
+    wire.push_bytes(b"\x03\x00\x00\x01\x00\x00\x00abc")
+    let s: Squeeze = squeeze_new(.Zlib)
+    let out = std.bytes.Bytes.new()
+    for i in 0..wire.len() {
+        s.raw.push_byte(wire.byte(i))
+        let _ = squeeze_open(mut s, mut out)?
+    }
+    assert out.len() == 5003 && s.sequence == 2
+    let short: Squeeze = squeeze_new(.Zlib)
+    wire.put_u24_le(4, 4999)
+    short.raw.push_bytes(wire.view_of())
+    assert (try squeeze_open(mut short, mut out)) is .Err(.Protocol(_))
+    let framed = squeeze_frame(mut s, "hello")
+    assert framed.view_of().eq(b"\x05\x00\x00\x00\x00\x00\x00hello")
+}
+
+test "the greeting is read, and a cut or older one is refused" {
+    let b = hex(GREETING)?
+    let g = parse_greeting(b.view_of(), false)?
+    assert g.plugin == CACHING_SHA2 && g.scramble.len() == 20 && g.connection_id == 27
+    for n in 0..b.len() { assert (try parse_greeting(b.view_range(0, n), false)) is .Err(_) }
+    assert (try parse_greeting(b"\xff\x10\x04Too many connections", false)) is .Err(.Server(_))
+}
+
+test "a decimal parameter is sent as written, and a time one as the server would keep it" {
+    let out = std.bytes.Bytes.new()
+    push_param(mut out, .Time(-(DAY_US + 3_723_000_004)))?
+    let want: Vec<u8> = [12, 1, 1, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0]
+    assert out.into_vec() == want
+    let price = std.bytes.Bytes.new()
+    push_param(mut price, .Decimal("-1.50"))?
+    assert price.into_vec() == std.bytes.of_str("\x05-1.50") && param_type(.Decimal("1")) == 0xf6
+    let more = std.bytes.Bytes.new()
+    let refused: Result<(), Error> = try { push_param(mut more, .Time(MAX_TIME_US + 1))? }
+    assert refused is .Err(.Value(_))
+}

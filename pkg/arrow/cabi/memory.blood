@@ -1,0 +1,58 @@
+/// Memory shared with C. Every address must be valid for what is done with it: nothing here can check.
+namespace arrow.cabi
+
+pub shareable extern service Heap {
+    fn malloc(n: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn free(p: std.ffi.MutPtr<u8>) = "free";
+}
+
+/// Calls the callbacks inside structs that C code filled.
+pub shareable extern service Callbacks {
+    @indirect fn release(callback: u64, object: u64);
+    @indirect fn get(callback: u64, stream: u64, out: u64) -> i32;
+}
+
+pub shareable extern service Memory {
+    fn copy(@ptr mut to: [u8], from: u64, n: std.ffi.CSize) -> u64 = "memcpy";
+    /// Answers its first argument, which is how Blood learns where a slice starts.
+    fn address(@ptr bytes: [u8], @ptr same: [u8], none: std.ffi.CSize) -> u64 = "memmove";
+}
+
+/// Everything this package asks of C. `std.Unsafe` goes in an outer `provide`.
+pub bundle arrow.cabi.Host = { Heap, Callbacks, Memory, Symbols }
+
+/// Where `bytes` starts. The caller keeps its owner alive for as long as C may read it.
+priv fn address_of(bytes: [u8]) -> u64 needs { Memory } { Memory.address(bytes, bytes, std.ffi.CSize.from_u64(0)) }
+
+pub fn alloc(n: u64) -> u64 needs { Heap } { Heap.malloc(std.ffi.CSize.from_u64(n)).raw() }
+
+/// Frees what `alloc` gave. Does nothing for 0.
+pub fn release_memory(at: u64) needs { Heap, std.Unsafe } { if at != 0 { Heap.free(std.ffi.MutPtr.from_raw<u8>(at)) } }
+
+pub fn put<T: std.Copy>(at: u64, move value: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move value) }
+
+pub fn get<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).read() }
+
+/// Copies `bytes` and a NUL to `at`, and answers the address after them.
+pub fn put_text(at: u64, bytes: [u8]) -> u64 needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..bytes.len() { p.write_at(i, bytes[i]) }
+    p.write_at(bytes.len(), 0u8)
+    at + bytes.len() + 1
+}
+
+/// Reads `n` bytes C owns.
+pub fn copy_in(at: u64, n: u64) -> std.bytes.Bytes needs { Memory, std.Unsafe } {
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 { let _ = Memory.copy(mut out.slice_mut(0, n), at, std.ffi.CSize.from_u64(n)) }
+    out
+}
+
+/// A C string, or `None` for NULL.
+pub fn text_in(at: u64) -> Option<str> needs { Memory, std.Unsafe } {
+    if at == 0 { return .None }
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    let n: u64 = 0
+    while p.read_at(n) != 0 { n += 1 }
+    .Some(copy_in(at, n).into_str_lossy())
+}

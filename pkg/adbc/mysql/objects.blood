@@ -1,0 +1,297 @@
+/// What is in the server, laid out as ADBC's `GetObjects` and `GetTableTypes` want it. A MySQL database
+/// is a catalog, and each has one schema, whose name is empty.
+namespace adbc.mysql
+
+/// Rows of an `INFORMATION_SCHEMA` query, every value as text.
+priv fn text_rows(mut c: Connection, sql: str, params: [mysql_adbc.Param]) -> Vec<Vec<Option<str>>> needs { mysql_adbc.Host } fails { adbc.Error } {
+    let out: Vec<Vec<Option<str>>> = []
+    try {
+        let _ = c.conn.query(sql, params, mysql_adbc.QueryOptions { timeout_ms: c.options.timeout_ms })?
+        while c.conn.next_batch()? is .Some(batch) {
+            for row in 0..batch.num_rows() {
+                let values: Vec<Option<str>> = []
+                for column in 0..batch.num_columns() {
+                    values.push(match batch.column(column) {
+                        .Binary(a) => if a.is_valid(row) { .Some(std.text.from_utf8_lossy(a.bytes_at(row))) } else { .None }
+                        _ => .None
+                    })
+                }
+                out.push(values)
+            }
+        }
+    } catch { e => fail to_adbc(e) }
+    out
+}
+
+/// Conditions joined by `AND`, with the values for their `?` marks.
+priv struct Where { priv sql: str, priv params: Vec<mysql_adbc.Param> }
+
+priv fn Where.like(mut w: Where, column: str, pattern: Option<str>) {
+    let .Some(p) = pattern else { return }
+    w.sql.push(" AND $column LIKE ?")
+    w.params.push(.Text(p.clone()))
+}
+
+priv fn table_filter(f: adbc.ObjectFilter, alias: str) -> Where {
+    let w = Where { sql: " WHERE 1 = 1", params: [] }
+    w.like("$alias.TABLE_SCHEMA", f.catalog)
+    w.like("$alias.TABLE_NAME", f.table)
+    w
+}
+
+/// Whether the one schema's empty name matches.
+priv fn has_schema(f: adbc.ObjectFilter) -> bool {
+    match f.db_schema { .Some(p) => p.replace("%", "").len() == 0, .None => true }
+}
+
+/// Everything `f` finds, as one batch. `GetObjects` shows no temporary tables, since MySQL lists none.
+pub fn Connection.objects(mut c: Connection, f: adbc.ObjectFilter) -> arrow.RecordBatch needs { mysql_adbc.Host } fails { adbc.Error } {
+    let named = Where { sql: " WHERE 1 = 1", params: [] }
+    named.like("s.SCHEMA_NAME", f.catalog)
+    let catalogs = text_rows(mut c, "SELECT s.SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA s${named.sql} ORDER BY 1", named.params)?
+    let tables: Vec<Vec<Option<str>>> = []
+    let columns: Vec<Vec<Option<str>>> = []
+    let constraints: Vec<Vec<Option<str>>> = []
+    if has_schema(f) && f.depth is .Tables | .Columns {
+        let w = table_filter(f, "t")
+        if f.table_types.len() > 0 {
+            let marks: Vec<str> = []
+            for t in f.table_types {
+                marks.push("?")
+                // The name most tools know a plain table by.
+                w.params.push(.Text(if t == "TABLE" { "BASE TABLE" } else { t.clone() }))
+            }
+            w.sql.push(" AND t.TABLE_TYPE IN (${std.text.join(marks, ", ")})")
+        }
+        tables = text_rows(mut c, "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES t${w.sql} ORDER BY 1, 2", w.params)?
+    }
+    if has_schema(f) && f.depth is .Columns {
+        let w = table_filter(f, "c")
+        w.like("c.COLUMN_NAME", f.column)
+        columns = text_rows(mut c, "$COLUMNS_OF${w.sql} ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION", w.params)?
+        let owners = table_filter(f, "t")
+        constraints = text_rows(mut c, "$CONSTRAINTS_OF${owners.sql} ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, t.CONSTRAINT_NAME, k.ORDINAL_POSITION", owners.params)?
+    }
+    try { objects_batch(f, catalogs, tables, columns, constraints)? } catch { e => fail adbc.Error.new(.Internal, "the list of objects is not valid Arrow (${std.text.show(e)})") }
+}
+
+priv const COLUMNS_OF: str = "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, CAST(c.ORDINAL_POSITION AS CHAR), c.COLUMN_COMMENT, c.DATA_TYPE, c.COLUMN_TYPE, c.IS_NULLABLE, c.COLUMN_DEFAULT, CAST(COALESCE(c.CHARACTER_MAXIMUM_LENGTH, c.NUMERIC_PRECISION) AS CHAR), CAST(c.CHARACTER_OCTET_LENGTH AS CHAR), CAST(c.NUMERIC_SCALE AS CHAR), IF(c.NUMERIC_PRECISION IS NULL, NULL, IF(c.DATA_TYPE = 'bit', '2', '10')), c.EXTRA FROM INFORMATION_SCHEMA.COLUMNS c"
+priv const CONSTRAINTS_OF: str = "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, t.CONSTRAINT_NAME, t.CONSTRAINT_TYPE, k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS t LEFT JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k ON k.CONSTRAINT_SCHEMA = t.CONSTRAINT_SCHEMA AND k.CONSTRAINT_NAME = t.CONSTRAINT_NAME AND k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME"
+
+/// The items of a list column: where each list ends, and which are NULL.
+priv struct Lists { priv ends: std.bytes.Bytes, priv nulls: arrow.NullBuilder, priv count: u64 }
+
+priv fn Lists.new() -> Lists {
+    let ends = std.bytes.Bytes.new()
+    ends.push_u32_le(0)
+    Lists { ends, nulls: arrow.NullBuilder.new(), count: 0 }
+}
+
+/// Ends a list after `items` items in all. A list that is absent rather than empty is NULL.
+priv fn Lists.end(mut l: Lists, items: u64, present: bool) {
+    l.ends.push_u32_le(items.to_u32())
+    if present { l.nulls.append_valid() } else { l.nulls.append_null() }
+    l.count += 1
+}
+
+priv fn Lists.finish(move l: Lists, move items: arrow.Array, nullable: bool) -> arrow.Array fails { arrow.Error } {
+    let item = arrow.Field.new("item", items.data_type(), nullable)
+    let Lists { ends, nulls, count } = move l
+    .List(arrow.ListArray.from_parts(move item, false, arrow.Buffer.from_bytes(ends), move items, nulls.finish(), 0, count)?)
+}
+
+/// A struct array from its columns, each with its name and whether it can be NULL.
+priv fn struct_of(names: [(str, bool)], move columns: Vec<arrow.Array>) -> arrow.Array fails { arrow.Error } {
+    let rows: u64 = columns[0].len()
+    .Struct(arrow.StructArray.from_parts(fields_of(names, columns), move columns, arrow.NullBuffer.none(rows), rows)?)
+}
+
+priv fn fields_of(names: [(str, bool)], columns: Vec<arrow.Array>) -> Vec<arrow.Field> {
+    let fields: Vec<arrow.Field> = []
+    for i in 0..columns.len() { fields.push(arrow.Field.new(names[i].0, columns[i].data_type(), names[i].1)) }
+    fields
+}
+
+priv fn texts(rows: Vec<Vec<Option<str>>>, column: u64) -> arrow.Array fails { arrow.Error } {
+    let b = arrow.StringBuilder.new()
+    for row in rows { b.append_option(row[column])? }
+    b.finish()
+}
+
+/// A number MySQL gave as text. One over `most`, such as the length of a LONGTEXT, becomes `most`.
+priv fn number(v: Option<str>, most: i64) -> Option<i64> {
+    let .Some(s) = v else { return .None }
+    let n: Option<i64> = (try std.num.parse_i64(s)).ok()
+    match n { .Some(x) => .Some(std.num.min<i64>(x, most)), .None => .None }
+}
+
+priv fn ints(rows: Vec<Vec<Option<str>>>, column: u64) -> arrow.Array {
+    let b = arrow.Int32Builder.new()
+    for row in rows { b.append_option(match number(row[column], std.i32.MAX.to_i64()) { .Some(n) => .Some(n.to_i32()), .None => .None }) }
+    b.finish()
+}
+
+priv fn shorts(rows: Vec<Vec<Option<str>>>, column: u64) -> arrow.Array {
+    let b = arrow.Int16Builder.with_capacity(rows.len())
+    for row in rows { match number(row[column], std.i16.MAX.to_i64()) { .Some(n) => b.append(n.to_i16()), .None => b.append_null() } }
+    b.finish()
+}
+
+priv fn no_shorts(count: u64) -> arrow.Array {
+    let b = arrow.Int16Builder.with_capacity(count)
+    for _ in 0..count { b.append_null() }
+    b.finish()
+}
+
+priv fn no_texts(count: u64) -> arrow.Array {
+    let b = arrow.StringBuilder.new()
+    for _ in 0..count { b.append_null() }
+    b.finish()
+}
+
+/// The columns of every table, from rows of `COLUMNS_OF`. ODBC's type codes are left NULL.
+priv fn columns_struct(rows: Vec<Vec<Option<str>>>) -> arrow.Array fails { arrow.Error } {
+    let types = arrow.StringBuilder.new()
+    let nullable = arrow.Int16Builder.with_capacity(rows.len())
+    let (automatic, generated) = (arrow.BooleanBuilder.new(), arrow.BooleanBuilder.new())
+    for row in rows {
+        let name: str = row[5].clone() ?? ""
+        // Only a number's declaration: an ENUM's could hold the word.
+        if row[12] is .Some(_) && (row[6].clone() ?? "").contains("unsigned") { name.push(" unsigned") }
+        types.append(name)?
+        nullable.append(if row[7] == .Some("YES") { 1 } else { 0 })
+        let extra: str = row[13].clone() ?? ""
+        automatic.append(extra.contains("auto_increment"))
+        generated.append(extra.contains("VIRTUAL GENERATED") || extra.contains("STORED GENERATED"))
+    }
+    let n: u64 = rows.len()
+    struct_of([
+        ("column_name", false), ("ordinal_position", true), ("remarks", true), ("xdbc_data_type", true), ("xdbc_type_name", true), ("xdbc_column_size", true),
+        ("xdbc_decimal_digits", true), ("xdbc_num_prec_radix", true), ("xdbc_nullable", true), ("xdbc_column_def", true), ("xdbc_sql_data_type", true),
+        ("xdbc_datetime_sub", true), ("xdbc_char_octet_length", true), ("xdbc_is_nullable", true), ("xdbc_scope_catalog", true), ("xdbc_scope_schema", true),
+        ("xdbc_scope_table", true), ("xdbc_is_autoincrement", true), ("xdbc_is_generatedcolumn", true),
+    ], [
+        texts(rows, 2)?, ints(rows, 3), texts(rows, 4)?, no_shorts(n), types.finish(), ints(rows, 9), shorts(rows, 11), shorts(rows, 12), nullable.finish(), texts(rows, 8)?,
+        no_shorts(n), no_shorts(n), ints(rows, 10), texts(rows, 7)?, no_texts(n), no_texts(n), no_texts(n), automatic.finish(), generated.finish(),
+    ])?
+}
+
+/// Builds the constraints of every table, one after another.
+priv struct Constraints {
+    priv names: arrow.StringBuilder
+    priv kinds: arrow.StringBuilder
+    priv columns: arrow.StringBuilder
+    priv column_lists: Lists
+    /// `fk_catalog`, `fk_db_schema`, `fk_table` and `fk_column_name`.
+    priv targets: Vec<Vec<Option<str>>>
+    priv target_lists: Lists
+    priv count: u64
+}
+
+/// Adds the constraint in `rows[from]`, of one table, and those after it for its other columns. Answers the next row.
+priv fn Constraints.add(mut k: Constraints, rows: Vec<Vec<Option<str>>>, from: u64) -> u64 fails { arrow.Error } {
+    let first: view Vec<Option<str>> = rows[from]
+    let foreign: bool = first[3] == .Some("FOREIGN KEY")
+    k.names.append_option(first[2])?
+    k.kinds.append(first[3].clone() ?? "")?
+    let at: u64 = from
+    while at < rows.len() && rows[at][2] == first[2] && rows[at][3] == first[3] {
+        // A CHECK has no columns listed.
+        if rows[at][4] is .Some(name) { k.columns.append(name)? }
+        if foreign { k.targets.push([rows[at][5].clone(), .Some(""), .Some(rows[at][6].clone() ?? ""), .Some(rows[at][7].clone() ?? "")]) }
+        at += 1
+    }
+    k.column_lists.end(k.columns.len(), true)
+    k.target_lists.end(k.targets.len(), foreign)
+    k.count += 1
+    at
+}
+
+priv fn Constraints.finish(move k: Constraints) -> arrow.Array fails { arrow.Error } {
+    let Constraints { names, kinds, columns, column_lists, targets, target_lists, .. } = move k
+    let target = struct_of([("fk_catalog", true), ("fk_db_schema", true), ("fk_table", false), ("fk_column_name", false)], [
+        texts(targets, 0)?, texts(targets, 1)?, texts(targets, 2)?, texts(targets, 3)?,
+    ])?
+    let names_of: arrow.Array = columns.finish()
+    struct_of([("constraint_name", true), ("constraint_type", false), ("constraint_column_names", false), ("constraint_column_usage", true)], [
+        names.finish(), kinds.finish(), column_lists.finish(move names_of, true)?, target_lists.finish(move target, true)?,
+    ])?
+}
+
+/// Nests the rows of each level inside those of the one above, matched by name.
+priv fn objects_batch(
+    f: adbc.ObjectFilter, catalogs: Vec<Vec<Option<str>>>, tables: Vec<Vec<Option<str>>>, columns: Vec<Vec<Option<str>>>, constraints: Vec<Vec<Option<str>>>,
+) -> arrow.RecordBatch fails { arrow.Error } {
+    let schemas = arrow.StringBuilder.new()
+    let (schema_lists, table_lists) = (Lists.new(), Lists.new())
+    let shown: Vec<Vec<Option<str>>> = []
+    let tables_at: Groups = grouped(tables, 1)
+    for c in catalogs {
+        if has_schema(f) && !(f.depth is .Catalogs) {
+            schemas.append("")?
+            for i in tables_at.of(name_of(c, 1)) { shown.push(tables[i].clone()) }
+            table_lists.end(shown.len(), f.depth is .Tables | .Columns)
+        }
+        schema_lists.end(schemas.len(), !(f.depth is .Catalogs))
+    }
+    let k = Constraints {
+        names: arrow.StringBuilder.new(), kinds: arrow.StringBuilder.new(), columns: arrow.StringBuilder.new(), column_lists: Lists.new(),
+        targets: [], target_lists: Lists.new(), count: 0,
+    }
+    let (column_lists, constraint_lists) = (Lists.new(), Lists.new())
+    let all: Vec<Vec<Option<str>>> = []
+    let columns_at: Groups = grouped(columns, 2)
+    let constraints_at: Groups = grouped(constraints, 2)
+    for t in shown {
+        for i in columns_at.of(name_of(t, 2)) { all.push(columns[i].clone()) }
+        column_lists.end(all.len(), f.depth is .Columns)
+        let own: Vec<Vec<Option<str>>> = []
+        for i in constraints_at.of(name_of(t, 2)) { own.push(constraints[i].clone()) }
+        let at: u64 = 0
+        while at < own.len() { at = k.add(own, at)? }
+        constraint_lists.end(k.count, f.depth is .Columns)
+    }
+    let table_structs = struct_of([("table_name", false), ("table_type", false), ("table_columns", true), ("table_constraints", true)], [
+        texts(shown, 1)?, texts(shown, 2)?, column_lists.finish(columns_struct(all)?, true)?, constraint_lists.finish(k.finish()?, true)?,
+    ])?
+    let schema_structs = struct_of([("db_schema_name", true), ("db_schema_tables", true)], [schemas.finish(), table_lists.finish(move table_structs, true)?])?
+    let top: Vec<arrow.Array> = [texts(catalogs, 0)?, schema_lists.finish(move schema_structs, true)?]
+    arrow.RecordBatch.new(arrow.Schema.new(fields_of([("catalog_name", true), ("catalog_db_schemas", true)], top)), move top)?
+}
+
+/// The first `parts` columns of `row`, as one key. No name in MySQL can hold a NUL.
+priv fn name_of(row: Vec<Option<str>>, parts: u64) -> str {
+    let out: str = ""
+    for i in 0..parts { out.push("${row[i].clone() ?? ""}\0") }
+    out
+}
+
+/// Which rows share each name.
+priv struct Groups { priv index: Map<str, u64>, priv rows: Vec<Vec<u64>> }
+
+priv fn grouped(rows: Vec<Vec<Option<str>>>, parts: u64) -> Groups {
+    let g = Groups { index: Map.new(), rows: [] }
+    for i in 0..rows.len() {
+        let name: str = name_of(rows[i], parts)
+        let at: u64 = g.index.lookup(name) ?? g.rows.len()
+        if at == g.rows.len() {
+            g.index.insert(name, at)
+            g.rows.push([])
+        }
+        g.rows[at].push(i)
+    }
+    g
+}
+
+/// The rows of one name, in order.
+priv fn Groups.of(g: Groups, name: str) -> Vec<u64> {
+    match g.index.lookup(name) { .Some(at) => g.rows[at].clone(), .None => [] }
+}
+
+/// The table types MySQL has, as `GetTableTypes` answers them.
+pub fn table_types() -> arrow.RecordBatch fails { adbc.Error } {
+    try {
+        let names: Vec<arrow.Array> = [arrow.Array.from_strs(["BASE TABLE", "SYSTEM VIEW", "VIEW"])?]
+        arrow.RecordBatch.new(arrow.Schema.new([arrow.Field.new("table_type", .Utf8, false)]), move names)?
+    } catch { e => fail adbc.Error.new(.Internal, "the table types are not valid Arrow (${std.text.show(e)})") }
+}

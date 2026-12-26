@@ -1,0 +1,667 @@
+/// A connection: handshake, statements, streaming, and stopping a query on the server.
+namespace mysql_adbc
+
+/// How to run one query.
+@derive(Copy)
+pub struct QueryOptions {
+    /// Every batch but the last has exactly this many rows.
+    pub batch_rows: u64 = 10_000
+    /// From sending the query to reading its last row. 0 waits forever. When it passes, the query
+    /// is stopped on the server too.
+    pub timeout_ms: u64 = 0
+    pub invalid_dates: InvalidDates = .Error
+    pub decimals: Decimals = .Float64
+    /// The caller's own name for the query, for `Canceller.cancel_tagged`.
+    pub tag: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum State { Idle, Streaming, Broken }
+
+/// One session. It never reconnects: a new session would have a new snapshot. After any failure
+/// partway through a result, or any I/O or protocol failure, it answers only `Error.Broken`.
+pub linear struct Conn {
+    priv link: Link
+    priv inbox: Inbox
+    priv out: std.bytes.Bytes
+    priv squeeze: Squeeze
+    /// Whether frames wrap the packets, which starts once authentication ends.
+    priv squeezing: bool
+    priv config: Config
+    priv id: u32
+    priv version: str
+    priv state: State
+    priv rows: Rows
+    priv statement: u32
+    priv deadline: u64
+    /// Handle of the `Operation` this session's cancellers share.
+    priv operation: u64
+}
+
+pub fn Conn.connect(c: Config) -> Conn needs { mysql_adbc.Host } fails { Error } {
+    let conn: Conn = connect_by(c, .None, deadline_after(c.connect_timeout_ms))?
+    conn.deadline = NEVER
+    conn
+}
+
+/// Connects before `deadline`, which stays in force on the connection.
+priv fn connect_by(c: Config, peer: Option<std.sys.SocketAddr>, deadline: u64) -> Conn needs { mysql_adbc.Host } fails { Error } {
+    c.validate()?
+    let link: Link = open_link(c, peer, deadline)?
+    let inbox: Inbox = inbox_new(c.max_packet_bytes)
+    let greeted: Result<Greeting, Error> = try { greet(mut link, mut inbox, c, deadline)? }
+    let greeting: Greeting = match move greeted {
+        .Ok(g) => g
+        .Err(e) => { link_close(move link); fail e }
+    }
+    let capabilities: u32 = CAP_BASE
+    if c.tls is .Required { capabilities = capabilities | CAP_SSL }
+    if c.database.len() > 0 { capabilities = capabilities | CAP_CONNECT_WITH_DB }
+    if c.compression is .Zlib { capabilities = capabilities | CAP_COMPRESS }
+    if c.compression is .Zstd { capabilities = capabilities | CAP_ZSTD }
+    if greeting.capabilities & capabilities != capabilities {
+        link_close(move link)
+        if c.tls is .Required && greeting.capabilities & CAP_SSL == 0 { fail .Tls("the server does not offer TLS") }
+        fail .Unsupported("the server does not offer the requested compression")
+    }
+    if c.tls is .Required {
+        let out = std.bytes.Bytes.new()
+        let head = std.bytes.Bytes.new()
+        push_client_head(mut head, capabilities)
+        let _ = push_packets(mut out, head.view_of(), 1)
+        let asked: Result<(), Error> = try { link_write(mut link, out.view_of(), deadline, "asking for TLS")? }
+        if asked is .Err(e) { link_close(move link); fail e }
+        inbox.sequence = 2
+        link = secure(move link, c, deadline)?
+    }
+    let operation: u64 = match std.hot.try_box_new_shared<Operation>(Operation {}) {
+        .Ok(at) => at
+        .Err(_) => { link_close(move link); fail .Io("too many connections are open in this process") }
+    }
+    let conn = Conn {
+        link, inbox, out: std.bytes.Bytes.new(), squeeze: squeeze_new(c.compression), squeezing: false, config: c.clone(), id: greeting.connection_id, version: greeting.version.clone(),
+        state: .Idle, rows: rows_none(), statement: 0, deadline, operation,
+    }
+    let entered: Result<(), Error> = try { authenticate(mut conn, capabilities, greeting)? }
+    if entered is .Err(e) {
+        conn.state = .Broken
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+priv fn greet(mut link: Link, mut inbox: Inbox, c: Config, deadline: u64) -> Greeting needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        if inbox_pop(mut inbox)? is .Some(at) {
+            // Anything after the greeting was put there by someone else.
+            if !inbox_is_drained(inbox) { fail .Protocol("the server spoke before it was asked") }
+            return parse_greeting(inbox_view(inbox, at), c.expose_server_messages)?
+        }
+        link_read(mut link, mut inbox.bytes, deadline, "connecting")?
+    }
+}
+
+priv fn authenticate(mut c: Conn, capabilities: u32, g: Greeting) needs { mysql_adbc.Host } fails { Error } {
+    let doing: str = "authenticating"
+    let scramble: Vec<u8> = g.scramble.view_of().to_vec()
+    let reply = std.bytes.Bytes.new()
+    defer reply.zeroize()
+    push_handshake_response(mut reply, capabilities, c.config, sha2_proof(c.config.password, scramble))
+    send_reply(mut c, reply.view_of(), doing)?
+    while true {
+        let at: Payload = receive(mut c, doing)?
+        let (head, second) = {
+            let b: [u8] = inbox_view(c.inbox, at)
+            if b.len() == 0 { fail .Protocol("an empty reply while authenticating") }
+            (b[0], if b.len() > 1 { b[1] } else { 0 })
+        }
+        reply.zeroize()
+        reply.clear()
+        if head == HEAD_OK { break }
+        if head == HEAD_ERR {
+            let e: ServerError = parse_err(inbox_view(c.inbox, at), c.config.expose_server_messages)?
+            fail .Server(e)
+        }
+        if head == HEAD_EOF {
+            let (plugin, fresh) = {
+                let b: [u8] = inbox_view(c.inbox, at)
+                let r = Reader { at: 1 }
+                (text(read_until_nul(mut r, b)?), b[r.at..].to_vec())
+            }
+            if plugin != CACHING_SHA2 { fail .Unsupported("this account's authentication plugin; only caching_sha2_password works") }
+            if fresh.len() < 20 { fail .Protocol("the scramble is too short") }
+            fresh.truncate(20)
+            scramble = fresh
+            reply.push_bytes(sha2_proof(c.config.password, scramble))
+            send_reply(mut c, reply.view_of(), doing)?
+        } else if head == HEAD_AUTH_MORE && second == FULL_AUTH {
+            full_auth(mut c, mut reply, scramble)?
+            send_reply(mut c, reply.view_of(), doing)?
+        } else if head != HEAD_AUTH_MORE || second != FAST_AUTH_OK {
+            fail .Protocol("an unknown reply while authenticating")
+        }
+    }
+    if !(c.config.compression is .Uncompressed) {
+        c.squeezing = true
+        c.inbox.check_sequence = false
+    }
+}
+
+/// The password itself goes out only where nobody can read it: under TLS, over a Unix socket, or
+/// encrypted to a key the caller already trusts.
+priv fn full_auth(mut c: Conn, mut reply: std.bytes.Bytes, scramble: [u8]) needs { mysql_adbc.Host } fails { Error } {
+    if c.config.tls is .Required || c.config.socket.len() > 0 {
+        reply.push_str(c.config.password)
+        reply.push_byte(0)
+        return
+    }
+    if c.config.server_public_key_file.len() == 0 {
+        fail .Auth("the server needs the password, which is never sent over unencrypted TCP; use TLS, a Unix socket or server_public_key_file")
+    }
+    let pem: Vec<u8> = try { std.sys.Fs.read(c.config.server_public_key_file)? } catch {
+        e => fail .Config("server_public_key_file could not be read (${e.kind})")
+    }
+    reply.push_bytes(encrypted_password(c.config.password, scramble, pem)?)
+}
+
+/// Sends the next packet of a conversation the server started.
+priv fn send_reply(mut c: Conn, payload: [u8], doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.out.clear()
+    c.inbox.sequence = push_packets(mut c.out, payload, c.inbox.sequence)
+    let sent: Result<(), Error> = try { link_write(mut c.link, c.out.view_of(), c.deadline, doing)? }
+    c.out.zeroize()
+    c.out.clear()
+    sent?
+}
+
+/// Sends one command.
+priv fn send_command(mut c: Conn, payload: [u8], doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.out.clear()
+    c.inbox.sequence = push_packets(mut c.out, payload, 0)
+    if c.squeezing {
+        let framed: std.bytes.Bytes = squeeze_frame(mut c.squeeze, c.out.view_of())
+        link_write(mut c.link, framed.view_of(), c.deadline, doing)?
+    } else {
+        link_write(mut c.link, c.out.view_of(), c.deadline, doing)?
+    }
+}
+
+/// Reads more bytes into the inbox.
+priv fn fill(mut c: Conn, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    // A socket that always has something to read never waits, so waiting can't be the only check.
+    let _ = time_left(c.deadline, doing)?
+    inbox_compact(mut c.inbox)
+    if !c.squeezing {
+        link_read(mut c.link, mut c.inbox.bytes, c.deadline, doing)?
+        return
+    }
+    while !squeeze_open(mut c.squeeze, mut c.inbox.bytes)? {
+        link_read(mut c.link, mut c.squeeze.raw, c.deadline, doing)?
+    }
+}
+
+priv fn receive(mut c: Conn, doing: str) -> Payload needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        if inbox_pop(mut c.inbox)? is .Some(at) { return at }
+        fill(mut c, doing)?
+    }
+}
+
+/// Runs a statement that returns no rows, such as `SET` or `START TRANSACTION`, and answers how
+/// many rows it changed. A server error leaves the connection usable.
+pub fn Conn.run(mut c: Conn, sql: str) -> u64 needs { mysql_adbc.Host } fails { Error } {
+    ready(c)?
+    operation_begin(c.operation, 0)
+    let done: Result<u64, Error> = try { run_simple(mut c, sql)? }
+    settle(mut c, move done)?
+}
+
+priv fn run_simple(mut c: Conn, sql: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    payload.push_byte(COM_QUERY)
+    payload.push_str(sql)
+    send_command(mut c, payload.view_of(), "running a statement")?
+    let at: Payload = receive(mut c, "running a statement")?
+    reply_without_rows(mut c, at)?
+}
+
+/// Reads an `OK`, and refuses anything else.
+priv fn reply_without_rows(mut c: Conn, at: Payload) -> u64 fails { Error } {
+    let b: [u8] = inbox_view(c.inbox, at)
+    if b.len() == 0 { fail .Protocol("an empty reply") }
+    if b[0] == HEAD_ERR { fail server_error(parse_err(b, c.config.expose_server_messages)?) }
+    if b[0] == HEAD_LOCAL_INFILE { fail .Protocol("the server asked for a local file, which is always refused") }
+    if b[0] != HEAD_OK {
+        c.state = .Streaming
+        fail .Unsupported("rows from a statement run without a query")
+    }
+    let ok: OkPacket = parse_ok(b)?
+    if ok.status & STATUS_MORE_RESULTS != 0 {
+        c.state = .Streaming
+        fail .Unsupported("a statement with several results")
+    }
+    ok.affected_rows
+}
+
+priv fn ready(c: Conn) fails { Error } {
+    match c.state {
+        .Idle => {}
+        .Streaming => fail .State("the last result has not been read to its end or finished")
+        .Broken => fail .Broken
+    }
+}
+
+/// Decides what a failure leaves behind. A refusal before any rows leaves the session in step
+/// with the server; anything else does not.
+priv fn settle<T>(mut c: Conn, move done: Result<T, Error>) -> T needs { mysql_adbc.Host } fails { Error } {
+    match move done {
+        .Ok(v) => {
+            // A statement that finished has had its effect, so a cancel that came too late changes nothing.
+            if c.state is .Idle { let _ = operation_over(mut c) }
+            v
+        }
+        .Err(e) => {
+            if !(c.state is .Idle && (e is .Server(_) | .Cancelled | .Config(_) | .Value(_))) { fail abandon(mut c, move e) }
+            let _ = operation_over(mut c)
+            fail e
+        }
+    }
+}
+
+/// Ends the operation and its deadline, and answers whether it had been cancelled. What it did
+/// stands, but the session takes no other operation if a `KILL` may still be on its way to it.
+priv fn operation_over(mut c: Conn) -> bool needs { std.sys.Clock } {
+    c.deadline = NEVER
+    let end: Ending = operation_end(c.operation, deadline_after(c.config.connect_timeout_ms))
+    if end.haunted { c.state = .Broken }
+    end.cancelled
+}
+
+/// Marks the connection unusable, and stops its query on the server unless it already ended:
+/// closing a socket does not stop a query that isn't writing to it, and `KILL QUERY` does not wake
+/// one stuck writing to a dead network, so this ends the whole session.
+priv fn abandon(mut c: Conn, move e: Error) -> Error needs { mysql_adbc.Host } {
+    c.state = .Broken
+    let _ = operation_over(mut c)
+    if e is .Server(_) { return e }
+    let stopped: Result<(), Error> = try { stop_on_server(c.canceller(), .Session)? }
+    if stopped is .Err(_) && e is .Timeout(_) { return .Timeout("running the query, which could not be stopped on the server") }
+    e
+}
+
+/// Starts a query. `params` fill the statement's `?` marks in order. Read the rows with
+/// `next_batch`. Answers how many rows a statement without a result changed.
+pub fn Conn.query(mut c: Conn, sql: str, params: [Param], options: QueryOptions) -> u64 needs { mysql_adbc.Host } fails { Error } {
+    open_operation(mut c, options)?
+    let started: Result<u64, Error> = try { start(mut c, sql, params, options)? }
+    settle(mut c, move started)?
+}
+
+/// Runs a statement once for each entry of `rows`, and answers how many rows all the runs changed.
+/// One deadline and one cancel cover them all. Refuses a statement that returns rows.
+pub fn Conn.query_each(mut c: Conn, sql: str, rows: [Vec<Param>], options: QueryOptions) -> u64 needs { mysql_adbc.Host } fails { Error } {
+    open_operation(mut c, options)?
+    let done: Result<u64, Error> = try {
+        let changed: u64 = 0
+        for params in rows {
+            changed += start(mut c, sql, params, options)?
+            if c.state is .Streaming { break }
+        }
+        changed
+    }
+    let changed: u64 = settle(mut c, move done)?
+    if c.state is .Streaming {
+        let cancelled: bool = c.finish()?
+        c.rows = rows_none()
+        if cancelled { fail .Cancelled }
+        fail .Unsupported("a query over several rows of parameters")
+    }
+    changed
+}
+
+priv fn open_operation(mut c: Conn, options: QueryOptions) needs { std.sys.Clock } fails { Error } {
+    ready(c)?
+    if options.batch_rows == 0 || options.batch_rows > 0x1000_0000 { fail .Config("batch_rows must be from 1 to 268435456") }
+    c.rows = rows_none()
+    c.deadline = deadline_after(options.timeout_ms)
+    operation_begin(c.operation, options.tag)
+}
+
+/// Fails once the operation has been cancelled. Called where the server owes no answer, or where
+/// the rest of the answer can be abandoned.
+priv fn check_cancelled(c: Conn) needs { std.sys.Clock } fails { Error } {
+    if operation_cancelled(c.operation) { fail .Cancelled }
+}
+
+/// `START TRANSACTION` and a few others can't be prepared, only run.
+priv const ER_UNSUPPORTED_PS: u16 = 1295
+
+/// A table the statement uses changed between the prepare and the execute, more often than the server
+/// was willing to prepare it again. The statement hasn't begun.
+priv const ER_NEED_REPREPARE: u16 = 1615
+
+priv const QUERYING: str = "running the query"
+
+/// Prepares and executes, and does both once more if the server asks for it before any answer.
+priv fn start(mut c: Conn, sql: str, params: [Param], options: QueryOptions) -> u64 needs { mysql_adbc.Host } fails { Error } {
+    let started: Result<u64, Error> = try { start_once(mut c, sql, params, options)? }
+    if started is .Err(.Server(e)) {
+        if e.code == ER_NEED_REPREPARE && c.state is .Idle && runs_once(sql) { return start_once(mut c, sql, params, options)? }
+    }
+    move started?
+}
+
+/// Whether 1615 for `sql` means that nothing has run. A procedure can fail with it halfway through, so
+/// neither `CALL` nor anything that might hide one behind a comment qualifies.
+priv fn runs_once(sql: str) -> bool {
+    let text: str = sql.trim()
+    let word: u64 = 0
+    while word < text.len() && std.text.is_ascii_alpha(text.byte(word)) { word += 1 }
+    (word > 0 && !std.text.eq_ignore_ascii_case(text[..word], "call")) || text.starts_with("(")
+}
+
+priv fn start_once(mut c: Conn, sql: str, params: [Param], options: QueryOptions) -> u64 needs { mysql_adbc.Host } fails { Error } {
+    operation_answered(c.operation, false)
+    check_cancelled(c)?
+    let prepared: Result<Prepared, Error> = try { prepare(mut c, sql)? }
+    let p: Prepared = match move prepared {
+        .Ok(p) => p
+        .Err(e) => {
+            if e is .Server(s) { if s.code == ER_UNSUPPORTED_PS && params.len() == 0 { check_cancelled(c)?; return run_simple(mut c, sql)? } }
+            fail e
+        }
+    }
+    for _ in 0..p.columns { let _ = receive(mut c, QUERYING)? }
+    let payload = std.bytes.Bytes.new()
+    let filled: Result<(), Error> = try {
+        check_cancelled(c)?
+        if params.len() != p.params.to_u64() { fail Error.Config("the statement and the call disagree on how many parameters there are") }
+        push_execute(mut payload, p.id, params)?
+    }
+    if filled is .Err(e) {
+        close_statement(mut c)?
+        fail e
+    }
+    send_command(mut c, payload.view_of(), QUERYING)?
+    let at: Payload = receive(mut c, QUERYING)?
+    operation_answered(c.operation, true)
+    let head: u8 = {
+        let b: [u8] = inbox_view(c.inbox, at)
+        if b.len() == 0 { 0 } else { b[0] }
+    }
+    if head == HEAD_OK || head == HEAD_ERR || head == HEAD_LOCAL_INFILE {
+        let changed: Result<u64, Error> = try { reply_without_rows(mut c, at)? }
+        if changed is .Ok(_) | .Err(.Server(_)) | .Err(.Cancelled) { close_statement(mut c)? }
+        return changed?
+    }
+    c.state = .Streaming
+    let count: u64 = {
+        let r = Reader {}
+        read_lenenc(mut r, inbox_view(c.inbox, at))?
+    }
+    let defs: Vec<ColumnDef> = read_columns(mut c, count)?
+    c.rows = rows_new(defs, options.batch_rows, options.invalid_dates, options.decimals)?
+    0
+}
+
+/// Prepares `sql` and reads past its parameters, leaving its columns to be read.
+priv fn prepare(mut c: Conn, sql: str) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
+    payload.push_byte(COM_STMT_PREPARE)
+    payload.push_str(sql)
+    send_command(mut c, payload.view_of(), QUERYING)?
+    let at: Payload = receive(mut c, QUERYING)?
+    let p: Prepared = {
+        let b: [u8] = inbox_view(c.inbox, at)
+        if b.len() > 0 && b[0] == HEAD_ERR { fail server_error(parse_err(b, c.config.expose_server_messages)?) }
+        parse_prepared(b)?
+    }
+    c.statement = p.id
+    for _ in 0..p.params { let _ = receive(mut c, QUERYING)? }
+    p
+}
+
+priv fn read_columns(mut c: Conn, count: u64) -> Vec<ColumnDef> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if count > 4096 { fail .Protocol("a result has more columns than MySQL allows") }
+    let defs: Vec<ColumnDef> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let at: Payload = receive(mut c, QUERYING)?
+        defs.push(parse_column(inbox_view(c.inbox, at))?)
+    }
+    defs
+}
+
+/// `COM_STMT_CLOSE` has no reply.
+priv fn close_statement(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let payload = std.bytes.Bytes.with_capacity(5)
+    payload.push_byte(COM_STMT_CLOSE)
+    payload.push_u32_le(c.statement)
+    send_command(mut c, payload.view_of(), "closing a statement")?
+}
+
+/// The columns and parameter count of `sql`, without running it.
+pub fn Conn.describe(mut c: Conn, sql: str, options: QueryOptions) -> (arrow.Schema, u64) needs { mysql_adbc.Host } fails { Error } {
+    open_operation(mut c, options)?
+    let known: Result<(arrow.Schema, u64), Error> = try {
+        let p: Prepared = prepare(mut c, sql)?
+        let defs: Vec<ColumnDef> = read_columns(mut c, p.columns.to_u64())?
+        close_statement(mut c)?
+        (schema_of(defs, options.decimals)?, p.params.to_u64())
+    }
+    match move known {
+        .Ok(found) => {
+            // It changed nothing, so there is no success to report. Its caller is often about to run
+            // the statement, and would do so if the cancel went unmentioned.
+            if operation_over(mut c) { fail .Cancelled }
+            found
+        }
+        .Err(e) => settle<(arrow.Schema, u64)>(mut c, .Err(e))?
+    }
+}
+
+/// The current result's schema, there even when it has no rows. Empty without a result.
+pub fn Conn.schema(c: Conn) -> arrow.Schema { c.rows.schema.clone() }
+
+/// The next batch in the server's own order, or `None` once the server has confirmed the end.
+/// A result cut short always fails, and never looks finished.
+pub fn Conn.next_batch(mut c: Conn) -> Option<arrow.RecordBatch> needs { mysql_adbc.Host } fails { Error } {
+    match c.state {
+        .Broken => fail .Broken
+        .Idle => return .None
+        .Streaming => {}
+    }
+    let got: Result<Option<arrow.RecordBatch>, Error> = try { pull_batch(mut c)? }
+    match move got {
+        .Ok(batch) => conclude(mut c, move batch)?
+        .Err(e) => fail abandon(mut c, move e)
+    }
+}
+
+/// Hands over a batch, unless it is the last one of a cancelled query: MySQL ends an interrupted
+/// `SLEEP` as if it had finished, so that answer can't be trusted.
+priv fn conclude(mut c: Conn, move batch: Option<arrow.RecordBatch>) -> Option<arrow.RecordBatch> needs { mysql_adbc.Host } fails { Error } {
+    if c.state is .Idle { if operation_over(mut c) { fail abandon(mut c, .Cancelled) } }
+    batch
+}
+
+priv fn pull_batch(mut c: Conn) -> Option<arrow.RecordBatch> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        check_cancelled(c)?
+        let _ = time_left(c.deadline, QUERYING)?
+        match rows_pull(mut c.rows, mut c.inbox, c.config.expose_server_messages)? {
+            .NeedBytes => fill(mut c, QUERYING)?
+            .Full => return .Some(rows_take(mut c.rows)?)
+            .End => {
+                let last: Option<arrow.RecordBatch> = if c.rows.filled > 0 { .Some(rows_take(mut c.rows)?) } else { .None }
+                end_result(mut c)?
+                return last
+            }
+        }
+    }
+    .None
+}
+
+priv fn end_result(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if !inbox_is_drained(c.inbox) { fail .Protocol("unexpected data after a result") }
+    close_statement(mut c)?
+    c.state = .Idle
+}
+
+/// How much of an unwanted result to read before asking the server to stop sending it.
+priv const SKIM_BYTES: u64 = 1_048_576
+priv const SKIM_MS: u64 = 50
+
+/// Gives up the rest of the current result, stopping it on the server, and leaves the same
+/// session (and snapshot) ready for another query. Answers whether a `Canceller` had cancelled it.
+/// Fails if the server had failed the result: a deadlock, say, has undone the whole transaction.
+pub fn Conn.finish(mut c: Conn) -> bool needs { mysql_adbc.Host } fails { Error } {
+    if !(c.state is .Streaming) { return false }
+    let done: Result<bool, Error> = try {
+        c.deadline = deadline_after(SKIM_MS)
+        let ended: Result<bool, Error> = try { skim(mut c, SKIM_BYTES)? }
+        let over: bool = match move ended { .Ok(b) => b, .Err(e) => if e is .Timeout(_) { false } else { fail e } }
+        if !over { stop_on_server(c.canceller(), .Query)? }
+        c.deadline = deadline_after(c.config.connect_timeout_ms)
+        if !over { let _ = skim(mut c, std.u64.MAX)? }
+        end_result(mut c)?
+        operation_over(mut c)
+    }
+    match move done {
+        .Ok(cancelled) => cancelled
+        .Err(e) => fail abandon(mut c, move e)
+    }
+}
+
+/// Reads the current result to its end and drops the rows, for a query run only for its effect.
+/// Fails wherever `next_batch` would.
+pub fn Conn.drain(mut c: Conn) needs { mysql_adbc.Host } fails { Error } {
+    while c.next_batch()? is .Some(_) {}
+}
+
+/// Gives up the current result, as `finish` does, for a query its caller has already asked for.
+/// Fails with `Error.Cancelled` if a cancel arrives meanwhile, since that one is meant for the new
+/// query. One from before was meant for the old.
+pub fn Conn.give_way(mut c: Conn) needs { mysql_adbc.Host } fails { Error } {
+    operation_forgive(c.operation)
+    if c.finish()? { fail .Cancelled }
+}
+
+/// Reads past rows until the result ends, by itself or by a `KILL QUERY`, or `budget` bytes have
+/// gone by. Answers whether it ended.
+priv fn skim(mut c: Conn, budget: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let seen: u64 = 0
+    while seen < budget {
+        let at: Payload = receive(mut c, QUERYING)?
+        let b: [u8] = inbox_view(c.inbox, at)
+        if b.len() == 0 { fail .Protocol("a row is empty") }
+        if b[0] != 0 {
+            try { check_end(b, c.config.expose_server_messages)? } catch { e => if !(e is .Cancelled) { fail e } }
+            return true
+        }
+        seen += b.len()
+    }
+    false
+}
+
+/// Ends the session. A query still running is stopped on the server first.
+pub fn Conn.close(move c: Conn) needs { mysql_adbc.Host } {
+    if c.state is .Streaming { stop_on_server(c.canceller(), .Session) ?? () }
+    if c.state is .Idle {
+        c.deadline = deadline_after(1000)
+        send_command(mut c, [COM_QUIT], "closing") ?? ()
+    }
+    let _ = operation_end(c.operation, deadline_after(c.config.connect_timeout_ms))
+    operation_close(c.operation)
+    let Conn { link, .. } = move c
+    link_close(move link)
+}
+
+/// Whether a result is still arriving.
+pub fn Conn.is_streaming(c: Conn) -> bool { c.state is .Streaming }
+
+/// Whether an earlier failure ended this connection's use.
+pub fn Conn.is_broken(c: Conn) -> bool { c.state is .Broken }
+
+/// The version the server announced, such as `8.4.10`.
+pub fn Conn.server_version(c: Conn) -> str { c.version.clone() }
+
+/// The server's number for this session.
+pub fn Conn.id(c: Conn) -> u32 { c.id }
+
+/// The socket under the connection. It stays the connection's own, to close with it.
+pub fn Conn.raw_fd(c: Conn) -> i32 { link_fd(c.link) }
+
+/// Stops a connection's running query from anywhere, including another thread. It holds the
+/// password, so treat it as one.
+pub struct Canceller {
+    priv config: Config
+    priv peer: Option<std.sys.SocketAddr>
+    priv id: u32
+    priv watch: u64
+    priv operation: u64
+}
+
+pub fn Conn.canceller(c: Conn) -> Canceller { Canceller { config: c.config.clone(), peer: c.link.peer, id: c.id, watch: c.link.watch, operation: c.operation } }
+
+/// Stops the query the session is running now, over a second connection to the same address. The
+/// query then fails with `Error.Cancelled`, unless it had already changed what it was going to.
+/// Fails with `Error.State` when nothing is running. A later query is never affected.
+pub fn Canceller.cancel(k: Canceller) needs { mysql_adbc.Host } fails { Error } { cancel_operation(k, .None)? }
+
+/// Like `cancel`, but only when the running query was given `tag` in its `QueryOptions`.
+pub fn Canceller.cancel_tagged(k: Canceller, tag: u64) needs { mysql_adbc.Host } fails { Error } { cancel_operation(k, .Some(tag))? }
+
+/// Ends on the server a session whose `Conn` no longer exists, as a trap in the middle of a call leaves it.
+/// Call it on the thread that trapped. Nothing can be cancelled through this session afterwards.
+pub fn Canceller.end_lost_session(k: Canceller) needs { mysql_adbc.Host } {
+    // The trap may have come while the record was out.
+    let _ = std.hot.try_box_put<Operation>(k.operation, Operation {})
+    close_watch(k.watch)
+    operation_close(k.operation)
+    stop_on_server(k, .Session) ?? ()
+}
+
+priv fn cancel_operation(k: Canceller, tag: Option<u64>) needs { mysql_adbc.Host } fails { Error } {
+    let number: u64 = operation_mark(k.operation, tag)?
+    let deadline: u64 = deadline_after(k.config.connect_timeout_ms)
+    let c: Conn = connect_by(k.config, k.peer, deadline)?
+    let killed: Result<(), Error> = try { kill_operation(mut c, k, number, deadline)? }
+    c.close()
+    killed?
+}
+
+/// Repeats the `KILL` until one is sure to have found the query, or the query is over.
+priv fn kill_operation(mut c: Conn, k: Canceller, number: u64, deadline: u64) needs { mysql_adbc.Host } fails { Error } {
+    let pause_us: u64 = 1000
+    while operation_aim(k.operation, number) is .Some(answered) {
+        let killed: Result<u64, Error> = try { run_simple(mut c, "KILL QUERY ${k.id}")? }
+        operation_landed(k.operation, killed is .Ok(_) | .Err(.Server(_)))
+        match move killed {
+            .Ok(_) => {}
+            // 1094: the session is already gone.
+            .Err(.Server(e)) => if e.code == 1094 { return } else { fail Error.Server(e.clone()) }
+            .Err(e) => { c.state = .Broken; fail e }
+        }
+        if answered { return }
+        let _ = time_left(deadline, "stopping the query on the server")?
+        std.time.sleep(std.time.nanos(pause_us * 1000))
+        pause_us = std.num.min<u64>(pause_us * 2, 50_000)
+    }
+}
+
+@derive(Copy)
+priv enum Stop { Query, Session }
+
+priv fn stop_on_server(k: Canceller, what: Stop) needs { mysql_adbc.Host } fails { Error } {
+    let c: Conn = connect_by(k.config, k.peer, deadline_after(k.config.connect_timeout_ms))?
+    let killed: Result<u64, Error> = try { run_simple(mut c, if what is .Query { "KILL QUERY ${k.id}" } else { "KILL ${k.id}" })? }
+    if killed is .Err(.Server(_)) | .Ok(_) {} else { c.state = .Broken }
+    c.close()
+    match move killed {
+        // 1094: the session is already gone.
+        .Err(.Server(e)) => if e.code != 1094 { fail Error.Server(e.clone()) }
+        .Err(e) => fail e.clone()
+        .Ok(_) => {}
+    }
+}

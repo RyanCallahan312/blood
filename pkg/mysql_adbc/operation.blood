@@ -1,0 +1,126 @@
+/// What a session is doing right now, shared by its `Conn` and every `Canceller`. It is what makes
+/// a cancel reach the query it was meant for, exactly that one, whenever it arrives.
+///
+/// MySQL ignores `KILL QUERY` for a session that is between commands, and answers `OK`. So a cancel
+/// marks the operation first, which `Conn` checks before each command and each batch, and then
+/// repeats the `KILL` until the server is known to be running the query, or the operation is over.
+/// An operation is not over until every `KILL` sent for it has been answered, so none can hit the
+/// next one.
+namespace mysql_adbc
+
+@derive(Copy)
+priv struct Operation {
+    /// Counts this session's operations.
+    priv number: u64 = 0
+    /// `QueryOptions.tag`.
+    priv tag: u64 = 0
+    priv running: bool = false
+    /// Whether the server has begun to answer the query, so one more `KILL` is sure to find it.
+    priv answered: bool = false
+    priv cancelled: bool = false
+    /// `KILL`s sent and not yet answered.
+    priv kills: u64 = 0
+    /// Whether a `KILL` was sent that no answer came for. It may still reach the server at any time.
+    priv loose: bool = false
+}
+
+/// Takes the record for a moment. `None` once the session is closed.
+priv fn operation_claim(at: u64) -> Option<Operation> needs { std.sys.Clock } {
+    loop {
+        match std.hot.try_box_claim<Operation>(at) {
+            .Claimed { value } => return .Some(value)
+            .Invalid => return .None
+            .Busy => std.time.sleep(std.time.nanos(20_000))
+        }
+    }
+}
+
+priv fn operation_begin(at: u64, tag: u64) needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return }
+    std.hot.box_put(at, Operation { number: o.number + 1, tag, running: true })
+}
+
+/// Whether the server is known to be running the query. An operation of several commands takes it
+/// back before each one, ahead of checking for a cancel, so that no gap between them can hide a `KILL`.
+priv fn operation_answered(at: u64, answered: bool) needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return }
+    o.answered = answered
+    std.hot.box_put(at, o)
+}
+
+/// Whether the running operation has been cancelled.
+priv fn operation_cancelled(at: u64) -> bool needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return false }
+    let cancelled: bool = o.running && o.cancelled
+    std.hot.box_put(at, o)
+    cancelled
+}
+
+/// Forgets a cancel made so far, so that `operation_end` answers for later ones alone.
+priv fn operation_forgive(at: u64) needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return }
+    o.cancelled = false
+    std.hot.box_put(at, o)
+}
+
+/// How an operation ended.
+@derive(Copy)
+priv struct Ending {
+    priv cancelled: bool
+    /// Whether a `KILL` for it may still arrive, and would hit the session's next query.
+    priv haunted: bool
+}
+
+/// Ends the operation, waiting until `deadline` for the answer to every `KILL` sent for it.
+priv fn operation_end(at: u64, deadline: u64) -> Ending needs { std.sys.Clock } {
+    let cancelled: bool = false
+    loop {
+        let .Some(o) = operation_claim(at) else { return Ending { cancelled, haunted: false } }
+        if o.running { cancelled = o.cancelled }
+        o.running = false
+        std.hot.box_put(at, o)
+        if o.kills == 0 { return Ending { cancelled, haunted: o.loose } }
+        if (try time_left(deadline, "")) is .Err(_) { return Ending { cancelled, haunted: true } }
+        std.time.sleep(std.time.nanos(100_000))
+    }
+}
+
+priv fn operation_close(at: u64) needs { std.sys.Clock } {
+    while true {
+        if std.hot.try_box_drop<Operation>(at) { return }
+        // Someone is looking at it. `None` means it is already gone.
+        let .Some(o) = operation_claim(at) else { return }
+        std.hot.box_put(at, o)
+    }
+}
+
+/// Marks the running operation cancelled and answers its number. With a `tag`, only an operation
+/// that carries it.
+priv fn operation_mark(at: u64, tag: Option<u64>) -> u64 needs { std.sys.Clock } fails { Error } {
+    let .Some(o) = operation_claim(at) else { fail .State("there is no query to cancel") }
+    let meant: bool = o.running && (match tag { .Some(t) => t == o.tag, .None => true })
+    if meant { o.cancelled = true }
+    let number: u64 = o.number
+    std.hot.box_put(at, o)
+    if !meant { fail .State("there is no query to cancel") }
+    number
+}
+
+/// Announces a `KILL` for operation `number`. Answers whether the server is known to be running
+/// it, or `None` when it is over and must not be killed.
+priv fn operation_aim(at: u64, number: u64) -> Option<bool> needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return .None }
+    let live: bool = o.running && o.number == number
+    let answered: bool = o.answered
+    if live { o.kills += 1 }
+    std.hot.box_put(at, o)
+    if live { .Some(answered) } else { .None }
+}
+
+/// Counts a `KILL` as done with, whether the server `answered` it or nobody can tell.
+priv fn operation_landed(at: u64, answered: bool) needs { std.sys.Clock } {
+    let .Some(o) = operation_claim(at) else { return }
+    o.kills -= 1
+    if !answered { o.loose = true }
+    std.hot.box_put(at, o)
+}

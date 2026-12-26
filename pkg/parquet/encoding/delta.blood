@@ -21,7 +21,6 @@ priv fn check_delta_blocks(
     delta_count: u64,
     miniblocks_per_block: u64,
     vals_per_mini: u64,
-    max_bw: u64,
 ) fails { Error } {
     let slen: u64 = src.len()
     let pos: u64 = start
@@ -35,7 +34,7 @@ priv fn check_delta_blocks(
         let m: u64 = 0
         while m < miniblocks_per_block && left > 0 {
             let bw: u64 = src[bw_off + m].to_u64()
-            if bw > max_bw {
+            if bw > 64 {
                 fail .InvalidBitWidth { width: bw }
             }
             let mini_bytes: u64 = (vals_per_mini / 8) * bw
@@ -49,9 +48,17 @@ priv fn check_delta_blocks(
     }
 }
 
+/// A sum of deltas at the width of its column.
+@inline(always)
+@overflow(wrap)
+priv fn wrap_delta(x: i64, is_i32: bool) -> i64 {
+    if is_i32 { x.to_i32().to_i64() } else { x }
+}
+
 /// Decode `DELTA_BINARY_PACKED` integers (Parquet V2) into `out_i64` (resized to `count`).
 ///
-/// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`.
+/// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`. The format limits
+/// `INT32` deltas to 32 bits, but DuckDB writes up to 64, which come to the same values modulo 2^32.
 /// Clears `out` before decoding and on failure.
 @overflow(wrap)
 priv fn decode_delta_binary_packed_i64(
@@ -88,8 +95,7 @@ priv fn decode_delta_binary_packed_i64(
     if total_count != expected_count {
         fail .InvalidDelta
     }
-    let max_bw: u64 = if is_i32 { 32 } else { 64 }
-    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini, max_bw)?
+    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini)?
     out.reserve(total_count)
     let cur_val: i64 = if is_i32 {
         zigzag_to_i64(first_zz).to_i32().to_i64()
@@ -176,12 +182,12 @@ priv fn decode_delta_binary_packed_i64(
             } else if bw == 64 {
                 let bp: u64 = pos
                 for _ in 0..take {
-                    cur_val = cur_val + min_delta + std.bytes.load_u64_le(src, bp).to_i64()
+                    cur_val = wrap_delta(cur_val + min_delta + std.bytes.load_u64_le(src, bp).to_i64(), is_i32)
                     bp += 8
                     out.push(cur_val)
                 }
             } else {
-                // `33 <= bw <= 63` (only reachable when `!is_i32` since `max_bw == 32` for `i32`).
+                // `33 <= bw <= 63`.
                 // Use unaligned 64-bit loads while at least 8 bytes remain in the miniblock; when
                 // `bo + bw > 64`, since `bo <= 7` and `bw <= 63` (`bo + bw <= 70`), the miniblock
                 // covers at least `bi + 9` bytes so `src[bi + 8]` is in bounds. Only the final
@@ -211,7 +217,7 @@ priv fn decode_delta_binary_packed_i64(
                         (acc >> bo) & mask
                     }
                     bit_pos += bw
-                    cur_val = cur_val + min_delta + delta.to_i64()
+                    cur_val = wrap_delta(cur_val + min_delta + delta.to_i64(), is_i32)
                     out.push(cur_val)
                 }
             }

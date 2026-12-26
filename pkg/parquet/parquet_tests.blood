@@ -2677,9 +2677,9 @@ test "DataPageV2 validation, chunk row-count mismatch, and decode rollback" {
     let d_bw = std.bytes.Bytes.new()
     d_bw.push_bytes(d_trunc.view_of())
     push_uvarint(mut d_bw, zigzag_i64(1))
-    d_bw.push_byte(33u8); d_bw.push_byte(0u8); d_bw.push_byte(0u8); d_bw.push_byte(0u8)
+    d_bw.push_byte(65u8); d_bw.push_byte(0u8); d_bw.push_byte(0u8); d_bw.push_byte(0u8)
     dout.push(777i64)
-    assert_err_eq(try { decode_delta_binary_packed_i64(d_bw.view_of(), 4u64, true, mut dout)?; .Ok(true) } catch { e => .Err(e) }, .InvalidBitWidth { width: 33u64 })
+    assert_err_eq(try { decode_delta_binary_packed_i64(d_bw.view_of(), 4u64, true, mut dout)?; .Ok(true) } catch { e => .Err(e) }, .InvalidBitWidth { width: 65u64 })
     assert dout.is_empty()
 
     let d_mini = std.bytes.Bytes.new()
@@ -3611,4 +3611,22 @@ test "decode_def_levels_rle rejects invalid or truncated large streams before gr
     push_uvarint(mut all_zero, n << 1u64); all_zero.push_byte(0u8)
     let (av3, nn3) = decode_def_levels_rle(all_zero.view_of(), n, mut def_bits)?
     assert !av3 && nn3 == 0u64 && !bitset_test(def_bits.view_of(), 0u64) && !bitset_test(def_bits.view_of(), n - 1u64)
+}
+
+test "INT32 deltas wider than 32 bits wrap, as DuckDB writes them" {
+    // Deltas of +4294967295 and -4294967295 take 34 bits. The format asks for 32-bit arithmetic, but the
+    // result is the same modulo 2^32.
+    for width in [34u8, 40, 64] {
+        let src = std.bytes.Bytes.new()
+        push_uvarint(mut src, 128); push_uvarint(mut src, 4); push_uvarint(mut src, 3)
+        push_uvarint(mut src, zigzag_i64(-2147483648))
+        push_uvarint(mut src, zigzag_i64(-4294967295))
+        src.push_byte(width); src.push_byte(0); src.push_byte(0); src.push_byte(0)
+        let at: u64 = src.len()
+        src.push_u64_le(8589934590)
+        while src.len() < at + width.to_u64() * 4 { src.push_byte(0) }
+        let out: Vec<i64> = []
+        decode_delta_binary_packed_i64(src.view_of(), 3, true, mut out)?
+        assert out == [-2147483648, 2147483647, -2147483648]
+    }
 }

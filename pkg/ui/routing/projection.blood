@@ -469,6 +469,8 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     if animate { ui.engine.start_tracks(decl, laid, prev, mut motion, t_ns) }
     else { motion.revive_returning(decl, prev) }
     shown.clear()
+    shown.viewport_w = laid.viewport_w
+    shown.viewport_h = laid.viewport_h
     shown.cell_medium = laid.is_cell_medium()
     let show_focus = focus_is_visible(decl, eph)
     shown.focus_visible = show_focus
@@ -1007,16 +1009,19 @@ priv fn is_clickable(decl: ui.engine.Decl, i: u64, k: ui.engine.Kind) -> bool {
 /// one as well, so Tab, direct activation and host targets see the same scene.
 /// Partly visible buttons remain usable. No extra pass without an overlay.
 @budget(max_heap_allocs: 0)
-priv fn remove_covered(mut hits: Vec<ui.engine.Hit>) {
+priv fn remove_covered(d: Decl, s: Shown, mut hits: Vec<ui.engine.Hit>, vp: ui.Rect) {
     // One scan per backdrop, not per button. Clip to zero first so blocker
     // indices are stable, then compact once in declaration order.
+    let span = FrameSpan {}
     for i in 0..hits.len() {
         let block = hits[i]
         if !block.blocks { continue }
         for j in 0..hits.len() {
             let h = hits[j]
-            if h.kind is ui.engine.Kind.Button && (!h.overlay || i > j) && clip_to(block.at, h.at) == h.at {
-                hits[j].at = ui.engine.empty_clip()
+            let covered = h.kind is .Button && (!h.overlay || i > j)
+                && backdrop_covers(d, s, h.node.to_u64(), block.at, h.at, vp, mut span)
+            if covered {
+                hits[j].at = empty_clip()
             }
         }
     }
@@ -1121,7 +1126,7 @@ pub fn project_frame(decl: ui.engine.Decl, shown: ui.engine.Shown, mode: Project
         if paint && quad { out.quads.push(ui.engine.Quad { at, clip, state: shown.state[i], alpha }) }
         if paint && run { out.runs.push(ui.engine.Run { at, clip, text_at: decl.text_at[i], text_len: decl.text_len[i], alpha }) }
     }
-    if has_backdrop { remove_covered(mut out.hits) }
+    if has_backdrop { remove_covered(decl, shown, mut out.hits, backdrop_viewport(shown)) }
 }
 
 /// Whether declared node `k` is a modal backdrop candidate: an overlay container that blocks input.
@@ -1153,13 +1158,80 @@ fn backdrop_area(s: Shown, i: u64, area: ui.Rect) -> ui.Rect {
     if vis.w > 0.0 && vis.h > 0.0 { vis } else { clip }
 }
 
+/// Committed window viewport rect when finite and positive, or `ui.Rect.zero()` (unclipped).
+priv fn backdrop_viewport(s: Shown) -> ui.Rect {
+    let w = s.viewport_w
+    let h = s.viewport_h
+    if std.f32.is_finite(w) && std.f32.is_finite(h) && w > 0.0 && h > 0.0 {
+        ui.Rect.new(0.0, 0.0, w, h)
+    } else {
+        ui.Rect.zero()
+    }
+}
+
+/// Cached `backdrop_frame` for a subtree `[from, until)` whose root `from` is the highest ancestor
+/// with an off-viewport `Shown.clip` (monotone under `commit`).
+@derive(Copy)
+priv struct FrameSpan {
+    priv from: u64 = 0
+    priv until: u64 = 0
+    priv frame: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+/// Nearest enclosing clip of node `i` that intersects `vp`, or `vp` when none does.
+/// Reuses `cache` across preorder walks so nested off-viewport subtrees take O(N) amortized steps.
+priv fn backdrop_frame(d: Decl, s: Shown, i: u64, vp: ui.Rect, mut cache: FrameSpan) -> ui.Rect {
+    if i >= cache.from && i < cache.until { return cache.frame }
+    let cur = i
+    let top = std.u64.MAX
+    let frame = vp
+    while cur < d.parent.len() && cur < s.clip.len() {
+        let clip = s.clip[cur]
+        if is_no_clip(clip) { break }
+        let vc = clip_to(vp, clip)
+        if vc.w > 0.0 && vc.h > 0.0 {
+            frame = vc
+            break
+        }
+        top = cur
+        let p = d.parent[cur]
+        if p == ui.NO_NODE || p.to_u64() >= cur { break }
+        cur = p.to_u64()
+    }
+    if top < d.end.len() {
+        cache = FrameSpan { from: top, until: d.end[top].to_u64(), frame }
+    }
+    frame
+}
+
+/// Whether modal backdrop `cover` covers `area` (node `i`) within the committed viewport `vp`.
+/// Edge-crossing controls are tested on their visible slice; controls wholly outside `vp` are
+/// covered when `cover` spans `area` directly or spans the nearest visible enclosing clip
+/// (else `vp`).
+priv fn backdrop_covers(
+    d: Decl, s: Shown, i: u64, cover: ui.Rect, area: ui.Rect, vp: ui.Rect, mut span: FrameSpan,
+) -> bool {
+    if is_no_clip(vp) { return clip_to(cover, area) == area }
+    let vis = clip_to(vp, area)
+    if vis.w > 0.0 && vis.h > 0.0 {
+        clip_to(cover, vis) == vis
+    } else if clip_to(cover, area) == area {
+        true
+    } else {
+        let frame = backdrop_frame(d, s, i, vp, mut span)
+        clip_to(cover, frame) == frame
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn button_covered(d: Decl, s: Shown, i: u64, at: ui.Rect) -> bool {
     if !d.has_overlay { return false }
+    let vp = backdrop_viewport(s)
+    let span = FrameSpan {}
     for k in 0..d.len() {
         if s.style[i].overlay && k <= i { continue }
         let .Some(cover) = modal_backdrop_cover(d, s, k) else { continue }
-        if clip_to(cover, at) == at { return true }
+        if backdrop_covers(d, s, i, cover, at, vp, mut span) { return true }
     }
     false
 }

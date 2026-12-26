@@ -450,6 +450,8 @@ priv fn unsupported_kind(op: u8) -> Option<std.sys.IoKind> needs { std.sys.Unix,
             let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
             std.sys.Net.close_quiet(move a)
             std.sys.Net.close_quiet(move b)
+        } else if op == 7 {
+            return unix_t_connect_kind("/tmp/b2-unsupported")
         } else if op == 6 {
             let fd: std.os.Fd = std.sys.Unix.listen_with_mode("/tmp/b2-unsupported", 1, 0o600u32)?
             std.sys.Net.close(move fd)?
@@ -473,8 +475,52 @@ priv fn unsupported_kind(op: u8) -> Option<std.sys.IoKind> needs { std.sys.Unix,
 test "std.sys.Unix.Live fails ENOSYS off Linux and macOS" {
     if std.os.target() is .Linux | .MacOs { return }
     provide { std.sys.Unix.Live, std.sys.Net.Live } {
-        for op in 0..7u8 {
+        for op in 0..8u8 {
             assert unsupported_kind(op) == .Some(std.sys.IoKind.Other { code: std.os.ENOSYS })
         }
     }
+}
+
+/// Nothing accepts here, so the backlog fills and stays full.
+@timeout(ms: 5000)
+test "std.sys.Unix.Live.connect_nonblocking answers at once, whatever state the listener is in" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
+        let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        assert unix_t_connect_kind(path) == .Some(.NotFound)
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 1)?
+        let client: std.os.Fd = try { std.sys.Unix.connect_nonblocking(path)? } catch {
+            e => { std.sys.Net.close_quiet(move listener); fail e }
+        }
+        // The socket itself doesn't block either.
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+        let empty: Option<std.sys.IoKind> = try { let _ = std.sys.Net.recv(client, mut rx)?; .None } catch { std.sys.IoError { kind, .. } => .Some(kind) }
+        assert empty == .Some(.WouldBlock)
+        let refused: Option<std.sys.IoKind> = .None
+        let held = Vec.new_linear<std.os.Fd>()
+        for _ in 0..8 {
+            if refused is .Some(_) { break }
+            let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect_nonblocking(path)
+            match move dialled {
+                .Ok(fd) => held.push_linear(move fd),
+                .Err(e) => { refused = .Some(e.kind) },
+            }
+        }
+        held.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        std.sys.Net.close_quiet(move client)
+        // Linux says to try again, and macOS refuses.
+        assert refused == .Some(if std.os.target() is .Linux { .WouldBlock } else { .Other { code: std.os.ECONNREFUSED } })
+        std.sys.Net.close_quiet(move listener)
+        assert unix_t_connect_kind(path) == .Some(.Other { code: std.os.ECONNREFUSED })
+    }
+}
+
+/// Why `connect_nonblocking` to `path` fails, or `None` when it doesn't.
+priv fn unix_t_connect_kind(path: str) -> Option<std.sys.IoKind> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        std.sys.Net.close_quiet(std.sys.Unix.connect_nonblocking(path)?)
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind) }
 }

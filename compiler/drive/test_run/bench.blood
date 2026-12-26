@@ -444,6 +444,44 @@ pub fn dispatch_bench_v2(inv: CliInvocation, identity: blood.emit.BinaryIdentity
     }
 }
 
+priv fn bench_resolve_baseline_in(root: str, raw: str) -> str {
+    let resolved = blood.runner.bench_resolve_baseline_path(raw)
+    if resolved == raw || root == "" || root == "." {
+        resolved
+    } else {
+        cli_join_rel_in(std.path.host_flavor(), root, resolved)
+    }
+}
+
+/// Resolve `path` (anchored at `cwd` when relative) to a canonical comparison key via
+/// [[k2_system_resolve]], preserving POSIX symlink-before-`..` and Win32
+/// lexical-`..`-before-reparse semantics and rejecting verbatim `/`/`.`/`..`, dangling links,
+/// and unverified `..` traversals.
+priv fn bench_canonical_dest(flavor: std.path.PathFlavor, cwd: str, path: str) -> Option<str> needs { std.os.Libc } {
+    if flavor is .Windows {
+        let anchored = k2_win_anchor_logical(cwd, path) ?? return .None
+        let resolved = k2_system_resolve(.Windows, anchored) ?? return .None
+        let ord = k2_win_strip_verbatim(resolved) ?? return .None
+        return .Some(qv2_path_key_in(.Windows, ord))
+    }
+    let anchored = if std.path.is_abs_in(flavor, path) {
+        path.clone()
+    } else {
+        if cwd == "" { return .None }
+        let phys_cwd = checkout_resolve(cwd) ?? return .None
+        std.path.join_in(flavor, phys_cwd, path)
+    }
+    let resolved = k2_system_resolve(flavor, anchored) ?? return .None
+    .Some(qv2_path_key_in(flavor, resolved))
+}
+
+priv fn bench_same_baseline_in(flavor: std.path.PathFlavor, cwd: str, save_path: str, compare_path: str) -> bool needs { std.os.Libc } {
+    match (bench_canonical_dest(flavor, cwd, save_path), bench_canonical_dest(flavor, cwd, compare_path)) {
+        (.Some(a), .Some(b)) => a == b
+        _ => false
+    }
+}
+
 fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt } {
     let fmt = inv.format
     let .Bench { req } = inv.cmd.clone() else {
@@ -452,8 +490,8 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
     // Every judge input is validated, and `--compare`'s counters switched on, before anything is
     // evaluated or the driver is generated: a driver built without `hw` reports no instruction
     // rows, and the comparison would then fail closed on a host that has them.
-    let save_path: Option<str> = match req.save { .Some(raw) => .Some(blood.runner.bench_resolve_baseline_path(raw)), .None => Option<str>.None }
-    let compare_path: Option<str> = match req.compare { .Some(raw) => .Some(blood.runner.bench_resolve_baseline_path(raw)), .None => Option<str>.None }
+    let save_path: Option<str> = match req.save { .Some(raw) => .Some(bench_resolve_baseline_in(root, raw)), .None => Option<str>.None }
+    let compare_path: Option<str> = match req.compare { .Some(raw) => .Some(bench_resolve_baseline_in(root, raw)), .None => Option<str>.None }
     let sums_map: Option<Map<str, u64>> = match req.sums {
         .Some(sp) => {
             let text = match bench_read_file_text(sp) {
@@ -467,7 +505,10 @@ fn exec_bench_v2(inv: CliInvocation, root: str, mut lib: QueryStd, identity: blo
         .None => Option<Map<str, u64>>.None
     }
     let same_save_compare: bool = match (save_path.clone(), compare_path.clone()) {
-        (.Some(sp), .Some(cp)) => sp == cp
+        (.Some(sp), .Some(cp)) => {
+            let cwd = (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok() ?? ""
+            bench_same_baseline_in(std.path.host_flavor(), cwd, sp, cp)
+        }
         _ => false
     }
     let prev_baseline: Option<blood.runner.BenchBaseline> = match compare_path {

@@ -102,3 +102,62 @@ pub fn Column.num_slots(c: Column) -> u64 {
 pub fn Column.null_count(c: Column) -> u64 {
     c.num_slots() - c.values.len()
 }
+
+/// Whether each slot holds a value and not a null. In a column that isn't repeated, slot `i` is row `i`.
+pub fn Column.validity(c: Column) -> Vec<bool> {
+    if c.max_def == 0 { return Vec.filled(c.values.len(), true) }
+    let top: u16 = c.max_def.to_u16()
+    [level == top for level in c.def_levels]
+}
+
+/// Values with an entry for every slot, so that they line up with `validity`. A null's entry is zero,
+/// `false`, or empty for a byte string.
+pub fn Column.padded_values(c: Column) -> Values {
+    if c.null_count() == 0 { return c.values.clone() }
+    let top: u16 = c.max_def.to_u16()
+    let v = c.values
+    let out = Values { phys_type: v.phys_type, width: v.width }
+    match v.phys_type {
+        .Boolean => pad(v.bools, c.def_levels, top, false, mut out.bools),
+        .Int32 => pad(v.i32s, c.def_levels, top, 0, mut out.i32s),
+        .Int64 => pad(v.i64s, c.def_levels, top, 0, mut out.i64s),
+        .Float => pad(v.f32s, c.def_levels, top, 0.0f32, mut out.f32s),
+        .Double => pad(v.f64s, c.def_levels, top, 0.0, mut out.f64s),
+        .ByteArray => {
+            // An empty string ends where the one before it does.
+            out.bytes = v.bytes.clone()
+            out.offsets.reserve(c.num_slots() + 1)
+            out.offsets.push(v.offsets[0])
+            let k: u64 = 0
+            for level in c.def_levels {
+                if level == top { k += 1 }
+                out.offsets.push(v.offsets[k])
+            }
+        },
+        .Int96 | .FixedLenByteArray => {
+            out.bytes.resize_u8(c.num_slots() * v.width, 0)
+            out.fixed_count = c.num_slots()
+            let k: u64 = 0
+            for i in 0..c.num_slots() {
+                if c.def_levels[i] != top { continue }
+                out.bytes.copy_from_slice(i * v.width, v.bytes, k * v.width, v.width)
+                k += 1
+            }
+        },
+    }
+    out
+}
+
+/// Append a value for each level at `top`, and `empty` for every other level.
+priv fn pad<T: std.Copy>(values: [T], levels: [u16], top: u16, empty: T, mut out: Vec<T>) {
+    out.reserve(levels.len())
+    let k: u64 = 0
+    for level in levels {
+        if level == top {
+            out.push(values[k].clone())
+            k += 1
+        } else {
+            out.push(empty.clone())
+        }
+    }
+}

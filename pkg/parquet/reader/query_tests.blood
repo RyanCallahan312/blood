@@ -1,0 +1,122 @@
+namespace parquet
+
+/// Order of two values for a predicate, or `.None` when one is NaN.
+priv fn order_of(v: Values, a: u64, b: u64) -> Option<i32> {
+    match v.phys_type {
+        .Boolean => .Some((if v.bools[a] { 1 } else { 0 }) - (if v.bools[b] { 1 } else { 0 })),
+        .Int32 => .Some(if v.i32s[a] < v.i32s[b] { -1 } else if v.i32s[a] > v.i32s[b] { 1 } else { 0 }),
+        .Int64 => .Some(if v.i64s[a] < v.i64s[b] { -1 } else if v.i64s[a] > v.i64s[b] { 1 } else { 0 }),
+        .Double => if std.f64.is_nan(v.f64s[a]) || std.f64.is_nan(v.f64s[b]) { .None } else {
+            .Some(if v.f64s[a] < v.f64s[b] { -1 } else if v.f64s[a] > v.f64s[b] { 1 } else { 0 })
+        },
+        _ => .Some(cmp_byte_slices(v.bytes_at(a), v.bytes_at(b))),
+    }
+}
+
+priv fn literal(v: Values, i: u64) -> PredValue {
+    match v.phys_type {
+        .Boolean => .Bool { v: v.bools[i] },
+        .Int32 => .Int { v: v.i32s[i].to_i64() },
+        .Int64 => .Int { v: v.i64s[i] },
+        .Double => .Float { v: v.f64s[i] },
+        _ => .Bytes { v: std.slice.to_vec(v.bytes_at(i)) },
+    }
+}
+
+priv fn check_queries(file: [u8], values: Values, nulls: u64) fails { Error } {
+    let meta = read_metadata_slice(file)?
+    let c = find_column(meta, "c")?
+    let st = stats_column_slice(file, meta, c)?
+    assert st.count == values.len() && st.nulls == nulls
+    let low: u64 = std.u64.MAX
+    let high: u64 = std.u64.MAX
+    for i in 0..values.len() {
+        if order_of(values, i, i) is .None { continue }
+        if low == std.u64.MAX { low = i; high = i }
+        if order_of(values, i, low) is .Some(x) { if x < 0 { low = i } }
+        if order_of(values, i, high) is .Some(x) { if x > 0 { high = i } }
+    }
+    match values.phys_type {
+        .Boolean => { assert st.has_bool && !st.has_int && st.min_bool == values.bools[low] && st.max_bool == values.bools[high] },
+        .Int32 => { assert st.min_int == values.i32s[low].to_i64() && st.max_int == values.i32s[high].to_i64() },
+        .Int64 => { assert st.min_int == values.i64s[low] && st.max_int == values.i64s[high] },
+        .Double => { assert st.min_float == values.f64s[low] && st.max_float == values.f64s[high] },
+        _ => { assert std.bytes.eq(st.min_bytes, values.bytes_at(low)) && std.bytes.eq(st.max_bytes, values.bytes_at(high)) },
+    }
+    for op in [CmpOp.Eq, .Ne, .Lt, .Ge] {
+        let want: u64 = 0
+        for i in 0..values.len() {
+            let x: i32 = order_of(values, i, 9) ?? 2
+            // NaN differs from everything and compares to nothing.
+            let hit: bool = if x == 2 { op == .Ne } else { eval_cmp_i64(x.to_i64(), op, 0) }
+            if hit { want += 1 }
+        }
+        let preds: Vec<Predicate> = [Predicate { col_index: c, op, value: literal(values, 9) }]
+        let got = filter_sum_slice(file, meta, preds, if values.phys_type == .Int64 { [c] } else { [] })?
+        assert got.count == want
+    }
+}
+
+test "the query functions agree with the values in every encoding and codec" {
+    for pt in [PhysicalType.Boolean, .Int32, .Int64, .Double, .ByteArray] {
+        let values = sample_values(pt, 0, 300)
+        let c = Column { values: values.clone(), max_def: 1 }
+        for i in 0..300u64 {
+            c.def_levels.push(1)
+            if i % 4 == 0 { c.def_levels.push(0) }
+        }
+        c.num_rows = c.def_levels.len()
+        let columns: Vec<Column> = [move c]
+        for e in ENCODINGS {
+            if !e.supports(pt) { continue }
+            for codec in CODECS {
+                for version in [PageVersion.V1, .V2] {
+                    let options = WriteOptions { page_version: version, max_page_rows: 90, column: ColumnOptions { codec, encoding: .Some(e) } }
+                    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Optional, pt)], move options)?
+                    w.write_batch(columns)?
+                    let (file, _) = FileWriter.finish(move w)?
+                    check_queries(file, values, 75)?
+                }
+            }
+        }
+    }
+}
+
+priv fn numbers_of(xs: [i64]) -> Values {
+    let v = Values.new(.Int64, 0)
+    for x in xs { v.i64s.push(x) }
+    v
+}
+
+test "the flat columns of a nested file can be queried" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("pkg/parquet/testdata/nested_structs.rust.parquet")?
+        let meta = read_metadata_slice(file)?
+        assert (try find_column(meta, "nothing")) is .Err(.ColumnNotFound(_))
+    }
+    let schema: Vec<SchemaElement> = [
+        SchemaElement.group("schema", .Required, 3),
+        SchemaElement.column("id", .Required, .Int64),
+        SchemaElement.group("point", .Optional, 1),
+        SchemaElement.column("id", .Required, .Int64),
+        SchemaElement.column("deck", .Repeated, .Int64),
+    ]
+    let w = FileWriter.new(move schema, WriteOptions {})?
+    w.write_batch([
+        Column { values: numbers_of([1, 2, 3]), num_rows: 3 },
+        Column { values: numbers_of([10, 30]), max_def: 1, def_levels: [1, 0, 1], num_rows: 3 },
+        Column { values: numbers_of([5, 6]), max_def: 1, max_rep: 1, def_levels: [1, 1, 0, 0], rep_levels: [0, 1, 0, 0], num_rows: 3 },
+    ])?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata_slice(file)?
+    let id = find_column(meta, "id")?
+    let inner = find_column(meta, "point.id")?
+    assert id == 0 && inner == 1
+    assert sum_column_slice(file, meta, id)?.sum.lo == 6
+    // A null struct makes its required field null.
+    let s = sum_column_slice(file, meta, inner)?
+    assert s.sum.lo == 40 && s.count == 2 && s.nulls == 1
+    let preds: Vec<Predicate> = [Predicate { col_index: inner, op: .Gt, value: .Int { v: 10 } }]
+    assert filter_sum_slice(file, meta, preds, [id])?.sums[0].lo == 3
+    assert (try stats_column_slice(file, meta, 2)) is .Err(.UnsupportedSchema(_))
+}

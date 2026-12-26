@@ -54,9 +54,11 @@ priv fn check_predicate_type(pt: PhysicalType, value: PredValue) fails { Error }
     } else if pt == .Int32 {
         if !(value is .Int { .. }) { fail .InvalidQuery { msg: "INT32 predicate requires integer literal" } }
     } else if pt == .Double {
-        if value is .Bytes { .. } { fail .InvalidQuery { msg: "DOUBLE predicate requires numeric literal" } }
+        if !(value is .Int { .. } | .Float { .. }) { fail .InvalidQuery { msg: "DOUBLE predicate requires numeric literal" } }
     } else if pt == .ByteArray {
         if !(value is .Bytes { .. }) { fail .InvalidQuery { msg: "BYTE_ARRAY predicate requires string literal" } }
+    } else if pt == .Boolean {
+        if !(value is .Bool { .. }) { fail .InvalidQuery { msg: "BOOLEAN predicate requires a boolean literal" } }
     } else {
         fail .UnsupportedType { code: physical_type_code(pt) }
     }
@@ -66,12 +68,17 @@ priv fn check_predicate_type(pt: PhysicalType, value: PredValue) fails { Error }
 priv fn apply_predicate_chunk(
     chunk: [u8],
     codec: CompressionCodec,
-    pt: PhysicalType,
+    stored: PhysicalType,
     is_optional: bool,
     rg_rows: u64,
     pred: Predicate,
     mut sc: QueryScratch,
 ) fails { Error } {
+    if stored == .Boolean && pred.value is .Bool { v } {
+        let as_int = Predicate { col_index: pred.col_index, op: pred.op, value: .Int { v: if v { 1 } else { 0 } } }
+        return apply_predicate_chunk(chunk, codec, stored, is_optional, rg_rows, as_int, mut sc)?
+    }
+    let pt = scan_type(stored)
     check_predicate_type(pt, pred.value)?
     let pos: u64 = 0
     let row_pos: u64 = 0
@@ -90,7 +97,7 @@ priv fn apply_predicate_chunk(
         let body: [u8] = chunk[body_off..body_off + comp_len]
         pos = body_off + comp_len
         if hdr.page_type == .DictionaryPage {
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, stored, mut sc)?
             has_dict = true
             dict_eq_code = .None
             dict_eq_ready = false
@@ -157,6 +164,8 @@ priv fn apply_predicate_chunk(
                             }
                         }
                     },
+                    // Booleans have been turned into integers by now.
+                    .Bool { .. } => {},
                 }
                 if match_count == 0 {
                     dict_eq_impossible = true
@@ -178,7 +187,7 @@ priv fn apply_predicate_chunk(
             row_pos += page_nv
             continue
         }
-        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        let pp = prepare_scan_page(hdr, body, codec, stored, is_optional, mut sc)?
         if pp.non_null == 0 {
             let sel_s: [u64] = sc.sel_bits.view_of_mut()
             bitset_clear_range(mut sel_s, row_pos, page_nv)
@@ -345,6 +354,7 @@ priv fn eval_dict_pred(
             let s1: u64 = dict_str_off[code + 1]
             eval_cmp_bytes(dict_str_data[s0..s1], pred.op, v)
         },
+        .Bool { .. } => false,
     }
 }
 

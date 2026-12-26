@@ -175,6 +175,20 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
             }
             true
         },
+        .Bool { v } => {
+            if pt != .Boolean || st.min_value.len() != 1 || st.max_value.len() != 1 { return true }
+            let mn: i64 = if st.min_value[0] != 0 { 1 } else { 0 }
+            let mx: i64 = if st.max_value[0] != 0 { 1 } else { 0 }
+            let x: i64 = if v { 1 } else { 0 }
+            match pred.op {
+                .Eq => x >= mn && x <= mx,
+                .Ne => !(mn == mx && mn == x),
+                .Lt => mn < x,
+                .Le => mn <= x,
+                .Gt => mx > x,
+                .Ge => mx >= x,
+            }
+        },
         .Bytes { v } => {
             if pt == .ByteArray && !leaf.is_non_lex_bytes {
                 let c_min: i32 = cmp_byte_slices(v, st.min_value)
@@ -193,9 +207,15 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
     }
 }
 
+/// Fail unless the query functions can scan a column: it has to exist and have at most one value or null in
+/// each row.
 priv fn check_col_index(meta: FileMetaData, col_idx: u64) fails { Error } {
     if col_idx >= meta.leaves.len() {
         fail .InvalidQuery { msg: "column index out of range" }
+    }
+    let leaf = meta.leaves[col_idx]
+    if leaf.max_rep > 0 || leaf.max_def > 1 {
+        fail .UnsupportedSchema { msg: "${leaf.dotted_path()} is nested, so read it with read_column or read_table" }
     }
 }
 
@@ -319,12 +339,13 @@ priv fn flush_dict_stats(pt: PhysicalType, sc: QueryScratch, seen: [u64], mut st
 priv fn stats_column_chunk(
     chunk: [u8],
     codec: CompressionCodec,
-    pt: PhysicalType,
+    stored: PhysicalType,
     is_optional: bool,
     total_vals: u64,
     mut sc: QueryScratch,
     mut st: ColStatsResult,
 ) fails { Error } {
+    let pt = scan_type(stored)
     let pos: u64 = 0
     let seen: u64 = 0
     let has_dict: bool = false
@@ -342,7 +363,7 @@ priv fn stats_column_chunk(
                 flush_dict_stats(pt, sc, dict_seen.view_of(), mut st)
                 dict_seen_dirty = false
             }
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, stored, mut sc)?
             has_dict = true
             dict_seen_ready = false
             continue
@@ -352,7 +373,7 @@ priv fn stats_column_chunk(
         }
         let page_nv: u64 = data_page_num_values(hdr)?
         if page_nv > total_vals - seen { fail .InvalidPage }
-        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        let pp = prepare_scan_page(hdr, body, codec, stored, is_optional, mut sc)?
         st.count += pp.non_null
         st.nulls += pp.num_values - pp.non_null
         seen += pp.num_values

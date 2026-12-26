@@ -119,7 +119,7 @@ priv fn sum_column_chunk(
         if page_nv > total_vals - seen {
             fail .InvalidPage
         }
-        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        let pp = prepare_scan_page(hdr, body, codec, pt, is_optional, mut sc)?
         res.count += pp.non_null
         res.nulls += pp.num_values - pp.non_null
         seen += pp.num_values
@@ -202,7 +202,7 @@ priv fn sum_selected_chunk(
             row_pos += page_nv
             continue
         }
-        let pp = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        let pp = prepare_scan_page(hdr, body, codec, pt, is_optional, mut sc)?
         if pp.non_null == 0 {
             row_pos += page_nv
             continue

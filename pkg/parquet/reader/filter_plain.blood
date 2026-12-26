@@ -333,7 +333,7 @@ priv fn apply_pred_plain(
         let (is_int, target_f, target_i): (bool, f64, i64) = match pred.value {
             .Float { v } => (false, v, 0),
             .Int { v } => (true, 0.0, v),
-            .Bytes { .. } => fail .InvalidQuery { msg: "DOUBLE predicate requires numeric literal" },
+            .Bytes { .. } | .Bool { .. } => fail .InvalidQuery { msg: "DOUBLE predicate requires numeric literal" },
         }
         let pw_cnt: u64 = bitset_words(pp.num_values)
         if pp.all_valid {

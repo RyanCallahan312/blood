@@ -22,7 +22,7 @@ priv fn file_aad(alg: EncryptionAlgorithm, keys: DecryptionKeys) -> Vec<u8> fail
 /// the magic was `PARE`.
 priv fn decode_footer(footer: [u8], sealed: bool, keys: Option<DecryptionKeys>) -> FileMetaData fails { Error } {
     if !sealed {
-        let meta = decode_file_metadata(footer, false)?
+        let meta = decode_file_metadata(footer)?
         let .Some(k) = keys else { return meta }
         let .Some(alg) = meta.encryption_algorithm else { return meta }
         let aad = file_aad(alg, k)?
@@ -47,7 +47,7 @@ priv fn decode_footer(footer: [u8], sealed: bool, keys: Option<DecryptionKeys>) 
     let ctr: bool = fc.algorithm.ctr_pages
     let plain: Vec<u8> = []
     let _ = open_module(new_cipher(opener, aad, ctr, 0, 0)?, MODULE_FOOTER, 0, footer[used..footer.len], mut plain)?
-    let meta = decode_file_metadata(plain, false)?
+    let meta = decode_file_metadata(plain)?
     meta.decryptor = .Some(FileDecryptor { ctr_pages: ctr, aad: move aad, keys: k.clone(), footer_key: .Some(opener.clone()) })
     open_column_metadata(mut meta)?
     meta

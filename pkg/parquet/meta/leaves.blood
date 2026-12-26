@@ -4,27 +4,6 @@ namespace parquet
 /// Deepest group nesting accepted in a schema.
 pub const MAX_SCHEMA_DEPTH: u64 = 256
 
-/// Refuse a schema the query functions can't scan: one with groups or repeated columns.
-priv fn require_flat_schema(schema: Vec<SchemaElement>) fails { Error } {
-    if schema.is_empty() {
-        fail .UnsupportedSchema { msg: "empty schema" }
-    }
-    let .Some(root_children) = schema[0].num_children else {
-        fail .UnsupportedSchema { msg: "root schema element missing num_children" }
-    }
-    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
-        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
-    }
-    for i in 1..schema.len() {
-        if schema[i].phys_type is .None {
-            fail .UnsupportedSchema { msg: "nested group column is not supported" }
-        }
-        if schema[i].repetition is .Some(.Repeated) {
-            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
-        }
-    }
-}
-
 /// Annotation that applies to a schema element: `logicalType` first, then `ConvertedType`.
 pub fn SchemaElement.annotation(e: SchemaElement) -> Option<LogicalType> {
     if e.logical_type is .Some(lt) {

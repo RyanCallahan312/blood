@@ -64,7 +64,7 @@ priv fn scan_unsigned_chunk(
             base += n
             continue
         }
-        let page = prepare_data_page(hdr, body, codec, leaf.repetition == .Optional, mut sc)?
+        let page = prepare_scan_page(hdr, body, codec, pt, leaf.max_def > 0, mut sc)?
         let raw: [u8] = if page.in_page_buf { sc.page_buf.view_of() } else { body }
         let pay = raw[page.val_start..page.val_start + page.val_len]
         let dict = page.encoding == .PlainDictionary || page.encoding == .RleDictionary

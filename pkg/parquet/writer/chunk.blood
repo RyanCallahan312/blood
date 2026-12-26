@@ -166,7 +166,14 @@ priv fn boundary_order(ix: ColumnIndex, order: SortOrder) -> BoundaryOrder {
 }
 
 /// Write a whole column chunk.
-priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scratch: CompressScratch) -> ChunkOutput fails { Error } {
+priv fn write_chunk(
+    c: Column,
+    leaf: LeafColumn,
+    options: WriteOptions,
+    cipher: Option<ModuleCipher>,
+    mut nonces: Nonces,
+    mut scratch: CompressScratch,
+) -> ChunkOutput fails { Error } {
     let column = options.for_column(leaf.dotted_path())
     let order = SortOrder.of(leaf.phys_type, leaf.logical_type)
     let asks_dictionary: bool = column.encoding is .Some(.RleDictionary) | .Some(.PlainDictionary)
@@ -277,6 +284,8 @@ priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scra
                 is_compressed,
             })
         }
+        let ordinal: u64 = offsets.page_locations.len()
+        if cipher is .Some(k) { packed = sealed_part(k, mut nonces, MODULE_DATA_PAGE, ordinal, packed)? }
         hdr.compressed_page_size = page_size_i32(packed.len())?
         if options.page_crc { hdr.crc = .Some(std.hash.crc32(packed).to_i32()) }
         let page_stats: Option<Statistics> = if options.page_statistics && column.statistics {
@@ -285,7 +294,13 @@ priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scra
             .None
         }
         let start: u64 = data.len()
-        write_page_header(mut data, hdr, page_stats)
+        if cipher is .Some(k) {
+            let plain: Vec<u8> = []
+            write_page_header(mut plain, hdr, page_stats)
+            seal_module(k, mut nonces, MODULE_DATA_HEADER, ordinal, plain, mut data)?
+        } else {
+            write_page_header(mut data, hdr, page_stats)
+        }
         uncompressed += data.len() - start + raw_size
         data.push_bytes(packed)
         offsets.page_locations.push(PageLocation {
@@ -322,6 +337,7 @@ priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scra
         packed.clear()
         write_dictionary(dictionary, mut values)
         compress_page(column.codec, values, mut scratch, mut packed)?
+        if cipher is .Some(k) { packed = sealed_part(k, mut nonces, MODULE_DICTIONARY_PAGE, 0, packed)? }
         let hdr = PageHeader {
             page_type: .DictionaryPage, uncompressed_page_size: page_size_i32(values.len())?,
             compressed_page_size: page_size_i32(packed.len())?,
@@ -329,7 +345,9 @@ priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scra
             data_v1: .None, data_v2: .None,
             dictionary: .Some(DictionaryPageHeader { num_values: page_size_i32(dictionary.keys.len())?, encoding: .Plain, is_sorted: false }),
         }
-        write_page_header(mut bytes, hdr, .None)
+        let plain: Vec<u8> = []
+        write_page_header(mut plain, hdr, .None)
+        push_part(cipher, mut nonces, MODULE_DICTIONARY_HEADER, plain, mut bytes)?
         uncompressed += bytes.len() + values.len()
         bytes.push_bytes(packed)
         encodings.push(.RleDictionary)
@@ -379,6 +397,13 @@ priv fn write_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, mut scra
         column_index: if indexable && !index.null_pages.is_empty() { .Some(move index) } else { .None },
         offset_index: move offsets,
     }
+}
+
+/// A page body as an encrypted module.
+priv fn sealed_part(k: ModuleCipher, mut nonces: Nonces, module: u8, page: u64, plain: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    seal_module(k, mut nonces, module, page, plain, mut out)?
+    out
 }
 
 /// PLAIN size of a range of values.

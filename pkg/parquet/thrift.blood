@@ -77,7 +77,7 @@ pub enum Error {
     /// The caller passed data that can't be written with this schema or these options.
     InvalidArgument { msg: str },
     UnsupportedEncryption,
-    /// The file or column is encrypted and no key was given for it.
+    /// The column is encrypted and no key was given for it. `column` is empty for the footer.
     MissingKey { column: str },
     /// Decryption failed: the key or AAD is wrong, or the bytes were altered.
     AuthenticationFailed,

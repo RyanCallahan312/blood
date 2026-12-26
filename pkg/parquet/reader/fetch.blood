@@ -13,26 +13,82 @@ priv struct Window {
 /// Bytes requested at once when reading a column from its start.
 priv const READ_AHEAD: u64 = 1048576
 
-/// Read and parse the footer.
+/// Read and parse the footer. Fails with `MissingKey` when the footer is encrypted.
 pub fn fetch_metadata(
     file_len: u64,
     limits: Limits,
     fetch: |u64, u64| -> Vec<u8> fails E,
 ) -> FileMetaData fails { Error, E } {
+    let (footer, sealed) = fetch_footer(file_len, limits, fetch)?
+    decode_footer(footer, sealed, .None)?
+}
+
+/// Read the footer of a file that may be encrypted. The result keeps the keys for reading its columns.
+/// A column whose key is missing only fails once it's read.
+pub fn fetch_encrypted_metadata(
+    file_len: u64,
+    keys: DecryptionKeys,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> FileMetaData fails { Error, E } {
+    let (footer, sealed) = fetch_footer(file_len, limits, fetch)?
+    decode_footer(footer, sealed, .Some(keys.clone()))?
+}
+
+/// Header of an encrypted footer, or `.None` when the footer is plaintext. Its `key_metadata` can tell
+/// which key to pass to `fetch_encrypted_metadata`.
+pub fn fetch_file_crypto(
+    file_len: u64,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> Option<FileCryptoMetaData> fails { Error, E } {
+    let (footer, sealed) = fetch_footer(file_len, limits, fetch)?
+    if !sealed { return .None }
+    let (fc, _) = decode_file_crypto(footer)?
+    .Some(move fc)
+}
+
+/// Whether `bytes[at..]` starts with the magic of a file with an encrypted footer.
+priv fn has_encrypted_magic(bytes: [u8], at: u64) -> bool {
+    bytes.len >= at + 4 && bytes[at] == 'P' && bytes[at + 1] == 'A' && bytes[at + 2] == 'R' && bytes[at + 3] == 'E'
+}
+
+/// Bytes of the footer without its length and magic, and whether it's encrypted.
+priv fn fetch_footer(
+    file_len: u64,
+    limits: Limits,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> (Vec<u8>, bool) fails { Error, E } {
     if file_len < 12 { fail Error.Truncated }
     let magic = fetch(0, 4)?
-    if magic.len() != 4 || !has_parquet_magic(magic, 0) { fail Error.InvalidMagic }
+    if magic.len() != 4 { fail Error.Truncated }
+    let sealed: bool = has_encrypted_magic(magic, 0)
+    if !sealed && !has_parquet_magic(magic, 0) { fail Error.InvalidMagic }
     let tail_len: u64 = std.num.min(file_len, 65536)
     let tail = fetch(file_len - tail_len, tail_len)?
     if tail.len() != tail_len { fail Error.Truncated }
-    if !has_parquet_magic(tail, tail_len - 4) { fail Error.InvalidMagic }
+    if sealed != has_encrypted_magic(tail, tail_len - 4) || (!sealed && !has_parquet_magic(tail, tail_len - 4)) {
+        fail Error.InvalidMagic
+    }
     let len: u64 = std.bytes.load_u32_le(tail, tail_len - 8).to_u64()
     if len == 0 || len > file_len - 12 { fail Error.InvalidFooterLength }
     if len > limits.max_footer_bytes { fail Error.SizeLimit }
-    if len <= tail_len - 8 { return decode_file_metadata(tail.view_of()[tail_len - 8 - len..tail_len - 8], false)? }
+    if len <= tail_len - 8 {
+        let part: Vec<u8> = []
+        part.push_bytes(tail.view_of()[tail_len - 8 - len..tail_len - 8])
+        return (move part, sealed)
+    }
     let footer = fetch(file_len - 8 - len, len)?
     if footer.len() != len { fail Error.Truncated }
-    decode_file_metadata(footer, false)?
+    (move footer, sealed)
+}
+
+/// Decrypt an index or bloom filter part when its column is encrypted.
+priv fn open_part(cipher: Option<ModuleCipher>, module: u8, move bytes: Vec<u8>) -> Vec<u8> fails { Error } {
+    let .Some(c) = cipher else { return bytes }
+    let plain: Vec<u8> = []
+    let _ = open_module(c, module, 0, bytes, mut plain)?
+    plain
 }
 
 /// Advance a column by one page, fetching bytes as needed. Returns false at the end.
@@ -101,7 +157,8 @@ pub fn fetch_column_index(
 ) -> Option<ColumnIndex> fails { Error, E } {
     let c = chunk_of(meta, row_group, column)?
     let .Some(span) = optional_span(c[0].column_index_offset, c[0].column_index_length, file_len)? else { return .None }
-    .Some(ColumnIndex.parse(fetch(span.0, span.1)?)?)
+    let cipher = chunk_cipher(meta, row_group, column)?
+    .Some(ColumnIndex.parse(open_part(cipher, MODULE_COLUMN_INDEX, fetch(span.0, span.1)?)?)?)
 }
 
 /// Read a column chunk's page positions, if the file has them.
@@ -114,7 +171,8 @@ pub fn fetch_offset_index(
 ) -> Option<OffsetIndex> fails { Error, E } {
     let c = chunk_of(meta, row_group, column)?
     let .Some(span) = optional_span(c[0].offset_index_offset, c[0].offset_index_length, file_len)? else { return .None }
-    .Some(OffsetIndex.parse(fetch(span.0, span.1)?)?)
+    let cipher = chunk_cipher(meta, row_group, column)?
+    .Some(OffsetIndex.parse(open_part(cipher, MODULE_OFFSET_INDEX, fetch(span.0, span.1)?)?)?)
 }
 
 /// Read a column chunk's bloom filter, if the file has one.
@@ -131,6 +189,21 @@ pub fn fetch_bloom_filter(
     let .Some(offset) = m.bloom_filter_offset else { return .None }
     if offset < 0 || offset.to_u64() >= file_len { fail Error.InvalidIndex }
     let at: u64 = offset.to_u64()
+    if chunk_cipher(meta, row_group, column)? is .Some(cipher) {
+        // The header and the bitset are separate modules, and the file may leave out their total length.
+        let first = fetch(at, std.num.min(256, file_len - at))?
+        let bits_at: u64 = at + module_length(first)?
+        let header: Vec<u8> = []
+        let _ = open_module(cipher, MODULE_BLOOM_HEADER, 0, first, mut header)?
+        let (size, used) = read_bloom_header(header)?
+        // Some writers pad the header module.
+        header.truncate(used)
+        if size > limits.max_bloom_bytes { fail Error.SizeLimit }
+        let sealed_size: u64 = size + if uses_ctr(cipher, MODULE_BLOOM_BITS) { 16 } else { MODULE_OVERHEAD }
+        if bits_at > file_len || sealed_size > file_len - bits_at { fail Error.Truncated }
+        let _ = open_module(cipher, MODULE_BLOOM_BITS, 0, fetch(bits_at, sealed_size)?, mut header)?
+        return .Some(BloomFilter.parse(header, limits)?)
+    }
     if optional_span(.Some(offset), m.bloom_filter_length, file_len)? is .Some(span) {
         if span.1 > limits.max_bloom_bytes + 64 { fail Error.SizeLimit }
         return .Some(BloomFilter.parse(fetch(at, span.1)?, limits)?)

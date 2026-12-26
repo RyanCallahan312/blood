@@ -17,6 +17,8 @@ pub struct FileWriter {
     /// Rows waiting for `write_batch` to fill a row group.
     priv buffered: Vec<Column> = [],
     priv scratch: CompressScratch,
+    priv encryptor: Option<FileEncryptor> = .None,
+    priv nonces: Nonces,
 }
 
 /// Start a file. `schema` lists elements depth first, beginning with the root group.
@@ -62,7 +64,18 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
         created_by: .Some(options.created_by.clone()),
         column_orders: move orders,
     }
-    FileWriter { options: move options, meta: move meta, out: std.bytes.of_str("PAR1"), scratch: new_compress_scratch() }
+    let encryptor: Option<FileEncryptor> = .None
+    let seed = Key { bytes: [] }
+    let magic: str = "PAR1"
+    if options.encryption is .Some(e) {
+        encryptor = .Some(new_encryptor(e, meta.leaves)?)
+        seed = e.seed.clone()
+        if !e.plaintext_footer { magic = "PARE" }
+    }
+    FileWriter {
+        options: move options, meta: move meta, out: std.bytes.of_str(magic), scratch: new_compress_scratch(),
+        encryptor: move encryptor, nonces: Nonces { seed: move seed },
+    }
 }
 
 /// Leaf columns of the schema, in the order `write_row_group` takes them.
@@ -169,6 +182,7 @@ priv fn FileWriter.append_row_group(mut w: FileWriter, columns: [Column]) fails 
     let chunks: u64 = w.offset_indexes.len()
     w.append_chunks(columns) catch {
         e => {
+            // The nonces used so far stay used, because two messages must never share one.
             w.out.truncate(bytes)
             w.column_indexes.truncate(chunks)
             w.offset_indexes.truncate(chunks)
@@ -190,7 +204,8 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
     for i in 0..columns.len() {
         let leaf = w.meta.leaves[i]
         let base: i64 = w.position().to_i64()
-        let chunk = write_chunk(columns[i], leaf, w.options, mut w.scratch)?
+        let cipher = writer_cipher(w, ordinal, i)?
+        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch)?
         let m = move chunk.meta
         m.data_page_offset += base
         if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
@@ -205,12 +220,24 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
             _ => .None,
         })
         // file_offset is deprecated, and the format asks writers to store 0.
-        chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move m) })
+        let crypto: Option<ColumnCryptoMetaData> = match w.options.encryption {
+            .Some(o) => column_crypto(o, leaf),
+            .None => .None,
+        }
+        chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move m), crypto_metadata: move crypto })
     }
     for i in 0..chunks.len() {
         let .Some(f) = blooms[i] else { continue }
         let at: u64 = w.position()
-        f.write_into(mut w.out)
+        if writer_cipher(w, ordinal, i)? is .Some(k) {
+            let whole: Vec<u8> = []
+            f.write_into(mut whole)
+            let (_, bits) = read_bloom_header(whole)?
+            seal_module(k, mut w.nonces, MODULE_BLOOM_HEADER, 0, whole.view_of()[0..bits], mut w.out)?
+            seal_module(k, mut w.nonces, MODULE_BLOOM_BITS, 0, whole.view_of()[bits..whole.len()], mut w.out)?
+        } else {
+            f.write_into(mut w.out)
+        }
         let taken = std.mem.take(mut chunks[i].meta_data)
         if move taken is .Some(m) {
             m.bloom_filter_offset = .Some(at.to_i64())
@@ -250,24 +277,29 @@ pub fn FileWriter.finish(move w: FileWriter) -> (Vec<u8>, FileMetaData) fails { 
         for i in 0..w.column_indexes.len() {
             let .Some(ix) = w.column_indexes[i] else { continue }
             let at: u64 = w.position()
-            ix.write_into(mut w.out)
+            let part: Vec<u8> = []
+            ix.write_into(mut part)
+            push_part(writer_cipher(w, i / columns, i % columns)?, mut w.nonces, MODULE_COLUMN_INDEX, part, mut w.out)?
             let length: i32 = (w.position() - at).to_i32()
             w.meta.row_groups[i / columns].columns[i % columns].column_index_offset = .Some(at.to_i64())
             w.meta.row_groups[i / columns].columns[i % columns].column_index_length = .Some(length)
         }
         for i in 0..w.offset_indexes.len() {
             let at: u64 = w.position()
-            w.offset_indexes[i].write_into(mut w.out)
+            let part: Vec<u8> = []
+            w.offset_indexes[i].write_into(mut part)
+            push_part(writer_cipher(w, i / columns, i % columns)?, mut w.nonces, MODULE_OFFSET_INDEX, part, mut w.out)?
             let length: i32 = (w.position() - at).to_i32()
             w.meta.row_groups[i / columns].columns[i % columns].offset_index_offset = .Some(at.to_i64())
             w.meta.row_groups[i / columns].columns[i % columns].offset_index_length = .Some(length)
         }
     }
-    let at: u64 = w.out.len()
-    w.meta.write_into(mut w.out)
-    let length: u64 = w.out.len() - at
-    if length > 2147483647 { fail .InvalidArgument { msg: "the footer would exceed 2 GiB" } }
-    w.out.push_u32_le(length.to_u32())
-    w.out.push_bytes(b"PAR1")
+    if w.encryptor.is_some() {
+        write_encrypted_footer(mut w)?
+    } else {
+        let at: u64 = w.out.len()
+        w.meta.write_into(mut w.out)
+        finish_footer(mut w.out, at, "PAR1")?
+    }
     (move w.out, move w.meta)
 }

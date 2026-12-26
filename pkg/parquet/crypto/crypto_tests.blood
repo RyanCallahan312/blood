@@ -1,0 +1,300 @@
+/// Encrypted files, both official ones and ones written here.
+namespace parquet
+
+priv const ENCRYPTED: str = "pkg/parquet/testdata/encrypted/"
+
+priv fn text_key(s: str) -> Key fails { Error } { Key.new(s)? }
+
+/// Keys that the parquet-testing README lists.
+priv fn official_keys(wide: bool) -> DecryptionKeys fails { Error } {
+    let keys = DecryptionKeys {}
+    if wide {
+        keys.footer = .Some(text_key("01234567890123456789012345678901")?)
+        for i in 1..9u64 {
+            keys.named.push((std.bytes.of_str("kc${i}"), text_key("1234567890123456789012345678901${i + 1}")?))
+        }
+    } else {
+        keys.named.push((std.bytes.of_str("kf"), text_key("0123456789012345")?))
+        keys.named.push((std.bytes.of_str("kc1"), text_key("1234567890123450")?))
+        keys.named.push((std.bytes.of_str("kc2"), text_key("1234567890123451")?))
+        keys.footer = .Some(text_key("0123456789012345")?)
+    }
+    keys
+}
+
+priv fn all_text(file: [u8], meta: FileMetaData) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for rg in 0..meta.row_groups.len() {
+        for col in 0..meta.leaves.len() {
+            read_column(file, meta, rg, col, ReadOptions {})?.push_text(mut out)
+        }
+    }
+    out
+}
+
+test "every official encrypted file decrypts to the same rows" {
+    provide { std.sys.SystemFs } {
+        let first: Vec<u32> = []
+        for wide in [false, true] {
+            let sums: Vec<u32> = []
+            for name in [
+                "uniform_encryption", "encrypt_columns_and_footer", "encrypt_columns_and_footer_ctr",
+                "encrypt_columns_and_footer_disable_aad_storage", "encrypt_columns_plaintext_footer",
+                "encrypt_columns_and_footer_aad", "encrypt_columns_plaintext_footer_ctr",
+            ] {
+                // The AES-256 directory has only the first five.
+                if wide && (name.ends_with("_aad") || name.ends_with("footer_ctr") && name.contains("plaintext")) { continue }
+                let file = std.sys.Fs.read("${ENCRYPTED}${if wide { "aes256_" } else { "" }}${name}.parquet")?
+                let keys = official_keys(wide)?
+                if name.contains("aad") { keys.aad_prefix = .Some(std.bytes.of_str("tester")) }
+                sums.push(std.hash.crc32(all_text(file, read_encrypted_metadata(file, keys, Limits.default())?)?.view_of()))
+            }
+            for s in sums { assert s == sums[0] }
+            first.push(sums[0])
+        }
+        // PyArrow 27.0.0 gives these values for both `uniform_encryption` files.
+        assert first == [2376710400, 2376710400]
+    }
+}
+
+test "encrypted bloom filters hold the official file's values" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("${ENCRYPTED}encrypt_columns_and_footer_bloom_filter.parquet")?
+        let meta = read_encrypted_metadata(file, official_keys(false)?, Limits.default())?
+        let c = read_column(file, meta, 0, 0, ReadOptions {})?
+        let filter = fetch_bloom_filter(file.len(), meta, 0, 0, Limits.default()) { at, n => part_of(file, at, n) }?
+        let .Some(f) = move filter else { fail Error.InvalidIndex }
+        let scratch: Vec<u8> = []
+        for i in 0..c.values.len() { assert f.may_contain(hash_value(c.values, i, mut scratch)) }
+        let hits: u64 = 0
+        let other = Values.new(.Double, 0)
+        for i in 0..1000u64 { other.f64s.push(i.to_f64() + 0.123) }
+        for i in 0..1000u64 { if f.may_contain(hash_value(other, i, mut scratch)) { hits += 1 } }
+        assert hits < 100
+    }
+}
+
+test "a wrong key, a wrong prefix or a missing key is refused" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("${ENCRYPTED}encrypt_columns_and_footer_aad.parquet")?
+        let limits = Limits.default()
+        assert (try read_metadata(file, limits)) is .Err(.MissingKey(_))
+        assert (try read_encrypted_metadata(file, DecryptionKeys { footer: .Some(text_key("0123456789012346")?) }, limits)) is .Err(.AuthenticationFailed)
+        let keys = official_keys(false)?
+        keys.aad_prefix = .Some(std.bytes.of_str("other"))
+        assert (try read_encrypted_metadata(file, keys, limits)) is .Err(.AuthenticationFailed)
+        // Without the column keys, the other columns stay readable.
+        let some = read_encrypted_metadata(file, DecryptionKeys { footer: .Some(text_key("0123456789012345")?) }, limits)?
+        for i in 0..some.leaves.len() {
+            let secret: bool = some.leaves[i].path[0] == "double_field" || some.leaves[i].path[0] == "float_field"
+            match try read_column(file, some, 0, i, ReadOptions {}) {
+                .Ok(_) => assert !secret,
+                .Err(e) => assert secret && e is .MissingKey(_),
+            }
+        }
+        let hidden = std.sys.Fs.read("${ENCRYPTED}encrypt_columns_and_footer_disable_aad_storage.parquet")?
+        assert (try read_encrypted_metadata(hidden, official_keys(false)?, limits)) is .Err(.InvalidArgument(_))
+        // Plaintext footers open without keys, but then their signature isn't checked.
+        let plain = std.sys.Fs.read("${ENCRYPTED}encrypt_columns_plaintext_footer.parquet")?
+        let open = read_metadata(plain, limits)?
+        assert read_column(plain, open, 0, 0, ReadOptions {})?.num_rows == 50
+        assert (try read_encrypted_metadata(plain, DecryptionKeys {}, limits)) is .Err(.MissingKey(_))
+        let wrong = DecryptionKeys { footer: .Some(text_key("0123456789012346")?) }
+        assert (try read_encrypted_metadata(plain, wrong, limits)) is .Err(.AuthenticationFailed)
+    }
+}
+
+priv fn part_of(file: [u8], at: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(file[at..at + n])
+    out
+}
+
+/// Whether two columns hold the same slots, comparing floats by their bits.
+priv fn same_bits(a: Column, b: Column) -> bool {
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    a.push_text(mut left)
+    b.push_text(mut right)
+    a.num_rows == b.num_rows && std.bytes.eq(left.view_of(), right.view_of())
+}
+
+/// Three columns: `a` has its own key, `b` uses the footer key and `c` stays in plaintext.
+priv fn sample_encryption(size: u64) -> EncryptionOptions fails { Error } {
+    let bytes: Vec<u8> = [i.to_u8() for i in 0..32u64]
+    let own: Vec<u8> = [(i + 50).to_u8() for i in 0..32u64]
+    EncryptionOptions {
+        seed: Key.new(bytes)?,
+        footer_key: Key.new(bytes.view_of()[0..size])?,
+        footer_key_metadata: .Some(std.bytes.of_str("footer")),
+        aad_prefix: .Some(std.bytes.of_str("table/part-0")),
+        columns: [
+            ColumnEncryption { path: "a", key: .Some(Key.new(own.view_of()[0..size])?), key_metadata: .Some(std.bytes.of_str("own")) },
+            ColumnEncryption { path: "b" },
+        ],
+    }
+}
+
+priv fn sample_keys(e: EncryptionOptions) -> DecryptionKeys {
+    let keys = DecryptionKeys { aad_prefix: e.aad_prefix.clone() }
+    keys.named.push((std.bytes.of_str("footer"), e.footer_key.clone()))
+    if !e.columns.is_empty() && e.columns[0].key is .Some(k) { keys.named.push((std.bytes.of_str("own"), k.clone())) }
+    keys
+}
+
+priv fn sample_columns() -> Vec<Column> {
+    let text = Values.new(.ByteArray, 0)
+    for i in 0..500u64 {
+        text.bytes.push_bytes("secret ${i % 40}")
+        text.offsets.push(text.bytes.len())
+    }
+    let ints = Column { values: Values.new(.Int64, 0), max_def: 1, num_rows: 500 }
+    for i in 0..500u64 {
+        ints.def_levels.push(if i % 4 == 0 { 0 } else { 1 })
+        if i % 4 != 0 { ints.values.i64s.push(i.to_i64()) }
+    }
+    [Column { values: move text, num_rows: 500 }, move ints, Column { values: sample_values(.Double, 0, 500), num_rows: 500 }]
+}
+
+priv fn sample_schema() -> Vec<SchemaElement> {
+    [
+        SchemaElement.group("schema", .Required, 3), SchemaElement.column("a", .Required, .ByteArray),
+        SchemaElement.column("b", .Optional, .Int64), SchemaElement.column("c", .Required, .Double),
+    ]
+}
+
+priv fn write_sample(e: EncryptionOptions, version: PageVersion) -> (Vec<u8>, FileMetaData) fails { Error } {
+    let options = WriteOptions {
+        page_version: version, max_page_rows: 100, page_statistics: true, encryption: .Some(e.clone()),
+        column: ColumnOptions { codec: .Zstd, bloom_filter_fpp: .Some(0.01) },
+    }
+    let w = FileWriter.new(sample_schema(), move options)?
+    w.write_row_group(sample_columns())?
+    w.write_row_group(sample_columns())?
+    FileWriter.finish(move w)?
+}
+
+priv fn holds(bytes: [u8], part: [u8]) -> bool {
+    for i in 0..bytes.len - part.len + 1 {
+        if std.bytes.eq(bytes[i..i + part.len], part) { return true }
+    }
+    false
+}
+
+test "every mix of cipher, key size, footer and page version round-trips" {
+    let columns = sample_columns()
+    for size in [16u64, 24, 32] {
+        for which in 0..16u64 {
+            let e = sample_encryption(size)?
+            e.ctr_pages = which & 1 != 0
+            e.plaintext_footer = which & 2 != 0
+            e.store_aad_prefix = which & 4 != 0
+            if which & 8 != 0 { e.columns = [] }
+            let (file, _) = write_sample(e, if size == 24 { .V2 } else { .V1 })?
+            let keys = sample_keys(e)
+            let meta = read_encrypted_metadata(file, keys, Limits.default())?
+            assert is_encrypted(meta)
+            for g in 0..2u64 {
+                for i in 0..3u64 {
+                    assert same_bits(read_column(file, meta, g, i, ReadOptions {})?, columns[i])
+                    let rows: Vec<RowRange> = [RowRange { start: 150, end: 160 }, RowRange { start: 420, end: 500 }]
+                    let expected = Column.for_leaf(meta.leaves[i])
+                    append_rows(columns[i], 0, rows, mut expected)
+                    let offsets = fetch_offset_index(file.len(), meta, g, i) { at, n => part_of(file, at, n) }?
+                    assert offsets.is_some()
+                    let part = fetch_column(file.len(), meta, g, i, ReadOptions { rows: .Some(move rows) }, offsets) { at, n => part_of(file, at, n) }?
+                    assert same_bits(part, expected)
+                    // Column `c` has a NaN on its own page, so only the others are sure to have an index.
+                    if i < 2 { assert (fetch_column_index(file.len(), meta, g, i) { at, n => part_of(file, at, n) }?).is_some() }
+                }
+                let hit = find_rows(file.len(), meta, g, [Condition.Compare { column: 0, op: .Eq, value: std.bytes.of_str("secret 7") }], ReadOptions {}) { at, n => part_of(file, at, n) }?
+                assert hit.len() == 13
+            }
+            // Neither values nor statistics of the secret column may show up anywhere.
+            assert !holds(file, b"secret")
+            assert (try meta.to_file()) is .Err(.InvalidArgument(_))
+        }
+    }
+}
+
+test "changing any byte of a GCM file is noticed" {
+    for plaintext_footer in [false, true] {
+        let e = EncryptionOptions { plaintext_footer, columns: [], ..sample_encryption(16)? }
+        let (file, _) = write_sample(e, .V1)?
+        let keys = sample_keys(e)
+        let clean = all_text(file, read_encrypted_metadata(file, keys, Limits.default())?)?
+        let silent: u64 = 0
+        let at: u64 = 0
+        while at < file.len() {
+            file[at] ^= 0x20
+            if (try read_encrypted_metadata(file, keys, Limits.default())) is .Ok(meta) {
+                // Changes to an index or bloom filter only matter to readers that use them.
+                if (try all_text(file, meta)) is .Ok(text) { assert std.bytes.eq(text.view_of(), clean.view_of()) } else { silent += 1 }
+            }
+            file[at] ^= 0x20
+            at += 61
+        }
+        assert silent > 50
+    }
+}
+
+test "a module can't stand in for another" {
+    let key = Key.new(b"0123456789abcdef")?
+    let nonces = Nonces { seed: Key.new(b"0123456789abcdef0123456789abcdef")? }
+    let c = new_cipher(key, b"file", false, 1, 2)?
+    let sealed: Vec<u8> = []
+    seal_module(c, mut nonces, MODULE_DATA_PAGE, 3, b"page", mut sealed)?
+    let out: Vec<u8> = []
+    assert open_module(c, MODULE_DATA_PAGE, 3, sealed, mut out)? == sealed.len()
+    assert out.view_of().eq(b"page")
+    assert (try open_module(c, MODULE_DATA_PAGE, 4, sealed, mut out)) is .Err(.AuthenticationFailed)
+    assert (try open_module(c, MODULE_DICTIONARY_PAGE, 3, sealed, mut out)) is .Err(.AuthenticationFailed)
+    assert (try open_module(new_cipher(key, b"file", false, 0, 2)?, MODULE_DATA_PAGE, 3, sealed, mut out)) is .Err(.AuthenticationFailed)
+    assert (try open_module(new_cipher(key, b"file", false, 1, 3)?, MODULE_DATA_PAGE, 3, sealed, mut out)) is .Err(.AuthenticationFailed)
+    assert (try open_module(new_cipher(key, b"filf", false, 1, 2)?, MODULE_DATA_PAGE, 3, sealed, mut out)) is .Err(.AuthenticationFailed)
+    for n in 0..sealed.len() { assert (try open_module(c, MODULE_DATA_PAGE, 3, sealed.view_of()[0..n], mut out)) is .Err(.Truncated) }
+}
+
+test "V2 pages from parquet-java 1.18.0 and older keep their levels in plaintext" {
+    let c = new_cipher(Key.new(b"0123456789abcdef")?, b"file", false, 0, 0)?
+    let nonces = Nonces { seed: Key.new(b"0123456789abcdef0123456789abcdef")? }
+    let hdr = PageHeader {
+        page_type: .DataPageV2, uncompressed_page_size: 8, compressed_page_size: 40, crc: .None, data_v1: .None, dictionary: .None,
+        data_v2: .Some(DataPageHeaderV2 {
+            num_values: 1, num_nulls: 0, num_rows: 1, encoding: .Plain, def_levels_byte_length: 2, rep_levels_byte_length: 2, is_compressed: false,
+        }),
+    }
+    let old: Vec<u8> = [1, 2, 3, 4]
+    seal_module(c, mut nonces, MODULE_DATA_PAGE, 0, b"data", mut old)?
+    let new: Vec<u8> = []
+    seal_module(c, mut nonces, MODULE_DATA_PAGE, 0, b"\x01\x02\x03\x04data", mut new)?
+    for body in [move old, move new] {
+        let out: Vec<u8> = []
+        open_page(c, hdr, MODULE_DATA_PAGE, 0, body, mut out)?
+        assert out.view_of().eq(b"\x01\x02\x03\x04data")
+    }
+}
+
+test "nonces never repeat and stop at the limit" {
+    let nonces = Nonces { seed: Key.new(b"0123456789abcdef0123456789abcdef")? }
+    let seen: Vec<u64> = []
+    for _ in 0..1000u64 { seen.push(std.bytes.load_u64_le(next_nonce(mut nonces)?, 0)) }
+    seen.sort_u64()
+    seen.dedup()
+    assert seen.len() == 1000
+    nonces.used = MAX_MODULES - 1
+    let _ = next_nonce(mut nonces)?
+    assert (try next_nonce(mut nonces)) is .Err(.InvalidArgument(_))
+}
+
+test "bad encryption options are refused and keys stay out of text" {
+    assert (try Key.new(b"short")) is .Err(.InvalidArgument(_))
+    let e = sample_encryption(16)?
+    e.columns.push(ColumnEncryption { path: "nope" })
+    assert (try write_sample(e, .V1)) is .Err(.ColumnNotFound(_))
+    let short = EncryptionOptions { seed: Key.new(b"0123456789abcdef")?, ..sample_encryption(16)? }
+    assert (try write_sample(short, .V1)) is .Err(.InvalidArgument(_))
+    assert "${Key.new(b"0123456789abcdef")?}" == "<REDACTED>"
+    let (_, meta) = write_sample(sample_encryption(16)?, .V1)?
+    assert (try merge_metadata([("part", move meta)])) is .Err(.InvalidArgument(_))
+}

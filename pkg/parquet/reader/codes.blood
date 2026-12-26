@@ -1,0 +1,140 @@
+/// Reading a column as distinct values and a code for each value.
+namespace parquet
+
+/// A column whose values are replaced by codes, which are cheaper to group, compare or join on than strings.
+@derive(Eq, Show)
+pub struct CodedColumn {
+    /// The distinct values. Some may go unused. Floats count as distinct when their bits differ.
+    pub dictionary: Values,
+    /// An `INT32` column with the levels of the original. Code `k` stands for entry `k` of `dictionary`.
+    pub codes: Column,
+}
+
+/// Turns values into codes while a column is read.
+priv struct Coder {
+    /// Distinct values so far. Those of the file's own dictionary come first.
+    priv entries: Dictionary,
+    /// Entries that the file's dictionary numbers differently, because it repeats some. Usually empty.
+    priv renumbered: Vec<u32> = [],
+    /// Values of a page that doesn't use the dictionary.
+    priv plain: Values,
+    priv indices: Vec<u32> = [],
+}
+
+priv fn new_coder(leaf: LeafColumn) -> Coder {
+    let plain = Values.new(leaf.phys_type, leaf.type_length)
+    Coder { entries: new_dictionary(leaf.phys_type, plain.width), plain: move plain }
+}
+
+priv fn codes_column(leaf: LeafColumn) -> Column {
+    Column { values: Values.new(.Int32, 0), max_def: leaf.max_def, max_rep: leaf.max_rep }
+}
+
+/// Take over the entries of the file's dictionary.
+priv fn load_entries(mut k: Coder, dictionary: Values, max_bytes: u64) fails { Error } {
+    let count: u64 = dictionary.len()
+    if !intern_values(mut k.entries, dictionary, 0, count, max_bytes, mut k.indices) { fail .SizeLimit }
+    if k.entries.keys.len() != count { k.renumbered = k.indices.clone() }
+}
+
+/// Append the codes of a page's values.
+priv fn decode_codes(
+    mut k: Coder,
+    encoding: Encoding,
+    src: [u8],
+    count: u64,
+    limits: Limits,
+    dictionary: Values,
+    has_dictionary: bool,
+    mut scratch: PageScratch,
+    mut out: Vec<i32>,
+) fails { Error } {
+    if encoding == .PlainDictionary || encoding == .RleDictionary {
+        if !has_dictionary { fail .InvalidDictionary }
+        if src.is_empty() { fail .Truncated }
+        push_codes(src[1..src.len()], src[0].to_u64(), count, dictionary.len(), k.renumbered, mut out)?
+        return
+    }
+    k.plain.clear()
+    decode_values(encoding, src, count, limits, dictionary, has_dictionary, mut scratch, mut k.plain)?
+    if !intern_values(mut k.entries, k.plain, 0, count, limits.max_column_bytes, mut k.indices) { fail .SizeLimit }
+    grow_for(mut out, count)
+    for i in k.indices { out.push(i.to_i32()) }
+}
+
+/// Append `count` dictionary indices of `width` bits, each below `entries`, renumbering them if needed.
+@overflow(wrap)
+priv fn push_codes(src: [u8], width: u64, count: u64, entries: u64, renumbered: [u32], mut out: Vec<i32>) fails { Error } {
+    if width > 32 { fail .InvalidBitWidth { width } }
+    let r = HybridReader { width, left: count }
+    let codes: [u32; 512] = [0; 512]
+    let block: [i32; 512] = [0; 512]
+    loop {
+        match read_batch(mut r, src, std.u64.MAX, mut codes)? {
+            .Run { value, n } => {
+                if value.to_u64() >= entries { fail .InvalidDictionary }
+                push_repeated((if renumbered.is_empty() { value } else { renumbered[value.to_u64()] }).to_i32(), n, mut out)
+            },
+            .Block { n } => {
+                if highest_of(codes, n).to_u64() >= entries { fail .InvalidDictionary }
+                if renumbered.is_empty() {
+                    for i in 0..BLOCK { block[i] = codes[i].to_i32() }
+                } else {
+                    for i in 0..n { block[i] = renumbered[codes[i].to_u64()].to_i32() }
+                }
+                grow_for(mut out, n)
+                push_block(block, n, mut out)
+            },
+            .Done => return,
+        }
+    }
+}
+
+/// Start reading a leaf as codes. Give `read_page` a `codes_column` for its output.
+priv fn new_code_reader(meta: FileMetaData, row_group: u64, column: u64, file_len: u64, move options: ReadOptions) -> ColumnReader fails { Error } {
+    let r = ColumnReader.new(meta, row_group, column, file_len, move options)?
+    r.pending = codes_column(r.leaf)
+    r.coder = .Some(new_coder(r.leaf))
+    r
+}
+
+priv fn finish_codes(move r: ColumnReader, move codes: Column) -> CodedColumn {
+    let empty = Values.new(r.leaf.phys_type, r.leaf.type_length)
+    let coder = std.mem.take(mut r.coder)
+    let dictionary = if move coder is .Some(k) { dictionary_values(move k.entries) } else { move empty }
+    CodedColumn { dictionary: move dictionary, codes: move codes }
+}
+
+/// Read a leaf column of one row group as codes, from a file held in memory. Pages that use the file's
+/// dictionary only have their codes unpacked, and the values of other pages are looked up one by one.
+pub fn read_column_codes(
+    file: [u8],
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+) -> CodedColumn fails { Error } {
+    require_local_chunk(meta, row_group, column)?
+    let r = new_code_reader(meta, row_group, column, file.len(), move options)?
+    let out = codes_column(meta.leaves[column])
+    read_pages(mut r, file, mut out)?
+    finish_codes(move r, move out)
+}
+
+/// Read a leaf column of one row group as codes. It takes the same arguments as `fetch_column`.
+pub fn fetch_column_codes(
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+    index: Option<OffsetIndex>,
+    fetch: |u64, u64| -> Vec<u8> fails E,
+) -> CodedColumn fails { Error, E } {
+    let r = new_code_reader(meta, row_group, column, file_len, move options)?
+    if index is .Some(ix) { r.use_offset_index(ix)? }
+    let w = Window {}
+    let out = codes_column(meta.leaves[column])
+    while next_page(mut r, mut w, mut out, fetch)? {}
+    finish_codes(move r, move out)
+}

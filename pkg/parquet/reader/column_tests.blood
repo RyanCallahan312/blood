@@ -73,3 +73,24 @@ test "V1 pages may start inside a row, and index pages are skipped" {
     }
     assert read_page_headers(file, parsed, 0, 0, Limits.default())?.len() == 4
 }
+
+test "validity and padded values line up with the rows" {
+    let c = Column { values: sample_values(.ByteArray, 0, 3), max_def: 2, def_levels: [0, 2, 1, 2, 2, 0], num_rows: 6 }
+    assert c.validity() == [false, true, false, true, true, false]
+    let padded = c.padded_values()
+    assert padded.len() == 6
+    let k: u64 = 0
+    for i in 0..6u64 {
+        let want: [u8] = if c.def_levels[i] == 2 { c.values.bytes_at(k) } else { b"" }
+        if c.def_levels[i] == 2 { k += 1 }
+        assert std.bytes.eq(padded.bytes_at(i), want)
+    }
+    let fixed = Column { values: sample_values(.FixedLenByteArray, 5, 2), max_def: 1, def_levels: [1, 0, 1], num_rows: 3 }
+    assert std.bytes.eq(fixed.padded_values().bytes_at(1), [0, 0, 0, 0, 0])
+    assert std.bytes.eq(fixed.padded_values().bytes_at(2), fixed.values.bytes_at(1))
+    let numbers = Column { values: Values.new(.Int64, 0), max_def: 1, def_levels: [0, 1, 0], num_rows: 3 }
+    numbers.values.i64s = [7]
+    assert numbers.padded_values().i64s == [0, 7, 0]
+    let required = Column { values: sample_values(.Double, 0, 2), num_rows: 2 }
+    assert required.validity() == [true, true] && required.padded_values().len() == 2
+}

@@ -329,14 +329,26 @@ priv fn lint_is_implicit_main_entry(label: str, full: str) -> bool {
     label == "main" && blood.check.provide_entry_name(full)
 }
 
+/// Collect non-empty `entry` names declared by local non-std packages. Callers still require a
+/// non-std, non-private `DefTag.Fn` (or non-private decl in `lint_k2_decl_pkg_kinds`), so sibling
+/// `priv` items cannot match while valid cross-package entries stay live.
+priv fn lint_manifest_entries(program: blood.drive_core.PkgProgram) -> Set<str> {
+    let out = Set.new<str>()
+    for p in program.pkgs {
+        if p.trust is .Std || p.is_external || p.entry == "" { continue }
+        let _ = out.insert(p.entry.clone())
+    }
+    out
+}
+
 /// Conservative `PkgKind` classification from declarations alone (no `Def` decode): any non-test,
-/// non-private, non-std declaration matching `lint_is_implicit_main_entry` (or a package manifest
-/// entry) marks its package binary, so `wiring_index` can never skip a file where `unwired_export`
-/// may fire.
+/// non-private, non-std declaration matching `lint_is_implicit_main_entry` (or a local package's
+/// manifest entry) marks its package binary, so `wiring_index` can never skip a file where
+/// `unwired_export` may fire.
 priv fn lint_k2_decl_pkg_kinds(decls: [V2Decl], program: blood.drive_core.PkgProgram) -> Vec<blood.lint.PkgKind> {
     let kinds: Vec<blood.lint.PkgKind> = []
     let std_pkgs = Set.new<str>()
-    let entries = Set.new<str>()
+    let manifest_entries = lint_manifest_entries(program)
     let entry_labels = Set.new<str>()
     let _ = entry_labels.insert("main")
     let has_user_pkg = false
@@ -346,8 +358,7 @@ priv fn lint_k2_decl_pkg_kinds(decls: [V2Decl], program: blood.drive_core.PkgPro
             if program.names.get_cloned(p.id) is Option.Some(pn) { let _ = std_pkgs.insert(pn) }
         } else {
             has_user_pkg = true
-            if p.entry != "" {
-                let _ = entries.insert(p.entry.clone())
+            if !p.is_external && p.entry != "" {
                 let parts = p.entry.split(".")
                 if parts.len() != 0 { let _ = entry_labels.insert(parts[parts.len() - 1].clone()) }
             }
@@ -356,10 +367,10 @@ priv fn lint_k2_decl_pkg_kinds(decls: [V2Decl], program: blood.drive_core.PkgPro
     }
     let any_entry = false
     for d in decls {
-        if std_pkgs.contains(d.name.pkg) || d.is_test || !entry_labels.contains(d.name.label) { continue }
+        if std_pkgs.contains(d.name.pkg) || d.is_test || blood.ingest.vis_is_private(d.store_name) || !entry_labels.contains(d.name.label) { continue }
         let full = blood.declared_join(d.name.ns, d.name.label)
-        if entries.contains(full) && d.path != "" { lint_mark_binary_pkg(mut kinds, d.path) }
-        if !blood.ingest.vis_is_private(d.store_name) && (lint_is_implicit_main_entry(d.name.label, full) || full == DEAD_PROGRAM_ENTRY) && !q_is_test_file(d.path) {
+        if d.path != "" && manifest_entries.contains(full) { lint_mark_binary_pkg(mut kinds, d.path) }
+        if (lint_is_implicit_main_entry(d.name.label, full) || full == DEAD_PROGRAM_ENTRY) && !q_is_test_file(d.path) {
             any_entry = true
             if has_user_pkg { lint_mark_binary_pkg(mut kinds, d.path) }
         }

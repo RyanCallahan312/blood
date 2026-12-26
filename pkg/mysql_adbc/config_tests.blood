@@ -1,0 +1,32 @@
+namespace mysql_adbc
+
+test "a URI sets every part, decoded" {
+    let c = Config.from_uri("mysql://us%40er:p%3Aw%2Fd@db.example:3307/main%20db?tls_ca_file=/ca.pem&compression=zstd&connect_timeout_ms=5")?
+    assert c.user == "us@er" && c.password == "p:w/d" && c.host == "db.example" && c.port == 3307
+    assert c.database == "main db" && c.tls_ca_file == "/ca.pem" && c.connect_timeout_ms == 5
+    assert c.tls is .Required && c.compression is .Zstd
+    let six = Config.from_uri("mysql://u@[::1]:3306")?
+    assert six.host == "::1" && six.port == 3306 && six.connect_timeout_ms == 10_000
+}
+
+test "TLS is required over TCP unless it is turned off, and off over a socket unless it is turned on" {
+    assert Config.from_uri("mysql://u@h")?.tls is .Required
+    assert Config.from_uri("mysql://u@h?tls=disabled")?.tls is .Disabled
+    let local = Config.from_uri("mysql://u:p@(/run/my%20sql.sock)/d")?
+    assert local.socket == "/run/my sql.sock" && local.database == "d" && local.tls is .Disabled
+    assert Config.from_uri("mysql://u@(/s)/?tls=required")?.tls is .Required
+}
+
+test "a bad URI fails without quoting itself" {
+    for uri in [
+        "postgres://u:hunter2@h", "mysql://:hunter2@h", "mysql://u:hunter2@", "mysql://u:hunter2@h:0", "mysql://u:hunter2@h:x",
+        "mysql://u:hunter2@h:70000", "mysql://u:hunter2@h?nope=1", "mysql://u:hunter2@h?tls=maybe", "mysql://u:hunter2@h?tls",
+        "mysql://u:hunter2%@h", "mysql://u:hunter2@(/s", "mysql://u:hunter2@[::1", "mysql://u:hunter2%00@h",
+        "mysql://u:hunter2@h?tls_cert_file=/c", "mysql://u:hunter2@h?tls_key_file=/k",
+    ] {
+        let Result.Err(e) = (try Config.from_uri(uri)) else { fail Error.Config(uri.clone()) }
+        assert !std.text.contains(std.text.show(e), "hunter2")
+    }
+    assert !std.text.contains(std.text.show(Config { user: "u", password: "hunter2", host: "secret.example" }), "hunter2")
+    assert !std.text.contains(std.text.show(Config { user: "u", password: "hunter2", host: "secret.example" }), "secret.example")
+}

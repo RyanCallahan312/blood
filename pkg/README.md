@@ -7,6 +7,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 ## Data formats
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
+- `arrow.cabi` (early): Arrow C Data and Stream interfaces
 - `cbor` (early): CBOR encoding and decoding
 - `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
@@ -38,6 +39,9 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `bsqlite`, `bsqlite.cabi`: reads and writes SQLite 3 files, also from C and WebAssembly
 - `kv`: an embedded key-value store
+- `mysql_adbc`, `mysql_adbc.example` (early): MySQL to Arrow
+- `adbc` (early): ADBC errors and options
+- `adbc.mysql`, `adbc.cabi` (early): MySQL ADBC driver for Blood and C
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client
 - `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`

@@ -1,0 +1,108 @@
+/// What can go wrong, said without credentials, SQL text or server addresses.
+namespace mysql_adbc
+
+/// An `ERR` packet. MySQL's own text can quote SQL, user names and host names, so `message` is
+/// empty unless `Config.expose_server_messages` is set.
+@derive(Eq)
+pub struct ServerError {
+    pub code: u16
+    /// Five ASCII characters, or `HY000` when the server sent none.
+    pub sqlstate: str
+    pub message: str = ""
+}
+
+@derive(Eq)
+pub enum Error {
+    /// The configuration is wrong, or asks for something unsupported.
+    Config(str)
+    /// Dialling, reading or writing the socket failed.
+    Io(str)
+    /// A connect or query deadline passed.
+    Timeout(str)
+    /// `Canceller.cancel` stopped the query.
+    Cancelled
+    /// The server's bytes broke the protocol, or a stream ended early.
+    Protocol(str)
+    Auth(str)
+    Tls(str)
+    /// The server refused a command.
+    Server(ServerError)
+    /// A value has no faithful Arrow representation here.
+    Value(str)
+    Unsupported(str)
+    /// The call doesn't fit the connection's state, such as a query during another's rows.
+    State(str)
+    /// An earlier failure left this connection unusable. It never reconnects by itself, because
+    /// that would silently change the snapshot.
+    Broken
+}
+
+/// A plain description of the codes a reader meets most, since the server's own text is withheld.
+priv const KNOWN: [(u16, str); 19] = [
+    (1040, "too many connections"),
+    (1044, "access denied to the database"),
+    (1045, "access denied"),
+    (1049, "unknown database"),
+    (1054, "unknown column"),
+    (1064, "SQL syntax error"),
+    (1142, "command denied on the table"),
+    (1146, "table does not exist"),
+    (1159, "server timed out reading"),
+    (1205, "lock wait timeout"),
+    (1210, "wrong number of parameters"),
+    (1290, "a server option forbids this"),
+    (1295, "not supported in the prepared statement protocol"),
+    (1317, "query interrupted"),
+    (1690, "a number is out of range"),
+    (1792, "write refused in a read-only transaction"),
+    (3024, "max_execution_time exceeded"),
+    (3159, "server requires secure transport"),
+    (4031, "disconnected for inactivity"),
+]
+
+impl std.Show for ServerError {
+    fn show(x: Self, mut s: str) {
+        s.push("MySQL error ")
+        s.push_u64(x.code.to_u64())
+        s.push(" (")
+        s.push(x.sqlstate)
+        s.push(")")
+        if x.message.len() > 0 {
+            s.push(": ")
+            s.push(x.message)
+            return
+        }
+        for i in 0..KNOWN.len() {
+            if KNOWN[i].0 == x.code {
+                s.push(": ")
+                s.push(KNOWN[i].1)
+                return
+            }
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Config(m) => { s.push("configuration: "); s.push(m) }
+            .Io(m) => { s.push("I/O: "); s.push(m) }
+            .Timeout(m) => { s.push("timed out: "); s.push(m) }
+            .Cancelled => s.push("query cancelled")
+            .Protocol(m) => { s.push("protocol: "); s.push(m) }
+            .Auth(m) => { s.push("authentication: "); s.push(m) }
+            .Tls(m) => { s.push("TLS: "); s.push(m) }
+            .Server(e) => std.Show.show(e, mut s)
+            .Value(m) => { s.push("value: "); s.push(m) }
+            .Unsupported(m) => { s.push("unsupported: "); s.push(m) }
+            .State(m) => { s.push("state: "); s.push(m) }
+            .Broken => s.push("connection is unusable after an earlier failure")
+        }
+    }
+}
+
+/// Names an I/O failure by kind alone: `IoError.path` holds the server's address.
+priv fn io_error(doing: str, e: std.sys.IoError) -> Error {
+    if e.kind is .TimedOut { return .Timeout(doing.clone()) }
+    .Io("$doing failed (${e.kind})")
+}

@@ -1,0 +1,553 @@
+/// `AdbcDriverInit` and the functions it hands out.
+///
+/// A trap inside an exported function answers 0, which ADBC reads as success. So every function
+/// goes through one inner export, called back through C, that answers its status plus one: a 0 can
+/// only be a trap, and becomes `ADBC_STATUS_INTERNAL`.
+namespace adbc.cabi
+
+@derive(Copy)
+priv enum Op {
+    DatabaseInit
+    DatabaseNew
+    DatabaseSet
+    DatabaseRelease
+    Commit
+    TableSchema
+    ConnectionInit
+    ConnectionNew
+    ConnectionSet
+    ConnectionRelease
+    Rollback
+    Bind
+    BindStream
+    Execute
+    StatementNew
+    Prepare
+    StatementRelease
+    StatementSet
+    SetSql
+    DatabaseGet
+    DatabaseGetInt
+    DatabaseSetInt
+    ConnectionCancel
+    ConnectionGet
+    ConnectionGetInt
+    ConnectionSetInt
+    StatementCancel
+    ExecuteSchema
+    StatementGet
+    StatementGetInt
+    StatementSetInt
+    StreamSchema
+    StreamNext
+    StreamRelease
+    GetInfo
+    InfoSchema
+    InfoNext
+    InfoRelease
+    GetObjects
+    TableTypes
+    /// Reports that another op trapped, and cleans up after it.
+    Trapped
+    /// Reports a function this driver doesn't have.
+    Absent
+    /// Reports that an option isn't kept as bytes or a double, which no option is.
+    NoOption
+}
+
+priv const OPS: [Op; 43] = [.DatabaseInit, .DatabaseNew, .DatabaseSet, .DatabaseRelease, .Commit, .TableSchema, .ConnectionInit, .ConnectionNew, .ConnectionSet, .ConnectionRelease, .Rollback, .Bind, .BindStream, .Execute, .StatementNew, .Prepare, .StatementRelease, .StatementSet, .SetSql, .DatabaseGet, .DatabaseGetInt, .DatabaseSetInt, .ConnectionCancel, .ConnectionGet, .ConnectionGetInt, .ConnectionSetInt, .StatementCancel, .ExecuteSchema, .StatementGet, .StatementGetInt, .StatementSetInt, .StreamSchema, .StreamNext, .StreamRelease, .GetInfo, .InfoSchema, .InfoNext, .InfoRelease, .GetObjects, .TableTypes, .Trapped, .Absent, .NoOption]
+
+priv shareable extern service Inner {
+    fn run(op: u64, error: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32 = "adbc_blood_run";
+}
+
+priv fn call(op: Op, error: u64, a: [u64; 5]) -> u8 needs { Inner } {
+    let answer: i32 = Inner.run(index_of(op), error, a[0], a[1], a[2], a[3], a[4])
+    if answer > 0 { return (answer - 1).to_u8() }
+    let _ = Inner.run(index_of(.Trapped), error, index_of(op), a[0], 0, 0, 0)
+    adbc.Status.Internal.code()
+}
+
+priv fn index_of(op: Op) -> u64 {
+    match op {
+        .DatabaseInit => 0
+        .DatabaseNew => 1
+        .DatabaseSet => 2
+        .DatabaseRelease => 3
+        .Commit => 4
+        .TableSchema => 5
+        .ConnectionInit => 6
+        .ConnectionNew => 7
+        .ConnectionSet => 8
+        .ConnectionRelease => 9
+        .Rollback => 10
+        .Bind => 11
+        .BindStream => 12
+        .Execute => 13
+        .StatementNew => 14
+        .Prepare => 15
+        .StatementRelease => 16
+        .StatementSet => 17
+        .SetSql => 18
+        .DatabaseGet => 19
+        .DatabaseGetInt => 20
+        .DatabaseSetInt => 21
+        .ConnectionCancel => 22
+        .ConnectionGet => 23
+        .ConnectionGetInt => 24
+        .ConnectionSetInt => 25
+        .StatementCancel => 26
+        .ExecuteSchema => 27
+        .StatementGet => 28
+        .StatementGetInt => 29
+        .StatementSetInt => 30
+        .StreamSchema => 31
+        .StreamNext => 32
+        .StreamRelease => 33
+        .GetInfo => 34
+        .InfoSchema => 35
+        .InfoNext => 36
+        .InfoRelease => 37
+        .GetObjects => 38
+        .TableTypes => 39
+        .Trapped => 40
+        .Absent => 41
+        .NoOption => 42
+    }
+}
+
+priv fn refuse(error: u64) -> u8 needs { Inner } { provide { Inner } { call(.Absent, error, [0; 5]) } }
+
+/// Fills the caller's `AdbcError`, and answers the status.
+priv fn report(error: u64, e: adbc.Error) -> u8 needs { arrow.cabi.Host, Symbols, std.Unsafe } {
+    if error == 0 { return e.status.code() }
+    let extended: bool = arrow.cabi.get<AdbcError>(error).vendor_code == EXTENDED_ERROR
+    // An `AdbcError` keeps its `release` where a stream does.
+    arrow.cabi.release_stream(error)
+    let message: u64 = arrow.cabi.alloc(e.message.len() + 1)
+    let _ = arrow.cabi.put_text(message, e.message)
+    arrow.cabi.put<AdbcError>(error, AdbcError { message, vendor_code: e.vendor_code, sqlstate: sqlstate_of(e), release: Symbols.error_release().raw() })
+    if extended { arrow.cabi.put<u64>(error + ERROR_PRIVATE_DATA, 0) }
+    e.status.code()
+}
+
+@c_fn("adbc_blood_error_release")
+pub fn error_release(error: u64) {
+    provide { arrow.cabi.Heap, std.Unsafe } {
+        if error == 0 { return }
+        let e: AdbcError = arrow.cabi.get<AdbcError>(error)
+        arrow.cabi.release_memory(e.message)
+        arrow.cabi.put<AdbcError>(error, AdbcError { message: 0, release: 0, ..e })
+    }
+}
+
+/// Runs one call. Answers its status plus one.
+@export("adbc_blood_run")
+pub fn run_op(op: u64, error: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32 {
+    provide { std.Unsafe } { provide { mysql_adbc.Host, arrow.cabi.Host, Symbols } {
+        let done: Result<(), adbc.Error> = try { dispatch(OPS[op], a, b, c, d, e)? }
+        match done {
+            .Ok(_) => 1
+            .Err(failure) => {
+                let status: u8 = if error == 0 { failure.status.code() } else { report(error, failure) }
+                status.to_i32() + 1
+            }
+        }
+    } }
+}
+
+priv fn dispatch(op: Op, a: u64, b: u64, c: u64, d: u64, e: u64) needs { mysql_adbc.Host, arrow.cabi.Host, Symbols, std.Unsafe } fails { adbc.Error } {
+    match op {
+        .DatabaseNew => database_new(a)
+        .DatabaseSet => database_set(a, setting(b, c)?)?
+        .DatabaseSetInt => database_set(a, setting_int(b, c)?)?
+        .DatabaseGet | .DatabaseGetInt => fail adbc.Error.new(.NotFound, "database options can't be read back")
+        .DatabaseInit => database_init(a)?
+        .DatabaseRelease => database_release(a)?
+        .ConnectionNew => connection_new(a)
+        .ConnectionInit => connection_init(a, b)?
+        .ConnectionSet => connection_set(a, setting(b, c)?)?
+        .ConnectionSetInt => connection_set(a, setting_int(b, c)?)?
+        .ConnectionGet => { let key = option_name(b)?; put_option(key, connection_get(a, key)?, c, d)? }
+        .ConnectionGetInt => { let key = option_name(b)?; put_option_int(key, connection_get(a, key)?, c)? }
+        .Commit => connection_end(a, true)?
+        .Rollback => connection_end(a, false)?
+        .TableSchema => {
+            if (arrow.cabi.text_in(c) ?? "").len() > 0 { fail adbc.Error.new(.NotFound, "MySQL has no schemas inside a database") }
+            connection_table_schema(a, b, d, e)?
+        }
+        .ConnectionCancel => connection_cancel(a)?
+        .ConnectionRelease => connection_release(a)?
+        .StatementNew => statement_new(a, b)?
+        .StatementSet => statement_set(a, setting(b, c)?)?
+        .StatementSetInt => statement_set(a, setting_int(b, c)?)?
+        .StatementGet => { let key = option_name(b)?; put_option(key, statement_get(a, key)?, c, d)? }
+        .StatementGetInt => { let key = option_name(b)?; put_option_int(key, statement_get(a, key)?, c)? }
+        .SetSql => statement_set_sql(a, b)?
+        .Prepare => statement_schema(a, 0)?
+        .Bind => {
+            let rows: Result<Vec<Vec<mysql_adbc.Param>>, adbc.Error> = try { bound_rows(b, c)? }
+            arrow.cabi.release_array(b)
+            arrow.cabi.release_schema(c)
+            statement_bind(a, rows?)?
+        }
+        .BindStream => {
+            let bound: Result<(), adbc.Error> = try { statement_bind_stream(a, b)? }
+            arrow.cabi.release_stream(b)
+            bound?
+        }
+        .Execute => statement_execute(a, b, c)?
+        .ExecuteSchema => statement_schema(a, b)?
+        .StatementCancel => statement_cancel(a)?
+        .StatementRelease => statement_release(a)?
+        .StreamSchema => stream_schema(a, b)?
+        .StreamNext => stream_next(a, b)?
+        .StreamRelease => stream_release(a)?
+        .GetInfo => connection_info(a, b, c, d)?
+        .InfoSchema => info_schema(a)
+        .InfoNext => info_next(a, b)?
+        .InfoRelease => info_release(a)?
+        .GetObjects => connection_objects(a, b, c, d)?
+        .TableTypes => {
+            let _ = session_of(a)?
+            export_one(adbc.mysql.table_types()?, b)?
+        }
+        .Trapped => fail adbc.Error.new(.Internal, if recover(OPS[a], b) { "the driver failed internally, so it closed the connection" } else { "the driver failed internally" })
+        .Absent => fail adbc.not_implemented("this ADBC function, or this ADBC version,")
+        .NoOption => fail adbc.Error.new(.NotFound, "this option is not known, or is not of this type")
+    }
+}
+
+priv fn option_name(key: u64) -> str needs { arrow.cabi.Host, std.Unsafe } fails { adbc.Error } {
+    match arrow.cabi.text_in(key) { .Some(k) => k, .None => fail adbc.Error.new(.InvalidArgument, "an option has no name") }
+}
+
+priv fn setting_int(key: u64, value: u64) -> adbc.Setting needs { arrow.cabi.Host, std.Unsafe } fails { adbc.Error } {
+    adbc.Setting { key: option_name(key)?, value: std.text.show(value.to_i64()) }
+}
+
+/// Copies an option and its NUL when the caller's buffer has room, and always says how long it is.
+priv fn put_option(key: str, found: Option<str>, out: u64, len: u64) needs { std.Unsafe } fails { adbc.Error } {
+    let .Some(value) = found else { fail adbc.Error.new(.NotFound, "option $key is not known") }
+    if value.len() < arrow.cabi.get<u64>(len) { let _ = arrow.cabi.put_text(out, value) }
+    arrow.cabi.put<u64>(len, value.len() + 1)
+}
+
+priv fn put_option_int(key: str, found: Option<str>, out: u64) needs { std.Unsafe } fails { adbc.Error } {
+    let .Some(value) = found else { fail adbc.Error.new(.NotFound, "option $key is not known") }
+    let n: i64 = try { std.num.parse_i64(value)? } catch { _ => fail adbc.Error.new(.InvalidArgument, "option $key is not a number") }
+    arrow.cabi.put<i64>(out, n)
+}
+
+/// A stream callback's answer: an `errno`.
+priv fn errno_of(status: u8) -> i32 {
+    if status == 0 { return 0 }
+    if status == adbc.Status.Timeout.code() { return std.os.ETIMEDOUT }
+    // ECANCELED, which `adbc.h` asks for.
+    if status == adbc.Status.Cancelled.code() { return if std.os.linux() { 125 } else { 89 } }
+    if status == adbc.Status.InvalidState.code() || status == adbc.Status.InvalidArgument.code() { return std.os.EINVAL }
+    std.os.EIO
+}
+
+@c_fn("adbc_blood_stream_get_schema")
+pub fn stream_get_schema(stream: u64, out: u64) -> i32 { provide { Inner } { errno_of(call(.StreamSchema, 0, [stream, out, 0, 0, 0])) } }
+
+@c_fn("adbc_blood_stream_get_next")
+pub fn stream_get_next(stream: u64, out: u64) -> i32 { provide { Inner } { errno_of(call(.StreamNext, 0, [stream, out, 0, 0, 0])) } }
+
+@c_fn("adbc_blood_stream_get_last_error")
+pub fn stream_get_last_error(stream: u64) -> u64 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let (failure, _) = stream_failure(stream)
+        if failure == 0 { 0 } else { arrow.cabi.get<AdbcError>(failure).message }
+    }
+}
+
+@c_fn("adbc_blood_stream_release")
+pub fn stream_release_c(stream: u64) { provide { Inner } { let _ = call(.StreamRelease, 0, [stream, 0, 0, 0, 0]) } }
+
+@c_fn("adbc_blood_info_get_schema")
+pub fn info_get_schema(_stream: u64, out: u64) -> i32 { provide { Inner } { errno_of(call(.InfoSchema, 0, [out, 0, 0, 0, 0])) } }
+
+@c_fn("adbc_blood_info_get_next")
+pub fn info_get_next(stream: u64, out: u64) -> i32 { provide { Inner } { errno_of(call(.InfoNext, 0, [stream, out, 0, 0, 0])) } }
+
+@c_fn("adbc_blood_info_get_last_error")
+pub fn info_get_last_error(_stream: u64) -> u64 { 0 }
+
+@c_fn("adbc_blood_info_release")
+pub fn info_release_c(stream: u64) { provide { Inner } { let _ = call(.InfoRelease, 0, [stream, 0, 0, 0, 0]) } }
+
+@c_fn("adbc_blood_error_from_array_stream")
+pub fn error_from_array_stream(stream: u64, status: u64) -> u64 {
+    provide { std.sys.Clock.Live, std.Unsafe } {
+        let (failure, code) = stream_failure(stream)
+        if failure != 0 && status != 0 { arrow.cabi.put<u8>(status, code) }
+        failure
+    }
+}
+
+@c_fn("adbc_blood_error_get_detail_count")
+pub fn error_get_detail_count(_error: u64) -> i32 { 0 }
+
+@repr(C) @derive(Copy)
+pub struct AdbcErrorDetail { pub key: u64, pub value: u64, pub value_length: u64 }
+
+@c_fn("adbc_blood_error_get_detail")
+pub fn error_get_detail(_error: u64, _index: i32) -> AdbcErrorDetail { AdbcErrorDetail { key: 0, value: 0, value_length: 0 } }
+
+@c_fn("adbc_blood_driver_release")
+pub fn driver_release(driver: u64, _error: u64) -> u8 {
+    provide { std.Unsafe } { if driver != 0 { arrow.cabi.put<u64>(driver + 16, 0) } }
+    0
+}
+
+@c_fn("adbc_blood_database_init")
+pub fn c_database_init(database: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseInit, error, [database, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_database_new")
+pub fn c_database_new(database: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseNew, error, [database, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_database_set_option")
+pub fn c_database_set_option(database: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseSet, error, [database, key, value, 0, 0]) } }
+@c_fn("adbc_blood_database_release")
+pub fn c_database_release(database: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseRelease, error, [database, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_commit")
+pub fn c_connection_commit(connection: u64, error: u64) -> u8 { provide { Inner } { call(.Commit, error, [connection, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_get_info")
+pub fn c_connection_get_info(connection: u64, codes: u64, count: u64, out: u64, error: u64) -> u8 { provide { Inner } { call(.GetInfo, error, [connection, codes, count, out, 0]) } }
+@c_fn("adbc_blood_connection_get_objects")
+pub fn c_connection_get_objects(connection: u64, depth: i32, catalog: u64, db_schema: u64, table: u64, table_types: u64, column: u64, out: u64, error: u64) -> u8 {
+    provide { Inner, arrow.cabi.Heap, std.Unsafe } {
+        let args: u64 = arrow.cabi.alloc(40)
+        arrow.cabi.put<ObjectArgs>(args, ObjectArgs { catalog, db_schema, table, table_types, column })
+        let status: u8 = call(.GetObjects, error, [connection, depth.to_i64().to_u64(), args, out, 0])
+        arrow.cabi.release_memory(args)
+        status
+    }
+}
+@c_fn("adbc_blood_connection_get_table_schema")
+pub fn c_connection_get_table_schema(connection: u64, catalog: u64, db_schema: u64, table: u64, out: u64, error: u64) -> u8 { provide { Inner } { call(.TableSchema, error, [connection, catalog, db_schema, table, out]) } }
+@c_fn("adbc_blood_connection_get_table_types")
+pub fn c_connection_get_table_types(connection: u64, out: u64, error: u64) -> u8 { provide { Inner } { call(.TableTypes, error, [connection, out, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_init")
+pub fn c_connection_init(connection: u64, database: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionInit, error, [connection, database, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_new")
+pub fn c_connection_new(connection: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionNew, error, [connection, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_set_option")
+pub fn c_connection_set_option(connection: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionSet, error, [connection, key, value, 0, 0]) } }
+@c_fn("adbc_blood_connection_read_partition")
+pub fn c_connection_read_partition(_connection: u64, _partition: u64, _len: u64, _out: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_connection_release")
+pub fn c_connection_release(connection: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionRelease, error, [connection, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_rollback")
+pub fn c_connection_rollback(connection: u64, error: u64) -> u8 { provide { Inner } { call(.Rollback, error, [connection, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_bind")
+pub fn c_statement_bind(statement: u64, values: u64, schema: u64, error: u64) -> u8 { provide { Inner } { call(.Bind, error, [statement, values, schema, 0, 0]) } }
+@c_fn("adbc_blood_statement_bind_stream")
+pub fn c_statement_bind_stream(statement: u64, stream: u64, error: u64) -> u8 { provide { Inner } { call(.BindStream, error, [statement, stream, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_execute_query")
+pub fn c_statement_execute_query(statement: u64, out: u64, rows: u64, error: u64) -> u8 { provide { Inner } { call(.Execute, error, [statement, out, rows, 0, 0]) } }
+@c_fn("adbc_blood_statement_execute_partitions")
+pub fn c_statement_execute_partitions(_statement: u64, _schema: u64, _partitions: u64, _rows: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_statement_get_parameter_schema")
+pub fn c_statement_get_parameter_schema(_statement: u64, _out: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_statement_new")
+pub fn c_statement_new(connection: u64, statement: u64, error: u64) -> u8 { provide { Inner } { call(.StatementNew, error, [connection, statement, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_prepare")
+pub fn c_statement_prepare(statement: u64, error: u64) -> u8 { provide { Inner } { call(.Prepare, error, [statement, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_release")
+pub fn c_statement_release(statement: u64, error: u64) -> u8 { provide { Inner } { call(.StatementRelease, error, [statement, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_set_option")
+pub fn c_statement_set_option(statement: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.StatementSet, error, [statement, key, value, 0, 0]) } }
+@c_fn("adbc_blood_statement_set_sql_query")
+pub fn c_statement_set_sql_query(statement: u64, sql: u64, error: u64) -> u8 { provide { Inner } { call(.SetSql, error, [statement, sql, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_set_substrait_plan")
+pub fn c_statement_set_substrait_plan(_statement: u64, _plan: u64, _len: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_database_get_option")
+pub fn c_database_get_option(database: u64, key: u64, value: u64, len: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseGet, error, [database, key, value, len, 0]) } }
+@c_fn("adbc_blood_database_get_option_bytes")
+pub fn c_database_get_option_bytes(_database: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_database_get_option_double")
+pub fn c_database_get_option_double(_database: u64, _key: u64, _value: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_database_get_option_int")
+pub fn c_database_get_option_int(database: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.DatabaseGetInt, error, [database, key, value, 0, 0]) } }
+@c_fn("adbc_blood_database_set_option_bytes")
+pub fn c_database_set_option_bytes(_database: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_database_set_option_double")
+pub fn c_database_set_option_double(_database: u64, _key: u64, _value: f64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_database_set_option_int")
+pub fn c_database_set_option_int(database: u64, key: u64, value: i64, error: u64) -> u8 { provide { Inner } { call(.DatabaseSetInt, error, [database, key, value.to_u64(), 0, 0]) } }
+@c_fn("adbc_blood_connection_cancel")
+pub fn c_connection_cancel(connection: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionCancel, error, [connection, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_connection_get_option")
+pub fn c_connection_get_option(connection: u64, key: u64, value: u64, len: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionGet, error, [connection, key, value, len, 0]) } }
+@c_fn("adbc_blood_connection_get_option_bytes")
+pub fn c_connection_get_option_bytes(_connection: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_connection_get_option_double")
+pub fn c_connection_get_option_double(_connection: u64, _key: u64, _value: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_connection_get_option_int")
+pub fn c_connection_get_option_int(connection: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.ConnectionGetInt, error, [connection, key, value, 0, 0]) } }
+@c_fn("adbc_blood_connection_get_statistics")
+pub fn c_connection_get_statistics(_connection: u64, _catalog: u64, _db_schema: u64, _table: u64, _approximate: u8, _out: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_connection_get_statistic_names")
+pub fn c_connection_get_statistic_names(_connection: u64, _out: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_connection_set_option_bytes")
+pub fn c_connection_set_option_bytes(_connection: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_connection_set_option_double")
+pub fn c_connection_set_option_double(_connection: u64, _key: u64, _value: f64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_connection_set_option_int")
+pub fn c_connection_set_option_int(connection: u64, key: u64, value: i64, error: u64) -> u8 { provide { Inner } { call(.ConnectionSetInt, error, [connection, key, value.to_u64(), 0, 0]) } }
+@c_fn("adbc_blood_statement_cancel")
+pub fn c_statement_cancel(statement: u64, error: u64) -> u8 { provide { Inner } { call(.StatementCancel, error, [statement, 0, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_execute_schema")
+pub fn c_statement_execute_schema(statement: u64, out: u64, error: u64) -> u8 { provide { Inner } { call(.ExecuteSchema, error, [statement, out, 0, 0, 0]) } }
+@c_fn("adbc_blood_statement_get_option")
+pub fn c_statement_get_option(statement: u64, key: u64, value: u64, len: u64, error: u64) -> u8 { provide { Inner } { call(.StatementGet, error, [statement, key, value, len, 0]) } }
+@c_fn("adbc_blood_statement_get_option_bytes")
+pub fn c_statement_get_option_bytes(_statement: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_statement_get_option_double")
+pub fn c_statement_get_option_double(_statement: u64, _key: u64, _value: u64, error: u64) -> u8 { provide { Inner } { call(.NoOption, error, [0; 5]) } }
+@c_fn("adbc_blood_statement_get_option_int")
+pub fn c_statement_get_option_int(statement: u64, key: u64, value: u64, error: u64) -> u8 { provide { Inner } { call(.StatementGetInt, error, [statement, key, value, 0, 0]) } }
+@c_fn("adbc_blood_statement_set_option_bytes")
+pub fn c_statement_set_option_bytes(_statement: u64, _key: u64, _value: u64, _len: u64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_statement_set_option_double")
+pub fn c_statement_set_option_double(_statement: u64, _key: u64, _value: f64, error: u64) -> u8 { provide { Inner } { refuse(error) } }
+@c_fn("adbc_blood_statement_set_option_int")
+pub fn c_statement_set_option_int(statement: u64, key: u64, value: i64, error: u64) -> u8 { provide { Inner } { call(.StatementSetInt, error, [statement, key, value.to_u64(), 0, 0]) } }
+
+priv shareable extern service Table {
+    @c_symbol("adbc_blood_driver_release") fn driver_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_error_get_detail_count") fn error_get_detail_count() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_error_get_detail") fn error_get_detail() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_error_from_array_stream") fn error_from_array_stream() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_init") fn database_init() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_new") fn database_new() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_set_option") fn database_set_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_release") fn database_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_commit") fn connection_commit() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_info") fn connection_get_info() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_objects") fn connection_get_objects() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_table_schema") fn connection_get_table_schema() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_table_types") fn connection_get_table_types() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_init") fn connection_init() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_new") fn connection_new() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_set_option") fn connection_set_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_read_partition") fn connection_read_partition() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_release") fn connection_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_rollback") fn connection_rollback() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_bind") fn statement_bind() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_bind_stream") fn statement_bind_stream() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_execute_query") fn statement_execute_query() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_execute_partitions") fn statement_execute_partitions() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_get_parameter_schema") fn statement_get_parameter_schema() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_new") fn statement_new() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_prepare") fn statement_prepare() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_release") fn statement_release() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_option") fn statement_set_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_sql_query") fn statement_set_sql_query() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_substrait_plan") fn statement_set_substrait_plan() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_get_option") fn database_get_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_get_option_bytes") fn database_get_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_get_option_double") fn database_get_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_get_option_int") fn database_get_option_int() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_set_option_bytes") fn database_set_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_set_option_double") fn database_set_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_database_set_option_int") fn database_set_option_int() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_cancel") fn connection_cancel() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_option") fn connection_get_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_option_bytes") fn connection_get_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_option_double") fn connection_get_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_option_int") fn connection_get_option_int() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_statistics") fn connection_get_statistics() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_get_statistic_names") fn connection_get_statistic_names() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_set_option_bytes") fn connection_set_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_set_option_double") fn connection_set_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_connection_set_option_int") fn connection_set_option_int() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_cancel") fn statement_cancel() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_execute_schema") fn statement_execute_schema() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_get_option") fn statement_get_option() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_get_option_bytes") fn statement_get_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_get_option_double") fn statement_get_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_get_option_int") fn statement_get_option_int() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_option_bytes") fn statement_set_option_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_option_double") fn statement_set_option_double() -> std.ffi.CFn<u64>;
+    @c_symbol("adbc_blood_statement_set_option_int") fn statement_set_option_int() -> std.ffi.CFn<u64>;
+}
+
+/// The 29 words of ADBC 1.0.0's `AdbcDriver`. Words 0 and 1 belong to the driver and its manager.
+priv fn fill_1_0(driver: u64) needs { Table, std.Unsafe } {
+    arrow.cabi.put<u64>(driver, 0)
+    arrow.cabi.put<u64>(driver + 16, Table.driver_release().raw())
+    arrow.cabi.put<u64>(driver + 3 * 8, Table.database_init().raw())
+    arrow.cabi.put<u64>(driver + 4 * 8, Table.database_new().raw())
+    arrow.cabi.put<u64>(driver + 5 * 8, Table.database_set_option().raw())
+    arrow.cabi.put<u64>(driver + 6 * 8, Table.database_release().raw())
+    arrow.cabi.put<u64>(driver + 7 * 8, Table.connection_commit().raw())
+    arrow.cabi.put<u64>(driver + 8 * 8, Table.connection_get_info().raw())
+    arrow.cabi.put<u64>(driver + 9 * 8, Table.connection_get_objects().raw())
+    arrow.cabi.put<u64>(driver + 10 * 8, Table.connection_get_table_schema().raw())
+    arrow.cabi.put<u64>(driver + 11 * 8, Table.connection_get_table_types().raw())
+    arrow.cabi.put<u64>(driver + 12 * 8, Table.connection_init().raw())
+    arrow.cabi.put<u64>(driver + 13 * 8, Table.connection_new().raw())
+    arrow.cabi.put<u64>(driver + 14 * 8, Table.connection_set_option().raw())
+    arrow.cabi.put<u64>(driver + 15 * 8, Table.connection_read_partition().raw())
+    arrow.cabi.put<u64>(driver + 16 * 8, Table.connection_release().raw())
+    arrow.cabi.put<u64>(driver + 17 * 8, Table.connection_rollback().raw())
+    arrow.cabi.put<u64>(driver + 18 * 8, Table.statement_bind().raw())
+    arrow.cabi.put<u64>(driver + 19 * 8, Table.statement_bind_stream().raw())
+    arrow.cabi.put<u64>(driver + 20 * 8, Table.statement_execute_query().raw())
+    arrow.cabi.put<u64>(driver + 21 * 8, Table.statement_execute_partitions().raw())
+    arrow.cabi.put<u64>(driver + 22 * 8, Table.statement_get_parameter_schema().raw())
+    arrow.cabi.put<u64>(driver + 23 * 8, Table.statement_new().raw())
+    arrow.cabi.put<u64>(driver + 24 * 8, Table.statement_prepare().raw())
+    arrow.cabi.put<u64>(driver + 25 * 8, Table.statement_release().raw())
+    arrow.cabi.put<u64>(driver + 26 * 8, Table.statement_set_option().raw())
+    arrow.cabi.put<u64>(driver + 27 * 8, Table.statement_set_sql_query().raw())
+    arrow.cabi.put<u64>(driver + 28 * 8, Table.statement_set_substrait_plan().raw())
+}
+
+/// The 29 words 1.1.0 adds.
+priv fn fill_1_1(driver: u64) needs { Table, std.Unsafe } {
+    arrow.cabi.put<u64>(driver + 29 * 8, Table.error_get_detail_count().raw())
+    arrow.cabi.put<u64>(driver + 30 * 8, Table.error_get_detail().raw())
+    arrow.cabi.put<u64>(driver + 31 * 8, Table.error_from_array_stream().raw())
+    arrow.cabi.put<u64>(driver + 32 * 8, Table.database_get_option().raw())
+    arrow.cabi.put<u64>(driver + 33 * 8, Table.database_get_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 34 * 8, Table.database_get_option_double().raw())
+    arrow.cabi.put<u64>(driver + 35 * 8, Table.database_get_option_int().raw())
+    arrow.cabi.put<u64>(driver + 36 * 8, Table.database_set_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 37 * 8, Table.database_set_option_double().raw())
+    arrow.cabi.put<u64>(driver + 38 * 8, Table.database_set_option_int().raw())
+    arrow.cabi.put<u64>(driver + 39 * 8, Table.connection_cancel().raw())
+    arrow.cabi.put<u64>(driver + 40 * 8, Table.connection_get_option().raw())
+    arrow.cabi.put<u64>(driver + 41 * 8, Table.connection_get_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 42 * 8, Table.connection_get_option_double().raw())
+    arrow.cabi.put<u64>(driver + 43 * 8, Table.connection_get_option_int().raw())
+    arrow.cabi.put<u64>(driver + 44 * 8, Table.connection_get_statistics().raw())
+    arrow.cabi.put<u64>(driver + 45 * 8, Table.connection_get_statistic_names().raw())
+    arrow.cabi.put<u64>(driver + 46 * 8, Table.connection_set_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 47 * 8, Table.connection_set_option_double().raw())
+    arrow.cabi.put<u64>(driver + 48 * 8, Table.connection_set_option_int().raw())
+    arrow.cabi.put<u64>(driver + 49 * 8, Table.statement_cancel().raw())
+    arrow.cabi.put<u64>(driver + 50 * 8, Table.statement_execute_schema().raw())
+    arrow.cabi.put<u64>(driver + 51 * 8, Table.statement_get_option().raw())
+    arrow.cabi.put<u64>(driver + 52 * 8, Table.statement_get_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 53 * 8, Table.statement_get_option_double().raw())
+    arrow.cabi.put<u64>(driver + 54 * 8, Table.statement_get_option_int().raw())
+    arrow.cabi.put<u64>(driver + 55 * 8, Table.statement_set_option_bytes().raw())
+    arrow.cabi.put<u64>(driver + 56 * 8, Table.statement_set_option_double().raw())
+    arrow.cabi.put<u64>(driver + 57 * 8, Table.statement_set_option_int().raw())
+}
+
+/// Fills `driver` for ADBC 1.0.0 or 1.1.0, writing nothing past the end of the version asked for.
+@export("AdbcDriverInit")
+pub fn driver_init(version: i32, driver: u64, error: u64) -> u8 {
+    if driver == 0 { return adbc.Status.InvalidArgument.code() }
+    if version != 1_000_000 && version != 1_001_000 { return provide { Inner } { refuse(error) } }
+    provide { Table, Loader, arrow.cabi.Heap, std.Unsafe } {
+        if !stay_loaded() { return adbc.Status.Internal.code() }
+        fill_1_0(driver)
+        if version == 1_001_000 { fill_1_1(driver) }
+    }
+    0
+}

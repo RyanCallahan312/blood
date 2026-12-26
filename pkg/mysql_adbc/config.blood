@@ -1,0 +1,185 @@
+/// How to reach a server, and `mysql://` URIs.
+namespace mysql_adbc
+
+/// `Required` always verifies the certificate chain and the host name. There is no mode that
+/// encrypts without verifying, and none that falls back to plaintext.
+@derive(Copy, Eq, Show)
+pub enum TlsMode { Disabled, Required }
+
+@derive(Copy, Eq, Show)
+pub enum Compression { Uncompressed, Zlib, Zstd }
+
+/// What to do with `0000-00-00` and other dates that aren't on the calendar.
+@derive(Copy, Eq, Show)
+pub enum InvalidDates { Error, Null }
+
+/// What a `DECIMAL` becomes. `Float64` keeps about 15 digits. `Decimal128` keeps every digit, and a value
+/// of more than 38 is an error.
+@derive(Copy, Eq, Show)
+pub enum Decimals { Float64, Decimal128 }
+
+pub struct Config {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 3306
+    /// A Unix socket path. When set, `host` and `port` are ignored.
+    pub socket: str = ""
+    pub user: str
+    pub password: str = ""
+    pub database: str = ""
+    pub tls: TlsMode = .Required
+    /// A PEM file of trust anchors. Empty uses the system's roots.
+    pub tls_ca_file: str = ""
+    /// The name the certificate must carry, when it isn't `host`.
+    pub tls_server_name: str = ""
+    pub compression: Compression = .Uncompressed
+    /// A PEM file holding the server's RSA public key. Lets full authentication encrypt the
+    /// password on plain TCP. The key must come from somewhere trusted, so the driver never asks
+    /// the server for it over the connection it is meant to protect.
+    pub server_public_key_file: str = ""
+    /// Covers dialling, TLS and authentication together. 0 waits forever.
+    pub connect_timeout_ms: u64 = 10_000
+    /// The largest single row or metadata packet accepted.
+    pub max_packet_bytes: u64 = 1_073_741_824
+    /// Puts MySQL's own error text in `ServerError.message`. It can quote SQL and addresses.
+    pub expose_server_messages: bool = false
+}
+
+impl std.Show for Config {
+    /// Leaves out the password and the address.
+    fn show(x: Self, mut s: str) {
+        s.push("mysql_adbc.Config { tls: ${x.tls}, compression: ${x.compression}, connect_timeout_ms: ${x.connect_timeout_ms} }")
+    }
+}
+
+priv fn has_nul(s: str) -> bool {
+    let b: [u8] = s
+    std.bytes.find_byte(b, 0, b.len(), 0) < b.len()
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.user.len() == 0 { fail .Config("a user name is required") }
+    if has_nul(c.user) || has_nul(c.password) || has_nul(c.database) || has_nul(c.socket) || has_nul(c.host) {
+        fail .Config("NUL bytes are not allowed")
+    }
+    if c.socket.len() == 0 && (c.host.len() == 0 || c.port == 0) { fail .Config("a host and port, or a socket path, is required") }
+    if c.max_packet_bytes < 16_777_216 { fail .Config("max_packet_bytes must be at least 16 MiB") }
+}
+
+priv fn decoded(raw: str) -> str from {} fails { Error } {
+    let out: str = ""
+    try { std.enc.push_percent_decode(mut out, raw)? } catch {
+        std.Malformed { .. } => fail Error.Config("the URI has a bad percent escape")
+    }
+    out
+}
+
+/// Sets one option by name, as a URI query or an ADBC option spells it. Answers false for a name
+/// it doesn't know. Client certificates are refused, never ignored.
+pub fn Config.set(mut c: Config, key: str, value: str) -> bool fails { Error } {
+    if key == "tls" {
+        c.tls = if value == "required" { .Required } else if value == "disabled" { .Disabled } else {
+            fail .Config("tls must be 'required' or 'disabled'")
+        }
+    } else if key == "tls_ca_file" {
+        c.tls_ca_file = value.clone()
+    } else if key == "tls_server_name" {
+        c.tls_server_name = value.clone()
+    } else if key == "tls_cert_file" || key == "tls_key_file" {
+        fail .Unsupported("client certificates")
+    } else if key == "compression" {
+        c.compression = if value == "none" { .Uncompressed } else if value == "zlib" { .Zlib } else if value == "zstd" { .Zstd } else {
+            fail .Config("compression must be 'none', 'zlib' or 'zstd'")
+        }
+    } else if key == "server_public_key_file" {
+        c.server_public_key_file = value.clone()
+    } else if key == "socket" {
+        c.socket = value.clone()
+    } else if key == "connect_timeout_ms" {
+        c.connect_timeout_ms = parse_count(value, "connect_timeout_ms")?
+    } else if key == "max_packet_bytes" {
+        c.max_packet_bytes = parse_count(value, "max_packet_bytes")?
+    } else if key == "expose_server_messages" {
+        c.expose_server_messages = if value == "true" { true } else if value == "false" { false } else {
+            fail .Config("expose_server_messages must be 'true' or 'false'")
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn parse_count(value: str, name: str) -> u64 fails { Error } {
+    try { std.num.parse_u64(value)? } catch { _ => fail .Config("$name must be a whole number") }
+}
+
+/// Reads `mysql://user:password@host:port/database?tls=required`, or
+/// `mysql://user@(/path/to/socket)/database` for a Unix socket. Errors never quote the URI.
+pub fn Config.from_uri(uri: str) -> Config fails { Error } {
+    let scheme: str = "mysql://"
+    if !uri.starts_with(scheme) { fail .Config("the URI must start with mysql://") }
+    let rest: str = uri[scheme.len()..]
+    let query: str = ""
+    let q: u64 = std.bytes.find_byte(rest, 0, rest.len(), '?')
+    if q < rest.len() {
+        query = rest[q + 1..].clone()
+        rest = rest[..q]
+    }
+    let c = Config { user: "" }
+    let at: u64 = last_index(rest, '@')
+    if at < rest.len() {
+        let who: str = rest[..at]
+        let colon: u64 = std.bytes.find_byte(who, 0, who.len(), ':')
+        c.user = decoded(who[..colon])?
+        if colon < who.len() { c.password = decoded(who[colon + 1..])? }
+        rest = rest[at + 1..]
+    }
+    let address: str = ""
+    if rest.starts_with("(") {
+        let close: u64 = std.bytes.find_byte(rest, 0, rest.len(), ')')
+        if close == rest.len() { fail .Config("the socket path has no closing parenthesis") }
+        c.socket = decoded(rest[1..close])?
+        // A socket never leaves the machine. `?tls=required` still turns TLS on.
+        c.tls = .Disabled
+        rest = rest[close + 1..]
+        if rest.len() > 0 && !rest.starts_with("/") { fail .Config("unexpected text after the socket path") }
+    } else {
+        let slash: u64 = std.bytes.find_byte(rest, 0, rest.len(), '/')
+        address = rest[..slash].clone()
+        rest = rest[slash..]
+    }
+    if rest.len() > 1 { c.database = decoded(rest[1..])? }
+    if c.socket.len() == 0 { set_address(mut c, address)? }
+    for pair in query.split("&") {
+        if pair.len() == 0 { continue }
+        let eq: u64 = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        if eq == pair.len() { fail .Config("a URI option has no value") }
+        let key: str = decoded(pair[..eq])?
+        if !c.set(key, decoded(pair[eq + 1..])?)? { fail .Config("unknown URI option") }
+    }
+    c.validate()?
+    c
+}
+
+priv fn last_index(s: str, b: u8) -> u64 {
+    match std.bytes.rfind_byte(s, b) { .Some(i) => i, .None => s.len() }
+}
+
+priv fn set_address(mut c: Config, address: str) fails { Error } {
+    let host_end: u64 = address.len()
+    if address.starts_with("[") {
+        let close: u64 = std.bytes.find_byte(address, 0, address.len(), ']')
+        if close == address.len() { fail .Config("the IPv6 address has no closing bracket") }
+        c.host = address[1..close].clone()
+        host_end = close + 1
+    } else {
+        host_end = std.bytes.find_byte(address, 0, address.len(), ':')
+        c.host = decoded(address[..host_end])?
+    }
+    if host_end < address.len() {
+        if address.byte(host_end) != ':' { fail .Config("the URI's port is malformed") }
+        let port: u64 = parse_count(address[host_end + 1..], "the port")?
+        if port == 0 || port > 65_535 { fail .Config("the port is out of range") }
+        c.port = port.to_u16()
+    }
+    if c.host.len() == 0 { fail .Config("the URI has no host") }
+}

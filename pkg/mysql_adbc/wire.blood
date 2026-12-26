@@ -1,0 +1,250 @@
+/// MySQL protocol payloads: reading and writing the bytes inside a packet. Pure; no I/O.
+namespace mysql_adbc
+
+priv const CAP_LONG_PASSWORD: u32 = 0x1
+priv const CAP_LONG_FLAG: u32 = 0x4
+priv const CAP_CONNECT_WITH_DB: u32 = 0x8
+priv const CAP_COMPRESS: u32 = 0x20
+priv const CAP_PROTOCOL_41: u32 = 0x200
+priv const CAP_SSL: u32 = 0x800
+priv const CAP_TRANSACTIONS: u32 = 0x2000
+priv const CAP_SECURE_CONNECTION: u32 = 0x8000
+priv const CAP_PLUGIN_AUTH: u32 = 0x8_0000
+priv const CAP_PLUGIN_AUTH_LENENC: u32 = 0x20_0000
+priv const CAP_DEPRECATE_EOF: u32 = 0x100_0000
+priv const CAP_ZSTD: u32 = 0x400_0000
+
+/// Never offered: `LOCAL_FILES` (0x80) would let a server read client files, and
+/// `MULTI_STATEMENTS` would let one string carry two commands.
+priv const CAP_BASE: u32 = CAP_LONG_PASSWORD | CAP_LONG_FLAG | CAP_PROTOCOL_41 | CAP_TRANSACTIONS
+    | CAP_SECURE_CONNECTION | CAP_PLUGIN_AUTH | CAP_PLUGIN_AUTH_LENENC | CAP_DEPRECATE_EOF
+
+/// `utf8mb4_0900_ai_ci`, which every MySQL 8 server has.
+priv const UTF8MB4: u8 = 255
+/// The `binary` pseudo character set: these bytes are not text.
+priv const CHARSET_BINARY: u16 = 63
+
+priv const COM_QUIT: u8 = 0x01
+priv const COM_QUERY: u8 = 0x03
+priv const COM_PING: u8 = 0x0e
+priv const COM_STMT_PREPARE: u8 = 0x16
+priv const COM_STMT_EXECUTE: u8 = 0x17
+priv const COM_STMT_CLOSE: u8 = 0x19
+
+priv const HEAD_OK: u8 = 0x00
+priv const HEAD_AUTH_MORE: u8 = 0x01
+priv const HEAD_LOCAL_INFILE: u8 = 0xfb
+priv const HEAD_EOF: u8 = 0xfe
+priv const HEAD_ERR: u8 = 0xff
+
+priv const STATUS_MORE_RESULTS: u16 = 0x0008
+
+priv const FLAG_NOT_NULL: u16 = 0x0001
+priv const FLAG_UNSIGNED: u16 = 0x0020
+
+@cold
+priv fn cut_short() -> Error { .Protocol("a packet ended early") }
+
+/// Reads forward through one payload, refusing to pass its end.
+@derive(Copy)
+priv struct Reader { priv at: u64 = 0 }
+
+@inline(always)
+priv fn Reader.need(r: Reader, b: [u8], n: u64) fails { Error } {
+    if n > b.len() - r.at { fail cut_short() }
+}
+@inline
+priv fn Reader.u8(mut r: Reader, b: [u8]) -> u8 fails { Error } {
+    r.need(b, 1)?
+    let v: u8 = b[r.at]
+    r.at += 1
+    v
+}
+@inline
+priv fn Reader.u16(mut r: Reader, b: [u8]) -> u16 fails { Error } {
+    r.need(b, 2)?
+    let v: u16 = std.bytes.load_u16_le(b, r.at)
+    r.at += 2
+    v
+}
+@inline
+priv fn Reader.u32(mut r: Reader, b: [u8]) -> u32 fails { Error } {
+    r.need(b, 4)?
+    let v: u32 = std.bytes.load_u32_le(b, r.at)
+    r.at += 4
+    v
+}
+@inline
+priv fn Reader.skip(mut r: Reader, b: [u8], n: u64) fails { Error } {
+    r.need(b, n)?
+    r.at += n
+}
+/// A length-encoded integer. 0xfb (NULL) and 0xff are refused.
+@inline
+priv fn read_lenenc(mut r: Reader, b: [u8]) -> u64 fails { Error } {
+    let head: u8 = r.u8(b)?
+    if head < 0xfb { return head.to_u64() }
+    if head == 0xfc { return r.u16(b)?.to_u64() }
+    if head == 0xfd {
+        r.need(b, 3)?
+        let v: u32 = std.bytes.load_u24_le(b, r.at)
+        r.at += 3
+        return v.to_u64()
+    }
+    if head == 0xfe {
+        r.need(b, 8)?
+        let v: u64 = std.bytes.load_u64_le(b, r.at)
+        r.at += 8
+        return v
+    }
+    fail .Protocol("a length has a reserved prefix")
+}
+@inline
+priv fn read_lenenc_bytes(mut r: Reader, b: [u8]) -> [u8] from { b } fails { Error } {
+    let n: u64 = read_lenenc(mut r, b)?
+    r.need(b, n)?
+    let from: u64 = r.at
+    r.at += n
+    b[from..from + n]
+}
+/// Bytes up to a NUL, which is consumed.
+priv fn read_until_nul(mut r: Reader, b: [u8]) -> [u8] from { b } fails { Error } {
+    let from: u64 = r.at
+    let end: u64 = std.bytes.find_byte(b, from, b.len(), 0)
+    if end == b.len() { fail cut_short() }
+    r.at = end + 1
+    b[from..end]
+}
+
+priv fn text(b: [u8]) -> str from {} { std.text.from_utf8_lossy(b) }
+
+priv struct Greeting {
+    priv version: str
+    priv connection_id: u32
+    priv scramble: std.bytes.Bytes
+    priv capabilities: u32
+    priv plugin: str
+}
+
+/// `Protocol::HandshakeV10`.
+priv fn parse_greeting(b: [u8], expose: bool) -> Greeting fails { Error } {
+    if b.len() > 0 && b[0] == HEAD_ERR { fail .Server(parse_err(b, expose)?) }
+    let r = Reader {}
+    if r.u8(b)? != 10 { fail .Unsupported("this handshake version") }
+    let version: str = std.text.from_utf8_lossy(read_until_nul(mut r, b)?)
+    let connection_id: u32 = r.u32(b)?
+    let scramble = std.bytes.Bytes.with_capacity(20)
+    r.need(b, 8)?
+    scramble.push_bytes(b[r.at..r.at + 8])
+    r.skip(b, 9)?
+    let low: u32 = r.u16(b)?.to_u32()
+    r.skip(b, 3)?
+    let capabilities: u32 = low | (r.u16(b)?.to_u32() << 16)
+    if capabilities & CAP_BASE != CAP_BASE { fail .Unsupported("this server version: it lacks MySQL 8 capabilities") }
+    let auth_len: u64 = r.u8(b)?.to_u64()
+    r.skip(b, 10)?
+    let part2: u64 = std.num.max<u64>(13, auth_len.saturating_sub(8))
+    r.need(b, part2)?
+    if part2 < 13 || auth_len < 21 { fail .Protocol("the scramble is too short") }
+    scramble.push_bytes(b[r.at..r.at + 12])
+    r.skip(b, part2)?
+    let plugin: str = text(read_until_nul(mut r, b)?)
+    Greeting { version, connection_id, scramble, capabilities, plugin }
+}
+
+/// An `ERR` packet, head byte included. Before the handshake ends there is no SQLSTATE.
+priv fn parse_err(b: [u8], expose: bool) -> ServerError fails { Error } {
+    let r = Reader {}
+    r.skip(b, 1)?
+    let code: u16 = r.u16(b)?
+    let sqlstate: str = "HY000"
+    if b.len() >= r.at + 6 && b[r.at] == '#' {
+        sqlstate = text(b[r.at + 1..r.at + 6])
+        r.skip(b, 6)?
+    }
+    ServerError { code, sqlstate, message: if expose { text(b[r.at..]) } else { "" } }
+}
+
+@derive(Copy)
+priv struct OkPacket { priv affected_rows: u64, priv status: u16 }
+
+priv fn parse_ok(b: [u8]) -> OkPacket fails { Error } {
+    let r = Reader {}
+    r.skip(b, 1)?
+    let affected_rows: u64 = read_lenenc(mut r, b)?
+    let _ = read_lenenc(mut r, b)?
+    OkPacket { affected_rows, status: r.u16(b)? }
+}
+
+/// One result column, as `Protocol::ColumnDefinition41` describes it.
+pub struct ColumnDef {
+    pub name: str
+    pub kind: u8
+    pub flags: u16
+    pub charset: u16
+    /// How many characters a value needs at most when printed.
+    pub length: u32
+    pub decimals: u8
+}
+
+priv fn parse_column(b: [u8]) -> ColumnDef fails { Error } {
+    let r = Reader {}
+    for _ in 0..4u64 { let _ = read_lenenc_bytes(mut r, b)? }
+    let name: str = text(read_lenenc_bytes(mut r, b)?)
+    let _ = read_lenenc_bytes(mut r, b)?
+    if read_lenenc(mut r, b)? < 12 { fail cut_short() }
+    let charset: u16 = r.u16(b)?
+    let length: u32 = r.u32(b)?
+    let kind: u8 = r.u8(b)?
+    let flags: u16 = r.u16(b)?
+    ColumnDef { name, kind, flags, charset, length, decimals: r.u8(b)? }
+}
+
+@derive(Copy)
+priv struct Prepared { priv id: u32, priv columns: u16, priv params: u16 }
+
+priv fn parse_prepared(b: [u8]) -> Prepared fails { Error } {
+    let r = Reader {}
+    if r.u8(b)? != HEAD_OK { fail .Protocol("the server did not answer a prepare") }
+    let id: u32 = r.u32(b)?
+    let columns: u16 = r.u16(b)?
+    Prepared { id, columns, params: r.u16(b)? }
+}
+
+priv fn push_lenenc(mut out: std.bytes.Bytes, n: u64) {
+    if n < 0xfb {
+        out.push_byte(n.to_u8())
+    } else if n < 0x1_0000 {
+        out.push_byte(0xfc)
+        out.push_u16_le(n.to_u16())
+    } else if n < 0x100_0000 {
+        out.push_byte(0xfd)
+        out.push_u24_le(n.to_u32())
+    } else {
+        out.push_byte(0xfe)
+        out.push_u64_le(n)
+    }
+}
+
+/// The 32 bytes both `SSLRequest` and `HandshakeResponse41` start with.
+priv fn push_client_head(mut out: std.bytes.Bytes, capabilities: u32) {
+    out.push_u32_le(capabilities)
+    out.push_u32_le(0x4000_0000)
+    out.push_byte(UTF8MB4)
+    out.resize(out.len() + 23, 0)
+}
+
+priv fn push_handshake_response(mut out: std.bytes.Bytes, capabilities: u32, c: Config, proof: [u8]) {
+    push_client_head(mut out, capabilities)
+    out.push_str(c.user)
+    out.push_byte(0)
+    push_lenenc(mut out, proof.len())
+    out.push_bytes(proof)
+    if capabilities & CAP_CONNECT_WITH_DB != 0 {
+        out.push_str(c.database)
+        out.push_byte(0)
+    }
+    out.push_str(CACHING_SHA2)
+    out.push_byte(0)
+    if capabilities & CAP_ZSTD != 0 { out.push_byte(3) }
+}

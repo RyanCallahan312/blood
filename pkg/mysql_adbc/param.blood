@@ -1,0 +1,128 @@
+/// Bound parameters, sent as typed binary values beside the statement. They are never put into
+/// SQL text, so no quoting rule or `sql_mode` can turn a value into syntax.
+namespace mysql_adbc
+
+pub enum Param {
+    Null
+    Int(i64)
+    UInt(u64)
+    Double(f64)
+    Text(str)
+    Bytes(Vec<u8>)
+    /// A decimal number written out, such as `-12.50`.
+    Decimal(str)
+    /// Days since 1970-01-01.
+    Date(i32)
+    /// Microseconds since 1970-01-01T00:00:00, with no time zone.
+    DateTime(i64)
+    /// Microseconds, at most 838:59:59.999999 either way.
+    Time(i64)
+}
+
+priv const DAY_US: i64 = 86_400_000_000
+
+/// `COM_STMT_EXECUTE` with no cursor, so the server streams rows as it finds them.
+priv fn push_execute(mut out: std.bytes.Bytes, statement: u32, params: [Param]) fails { Error } {
+    out.push_byte(COM_STMT_EXECUTE)
+    out.push_u32_le(statement)
+    out.push_byte(0)
+    out.push_u32_le(1)
+    if params.len() == 0 { return }
+    let nulls: u64 = out.len()
+    out.resize(nulls + (params.len() + 7) / 8, 0)
+    out.push_byte(1)
+    for i in 0..params.len() {
+        if params[i] is .Null { out.set(nulls + i / 8, out.byte(nulls + i / 8) | (1u8 << (i % 8).to_u8())) }
+        out.push_u16_le(param_type(params[i]))
+    }
+    for i in 0..params.len() { push_param(mut out, params[i])? }
+}
+
+priv fn param_type(p: Param) -> u16 {
+    match p {
+        .Null => 0x06
+        .Int(_) => 0x08
+        .UInt(_) => 0x8008
+        .Double(_) => 0x05
+        .Text(_) => 0xfd
+        .Bytes(_) => 0xfc
+        .Decimal(_) => 0xf6
+        .Date(_) => 0x0a
+        .DateTime(_) => 0x0c
+        .Time(_) => 0x0b
+    }
+}
+
+priv fn push_param(mut out: std.bytes.Bytes, p: Param) fails { Error } {
+    match p {
+        .Null => {}
+        .Int(v) => out.push_u64_le(v.to_u64())
+        .UInt(v) => out.push_u64_le(v)
+        .Double(v) => out.push_u64_le(v.to_bits())
+        .Text(v) | .Decimal(v) => {
+            push_lenenc(mut out, v.len())
+            out.push_str(v)
+        }
+        .Bytes(v) => {
+            push_lenenc(mut out, v.len())
+            out.push_bytes(v)
+        }
+        .Date(days) => {
+            out.push_byte(4)
+            push_ymd(mut out, days.to_i64())?
+        }
+        .DateTime(us) => {
+            let in_day: i64 = std.i64.rem_floor(us, DAY_US)
+            out.push_byte(11)
+            push_ymd(mut out, std.i64.div_floor(us, DAY_US))?
+            push_clock(mut out, in_day)
+        }
+        .Time(us) => {
+            // The server would clamp a longer time without saying so.
+            if us > MAX_TIME_US || us < -MAX_TIME_US { fail .Value("a time parameter is outside 838:59:59.999999") }
+            let size: i64 = if us < 0 { -us } else { us }
+            out.push_byte(12)
+            out.push_byte(if us < 0 { 1 } else { 0 })
+            out.push_u32_le((size / DAY_US).to_u32())
+            push_clock(mut out, size % DAY_US)
+        }
+    }
+}
+
+priv const MAX_TIME_US: i64 = 3_020_399_999_999
+
+priv fn push_clock(mut out: std.bytes.Bytes, us: i64) {
+    let secs: i64 = us / 1_000_000
+    out.push_byte((secs / 3600).to_u8())
+    out.push_byte((secs / 60 % 60).to_u8())
+    out.push_byte((secs % 60).to_u8())
+    out.push_u32_le((us % 1_000_000).to_u32())
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+@inline
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2 { year - 1 } else { year }
+    // January and February of year 0 count as year -1.
+    let era: i64 = std.i64.div_floor(y, 400)
+    let yoe: i64 = y - era * 400
+    let mp: i64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + day - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn push_ymd(mut out: std.bytes.Bytes, days: i64) fails { Error } {
+    // MySQL dates run from year 0 to 9999.
+    if days < -719_528 || days > 2_932_896 { fail .Value("a date parameter is outside years 0 to 9999") }
+    let z: i64 = days + 719_468
+    let era: i64 = std.i64.div_floor(z, 146_097)
+    let doe: i64 = z - era * 146_097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    out.push_u16_le(year.to_u16())
+    out.push_byte(month.to_u8())
+    out.push_byte((doy - (153 * mp + 2) / 5 + 1).to_u8())
+}

@@ -1,0 +1,36 @@
+/// `caching_sha2_password`, the default since MySQL 8.0.
+namespace mysql_adbc
+
+priv const CACHING_SHA2: str = "caching_sha2_password"
+priv const FAST_AUTH_OK: u8 = 0x03
+priv const FULL_AUTH: u8 = 0x04
+
+/// The fast proof: SHA256(password) xor SHA256(SHA256(SHA256(password)) + scramble). Empty for an
+/// empty password. The server can check it only if it has cached this account.
+priv fn sha2_proof(password: str, scramble: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if password.len() == 0 { return out }
+    let stage1: [u8; 32] = std.crypto.sha256(password)
+    defer std.mem.volatile_zero(mut stage1)
+    let stage2: [u8; 32] = std.crypto.sha256(stage1)
+    let h = std.crypto.Sha256.new()
+    h.update(stage2)
+    h.update(scramble)
+    let mix: [u8; 32] = h.finish()
+    for i in 0..32u64 { out.push(stage1[i] ^ mix[i]) }
+    out
+}
+
+/// The NUL-terminated password xored with the repeating scramble, then RSA-OAEP encrypted: what
+/// full authentication sends when nothing else encrypts the connection.
+priv fn encrypted_password(password: str, scramble: [u8], key_pem: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    if scramble.len() == 0 { fail .Protocol("the scramble is empty") }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(password.len() + 1)
+    defer plain.zeroize()
+    for i in 0..password.len() { plain.push_byte(password.byte(i) ^ scramble[i % scramble.len()]) }
+    plain.push_byte(scramble[password.len() % scramble.len()])
+    let seed: Vec<u8> = try { std.sys.Random.bytes(20)? } catch { _ => fail .Auth("no randomness for RSA padding") }
+    try { tls.rsa_oaep_sha1_encrypt_pem(key_pem, plain.view_of(), seed)? } catch {
+        _ => fail .Auth("the server public key file is not a usable RSA public key, or the password is too long for it")
+    }
+}

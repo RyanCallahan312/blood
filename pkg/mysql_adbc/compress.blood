@@ -1,0 +1,75 @@
+/// The compressed protocol: packets carried inside numbered, optionally compressed frames. Pure.
+///
+/// Requests go out in uncompressed frames, which the protocol allows: they are tiny.
+namespace mysql_adbc
+
+priv struct Squeeze {
+    priv mode: Compression
+    priv sequence: u8
+    priv raw: std.bytes.Bytes
+    priv opened: Vec<u8>
+    priv zlib: std.compress.deflate.InflateScratch
+    priv zstd: std.compress.zstd.DecompressScratch
+}
+
+priv fn squeeze_new(mode: Compression) -> Squeeze {
+    Squeeze {
+        mode, sequence: 0, raw: std.bytes.Bytes.new(), opened: [],
+        zlib: std.compress.deflate.InflateScratch.new(), zstd: std.compress.zstd.DecompressScratch.new(),
+    }
+}
+
+/// Wraps a new command's packets in frames numbered from 0.
+priv fn squeeze_frame(mut s: Squeeze, packets: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(packets.len() + 7)
+    s.sequence = 0
+    let at: u64 = 0
+    while at < packets.len() {
+        let n: u64 = std.num.min<u64>(packets.len() - at, MAX_CHUNK)
+        out.push_u24_le(n.to_u32())
+        out.push_byte(s.sequence)
+        out.push_u24_le(0)
+        out.push_bytes(packets[at..at + n])
+        s.sequence = after(s.sequence)
+        at += n
+    }
+    out
+}
+
+/// The sequence number after `n`, which wraps at 255.
+@inline(always)
+priv fn after(n: u8) -> u8 { if n == 255 { 0 } else { n + 1 } }
+
+@cold
+priv fn damaged() -> Error { .Protocol("a compressed frame is damaged") }
+
+/// Unwraps every whole frame received into `into`. Answers false when there was none.
+priv fn squeeze_open(mut s: Squeeze, mut into: std.bytes.Bytes) -> bool fails { Error } {
+    let at: u64 = 0
+    while s.raw.len() - at >= 7 {
+        let raw: [u8] = s.raw.view_of()
+        let len: u64 = std.bytes.load_u24_le(raw, at).to_u64()
+        let plain: u64 = std.bytes.load_u24_le(raw, at + 4).to_u64()
+        if raw.len() - at - 7 < len { break }
+        if raw[at + 3] != s.sequence { fail .Protocol("compressed frames arrived out of order") }
+        s.sequence = after(s.sequence)
+        let body: [u8] = raw[at + 7..at + 7 + len]
+        at += 7 + len
+        if plain == 0 {
+            into.push_bytes(body)
+            continue
+        }
+        s.opened.clear()
+        let size: u64 = if s.mode is .Zlib {
+            let options = std.compress.deflate.Options { max_out: plain, size_hint: plain }
+            try { std.compress.deflate.inflate_zlib_with_scratch_into(body, options, mut s.zlib, mut s.opened)? } catch { _ => fail damaged() }
+        } else {
+            try { std.compress.zstd.decompress_with_scratch_into(body, plain, mut s.zstd, mut s.opened)? } catch { _ => fail damaged() }
+        }
+        if size != plain { fail damaged() }
+        into.push_bytes(s.opened)
+    }
+    if at == 0 { return false }
+    if at == s.raw.len() { s.raw.clear() } else { s.raw.consume(at) }
+    true
+}

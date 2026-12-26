@@ -1,0 +1,368 @@
+/// Binary protocol rows, decoded straight into Arrow buffers. Pure; no I/O.
+namespace mysql_adbc
+
+/// How one column's bytes are read.
+@derive(Copy, Eq, Show)
+priv enum Op {
+    I8, U8, I16, U16, I32, U32, I64, U64
+    Float, Double, Decimal, Exact
+    Date, DateTime, Time
+    Text, Blob
+    AlwaysNull
+}
+
+priv struct Column {
+    priv op: Op
+    priv decimals: u8
+    /// The digits an `Exact` column can hold.
+    priv precision: u8
+    /// Fixed-width values, or 32-bit offsets for text and binary.
+    priv fixed: std.bytes.Bytes
+    priv data: std.bytes.Bytes
+    /// One bit per row, set when valid. Empty until the first NULL.
+    priv validity: std.bytes.Bytes
+    priv nulls: u64
+}
+
+priv fn op_of(d: ColumnDef, decimals: Decimals) -> Op fails { Error } {
+    let unsigned: bool = d.flags & FLAG_UNSIGNED != 0
+    match d.kind {
+        0x01 => if unsigned { .U8 } else { .I8 }
+        0x02 => if unsigned { .U16 } else { .I16 }
+        0x0d => .U16
+        0x03 | 0x09 => if unsigned { .U32 } else { .I32 }
+        0x08 => if unsigned { .U64 } else { .I64 }
+        0x04 => .Float
+        0x05 => .Double
+        0x00 | 0xf6 => if decimals is .Float64 { .Decimal } else { .Exact }
+        0x0a | 0x0e => .Date
+        0x07 | 0x0c => .DateTime
+        0x0b => .Time
+        0x06 => .AlwaysNull
+        0xf5 | 0xf7 | 0xf8 => .Text
+        0x0f | 0xf9 | 0xfa | 0xfb | 0xfc | 0xfd | 0xfe => if d.charset == CHARSET_BINARY { .Blob } else { .Text }
+        0x10 | 0xf2 | 0xff => .Blob
+        _ => fail .Unsupported("a column has a type this client does not know")
+    }
+}
+
+/// How many digits a `DECIMAL` column has: its printed length without the point and the sign. Arrow has
+/// room for 38, and MySQL allows 65, so a wider column is declared as 38.
+priv fn precision_of(d: ColumnDef) -> u8 {
+    let point: u32 = if d.decimals > 0 { 1 } else { 0 }
+    let sign: u32 = if d.flags & FLAG_UNSIGNED == 0 { 1 } else { 0 }
+    let digits: u32 = d.length.saturating_sub(point + sign)
+    std.num.clamp<u32>(digits, std.num.clamp<u32>(d.decimals.to_u32(), 1, 38), 38).to_u8()
+}
+
+priv fn arrow_type(op: Op, precision: u8, scale: u8) -> arrow.DataType {
+    match op {
+        .Exact => .Decimal128 { precision, scale: scale.to_i8() }
+        .Float | .Double | .Decimal => .Float64
+        .Date => .Date32
+        .DateTime => .Timestamp { unit: .Microsecond, timezone: .None }
+        .Time => .Time64 { unit: .Microsecond }
+        .Text => .Utf8
+        .Blob => .Binary
+        .AlwaysNull => .Null
+        _ => .Int64
+    }
+}
+
+priv fn width(op: Op) -> u64 {
+    match op {
+        .Date | .Text | .Blob => 4
+        .AlwaysNull => 0
+        .Exact => 16
+        _ => 8
+    }
+}
+
+/// The Arrow schema of a result. Every field is nullable: MySQL's NOT NULL flag describes the
+/// source column, not the value an outer join or expression makes of it.
+pub fn schema_of(defs: [ColumnDef], decimals: Decimals) -> arrow.Schema fails { Error } {
+    let fields: Vec<arrow.Field> = Vec.with_capacity(defs.len())
+    for d in defs { fields.push(arrow.Field.new(d.name, arrow_type(op_of(d, decimals)?, precision_of(d), d.decimals), true)) }
+    arrow.Schema.new(move fields)
+}
+
+priv fn Column.new(d: ColumnDef, rows: u64, decimals: Decimals) -> Column fails { Error } {
+    let op: Op = op_of(d, decimals)?
+    let c = Column {
+        op, decimals: d.decimals, precision: precision_of(d), fixed: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(),
+        validity: std.bytes.Bytes.new(), nulls: 0,
+    }
+    c.reset(rows, 0)
+    c
+}
+
+priv fn Column.reset(mut c: Column, rows: u64, data_capacity: u64) {
+    let variable: bool = c.op is .Text | .Blob
+    c.fixed = std.bytes.Bytes.zeroed(width(c.op) * (if variable { rows + 1 } else { rows }))
+    c.data = if variable { std.bytes.Bytes.with_capacity(data_capacity) } else { std.bytes.Bytes.new() }
+    c.validity = std.bytes.Bytes.new()
+    c.nulls = 0
+}
+
+/// Everything about a result's rows, apart from where their bytes come from.
+priv struct Rows {
+    priv schema: arrow.Schema
+    priv columns: Vec<Column>
+    /// The rows in a full batch, and how many the current one has.
+    priv batch: u64
+    priv filled: u64
+    priv done: bool
+    priv dates: InvalidDates
+}
+
+priv fn rows_new(defs: [ColumnDef], batch: u64, dates: InvalidDates, decimals: Decimals) -> Rows fails { Error } {
+    let columns: Vec<Column> = Vec.with_capacity(defs.len())
+    for i in 0..defs.len() { columns.push(Column.new(defs[i], batch, decimals)?) }
+    Rows { schema: schema_of(defs, decimals)?, columns, batch, filled: 0, done: false, dates }
+}
+
+/// The result of a statement that returns no rows.
+priv fn rows_none() -> Rows {
+    Rows { schema: arrow.Schema.new([]), columns: [], batch: 1, filled: 0, done: true, dates: .Error }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Pull { NeedBytes, Full, End }
+
+/// Decodes every buffered packet it can, stopping at a full batch or the end of the result.
+priv fn rows_pull(mut r: Rows, mut inbox: Inbox, expose: bool) -> Pull fails { Error } {
+    while r.filled < r.batch {
+        let .Some(at) = inbox_pop(mut inbox)? else { return .NeedBytes }
+        let b: [u8] = inbox_view(inbox, at)
+        if b.len() == 0 { fail .Protocol("a row is empty") }
+        if b[0] == 0 {
+            decode_row(mut r.columns, r.filled, b, r.dates)?
+            r.filled += 1
+        } else {
+            check_end(b, expose)?
+            r.done = true
+            return .End
+        }
+    }
+    .Full
+}
+
+/// Reads the packet after the last row, and fails unless it says that the result is complete.
+priv fn check_end(b: [u8], expose: bool) fails { Error } {
+    if b[0] == HEAD_ERR { fail server_error(parse_err(b, expose)?) }
+    if b[0] != HEAD_EOF { fail .Protocol("a row has an unknown marker") }
+    if parse_ok(b)?.status & STATUS_MORE_RESULTS != 0 { fail .Unsupported("a statement with several results") }
+}
+
+/// `KILL QUERY` is how `Canceller` stops a statement, so its error reads as a cancellation.
+priv fn server_error(move e: ServerError) -> Error { if e.code == 1317 { .Cancelled } else { .Server(e) } }
+
+priv fn decode_row(mut columns: Vec<Column>, row: u64, b: [u8], dates: InvalidDates) fails { Error } {
+    let n: u64 = columns.len()
+    let at: u64 = 1 + (n + 9) / 8
+    if b.len() < at { fail cut_short() }
+    for i in 0..n {
+        let bit: u64 = i + 2
+        if (b[1 + bit / 8] >> (bit % 8).to_u8()) & 1 != 0 {
+            columns[i].set_null(row)
+        } else {
+            at = columns[i].decode(row, b, at, dates)?
+        }
+    }
+    if at != b.len() { fail .Protocol("a row is longer than its columns") }
+}
+
+@inline(always)
+priv fn need(b: [u8], at: u64, n: u64) fails { Error } {
+    if b.len() - at < n { fail cut_short() }
+}
+
+priv fn Column.set_null(mut c: Column, row: u64) {
+    if c.validity.len() == 0 {
+        let rows: u64 = if c.op is .Text | .Blob { c.fixed.len() / 4 - 1 } else if c.op is .AlwaysNull { 0 } else { c.fixed.len() / width(c.op) }
+        c.validity.resize((rows + 7) / 8, 0xff)
+    }
+    c.nulls += 1
+    if c.op is .AlwaysNull { return }
+    c.validity.set(row / 8, c.validity.byte(row / 8) & ~(1u8 << (row % 8).to_u8()))
+    if c.op is .Text | .Blob { c.fixed.put_u32_le((row + 1) * 4, c.data.len().to_u32()) }
+}
+
+/// Reads this column's value at `at` into `row`, and answers where the next value starts.
+@inline
+priv fn Column.decode(mut c: Column, row: u64, b: [u8], at: u64, dates: InvalidDates) -> u64 fails { Error } {
+    match c.op {
+        .I64 => { need(b, at, 8)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u64_le(b, at)); at + 8 }
+        .Double => { need(b, at, 8)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u64_le(b, at)); at + 8 }
+        .I32 => { need(b, at, 4)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u32_le(b, at).to_i32().to_i64().to_u64()); at + 4 }
+        .Float => {
+            need(b, at, 4)?
+            let v: f64 = float_as_printed(std.f32.from_bits(std.bytes.load_u32_le(b, at)), c.decimals)
+            c.fixed.put_u64_le(row * 8, v.to_bits())
+            at + 4
+        }
+        .Text | .Blob | .Decimal | .Exact => {
+            let r = Reader { at }
+            let v = read_lenenc_bytes(mut r, b)?
+            if c.op is .Exact {
+                let (low, high) = decimal_units(v, c.precision.to_u64(), c.decimals.to_u64())?
+                c.fixed.put_u64_le(row * 16, low)
+                c.fixed.put_u64_le(row * 16 + 8, high)
+            } else if c.op is .Decimal {
+                let .Ok(x) = (try std.num.parse_f64_bytes(v)) else { fail .Protocol("a DECIMAL is not a number") }
+                c.fixed.put_u64_le(row * 8, x.to_bits())
+            } else {
+                if c.data.len() + v.len() > 0x7fff_ffff { fail .Value("a batch holds over 2 GiB of text in one column; use smaller batches") }
+                c.data.push_bytes(v)
+                c.fixed.put_u32_le((row + 1) * 4, c.data.len().to_u32())
+            }
+            r.at
+        }
+        .U64 => {
+            need(b, at, 8)?
+            let v: u64 = std.bytes.load_u64_le(b, at)
+            if v > 0x7fff_ffff_ffff_ffff { fail .Value("a BIGINT UNSIGNED does not fit in Int64") }
+            c.fixed.put_u64_le(row * 8, v)
+            at + 8
+        }
+        .U32 => { need(b, at, 4)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u32_le(b, at).to_u64()); at + 4 }
+        .I16 => { need(b, at, 2)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u16_le(b, at).to_i16().to_i64().to_u64()); at + 2 }
+        .U16 => { need(b, at, 2)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u16_le(b, at).to_u64()); at + 2 }
+        .I8 => { need(b, at, 1)?; c.fixed.put_u64_le(row * 8, b[at].to_i8().to_i64().to_u64()); at + 1 }
+        .U8 => { need(b, at, 1)?; c.fixed.put_u64_le(row * 8, b[at].to_u64()); at + 1 }
+        .Date | .DateTime => {
+            let (days, micros, next) = read_date(b, at)?
+            if days == NOT_A_DATE {
+                if dates is .Error { fail .Value("a date is not on the calendar, such as 0000-00-00") }
+                c.set_null(row)
+            } else if c.op is .Date {
+                c.fixed.put_u32_le(row * 4, days.to_i32().to_u32())
+            } else {
+                c.fixed.put_u64_le(row * 8, (days * DAY_US + micros).to_u64())
+            }
+            next
+        }
+        .Time => {
+            let (micros, next) = read_time(b, at)?
+            c.fixed.put_u64_le(row * 8, micros.to_u64())
+            next
+        }
+        .AlwaysNull => fail .Protocol("a NULL column has a value")
+    }
+}
+
+/// A `DECIMAL`'s text as a count of its smallest unit: 128 bits in two's complement, low half first.
+priv fn decimal_units(text: [u8], precision: u64, scale: u64) -> (u64, u64) fails { Error } {
+    let from: u64 = if text.len() > 0 && text[0] == '-' { 1 } else { 0 }
+    let point: u64 = std.bytes.find_byte(text, from, text.len(), '.')
+    let places: u64 = if point < text.len() { text.len() - point - 1 } else { 0 }
+    if point == from || (point < text.len() && places == 0) || places > scale { fail .Protocol("a DECIMAL does not match its column") }
+    let digits: u64 = 0
+    let (low, high): (u64, u64) = (0, 0)
+    for i in from..text.len() + scale - places {
+        if i == point && i < text.len() { continue }
+        let c: u8 = if i < text.len() { text[i] } else { '0' }
+        if c < '0' || c > '9' { fail .Protocol("a DECIMAL is not a number") }
+        if digits > 0 || c != '0' { digits += 1 }
+        if digits > precision { fail .Value("a DECIMAL has more digits than Arrow's decimal128 keeps; use float64, or cast it to CHAR") }
+        // 38 digits stay under 2^127, so the high half can't overflow.
+        let units: u64 = low.wrapping_mul(10)
+        let sum: u64 = units.wrapping_add((c - '0').to_u64())
+        high = high * 10 + low.mul_hi(10) + (if sum < units { 1 } else { 0 })
+        low = sum
+    }
+    if from == 0 { return (low, high) }
+    (0u64.wrapping_sub(low), (~high).wrapping_add(if low == 0 { 1 } else { 0 }))
+}
+
+priv const NOT_A_DATE: i64 = std.i64.MIN
+
+/// A date's days since 1970, its microseconds into the day, and where the next value starts.
+@inline
+priv fn read_date(b: [u8], at: u64) -> (i64, i64, u64) fails { Error } {
+    need(b, at, 1)?
+    let len: u64 = b[at].to_u64()
+    let from: u64 = at + 1
+    need(b, from, len)?
+    if len == 0 { return (NOT_A_DATE, 0, from) }
+    if len != 4 && len != 7 && len != 11 { fail .Protocol("a date has an unknown length") }
+    let year: i64 = std.bytes.load_u16_le(b, from).to_i64()
+    let month: i64 = b[from + 2].to_i64()
+    let day: i64 = b[from + 3].to_i64()
+    let micros: i64 = 0
+    if len >= 7 { micros = clock_micros(b, from + 4)? }
+    if len == 11 { micros += fraction(b, from + 7)? }
+    if month < 1 || month > 12 || day < 1 || day > days_in(year, month) || year > 9999 { return (NOT_A_DATE, 0, from + len) }
+    (days_from_civil(year, month, day), micros, from + len)
+}
+
+priv fn days_in(year: i64, month: i64) -> i64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+@inline
+priv fn clock_micros(b: [u8], at: u64) -> i64 fails { Error } {
+    let (h, m, s): (i64, i64, i64) = (b[at].to_i64(), b[at + 1].to_i64(), b[at + 2].to_i64())
+    if h > 23 || m > 59 || s > 59 { fail .Protocol("a time of day is out of range") }
+    (h * 3600 + m * 60 + s) * 1_000_000
+}
+
+@inline
+priv fn fraction(b: [u8], at: u64) -> i64 fails { Error } {
+    let v: u32 = std.bytes.load_u32_le(b, at)
+    if v > 999_999 { fail .Protocol("a fraction of a second is out of range") }
+    v.to_i64()
+}
+
+/// A `TIME` as microseconds since midnight. MySQL's `TIME` is a duration from -838 to 838 hours;
+/// Arrow's is a time of day, so anything else fails.
+priv fn read_time(b: [u8], at: u64) -> (i64, u64) fails { Error } {
+    need(b, at, 1)?
+    let len: u64 = b[at].to_u64()
+    let from: u64 = at + 1
+    need(b, from, len)?
+    if len == 0 { return (0, from) }
+    if len != 8 && len != 12 { fail .Protocol("a time has an unknown length") }
+    if b[from] != 0 || std.bytes.load_u32_le(b, from + 1) != 0 { fail .Value("a TIME is outside 00:00:00 to 23:59:59.999999") }
+    let micros: i64 = clock_micros(b, from + 5)?
+    if len == 12 { micros += fraction(b, from + 8)? }
+    (micros, from + len)
+}
+
+/// Takes the rows decoded so far as a batch and starts the next.
+priv fn rows_take(mut r: Rows) -> arrow.RecordBatch fails { Error } {
+    let rows: u64 = r.filled
+    let arrays: Vec<arrow.Array> = Vec.with_capacity(r.columns.len())
+    for i in 0..r.columns.len() { arrays.push(r.columns[i].finish(rows, r.batch, r.done)?) }
+    r.filled = 0
+    try { arrow.RecordBatch.with_row_count(r.schema.clone(), move arrays, rows)? } catch { e => fail .Value("a batch is not valid Arrow (${std.text.show(e)})") }
+}
+
+priv fn Column.finish(mut c: Column, rows: u64, batch: u64, last: bool) -> arrow.Array fails { Error } {
+    let used: u64 = c.data.len()
+    let fixed: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.fixed, std.bytes.Bytes.new())
+    let data: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.data, std.bytes.Bytes.new())
+    let validity: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.validity, std.bytes.Bytes.new())
+    let nulls: u64 = c.nulls
+    // Leave a little room over the last batch, so that text rarely regrows its buffer.
+    if !last { c.reset(batch, used + used / 8) }
+    if c.op is .AlwaysNull { return .Null(arrow.NullArray.new(rows)) }
+    let variable: bool = c.op is .Text | .Blob
+    fixed.truncate(width(c.op) * (if variable { rows + 1 } else { rows }))
+    validity.truncate((rows + 7) / 8)
+    try {
+        let valid: arrow.NullBuffer = if nulls == 0 { arrow.NullBuffer.none(rows) } else {
+            arrow.NullBuffer.from_parts(arrow.Buffer.from_bytes(move validity), 0, rows, nulls)?
+        }
+        if variable {
+            let kind: arrow.BinaryKind = if c.op is .Text { .Utf8 } else { .Binary }
+            .Binary(arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_bytes(move fixed), arrow.Buffer.from_bytes(move data), move valid, 0, rows)?)
+        } else {
+            .Primitive(arrow.PrimitiveArray.from_parts(arrow_type(c.op, c.precision, c.decimals), arrow.Buffer.from_bytes(move fixed), move valid, 0, rows)?)
+        }
+    } catch {
+        arrow.Error.InvalidUtf8 => fail .Value("a text column is not UTF-8; the session must use SET NAMES utf8mb4")
+        e => fail .Value("a column is not valid Arrow (${std.text.show(e)})")
+    }
+}

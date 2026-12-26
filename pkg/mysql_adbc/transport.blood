@@ -1,0 +1,346 @@
+/// Byte streams to a server: TCP or a Unix socket, optionally under TLS, always non-blocking
+/// underneath so that every wait can end at a deadline.
+namespace mysql_adbc
+
+/// Everything the client asks of the machine.
+pub bundle mysql_adbc.Host = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Unix.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs,
+}
+
+priv const READ_CHUNK: u64 = 262_144
+priv const TLS_WRITE_CHUNK: u64 = 16_384
+priv const NEVER: u64 = std.u64.MAX
+
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { NEVER } else { std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000)) }
+}
+
+priv linear enum Socket {
+    Plain(std.os.Fd)
+    Tls(tls.io.Stream)
+}
+
+priv struct Link {
+    priv socket: Socket
+    priv watch: u64
+    /// The address dialled, so that a later `KILL QUERY` reaches the same server even when the
+    /// host name answers with a different one each time. `None` for a Unix socket.
+    priv peer: Option<std.sys.SocketAddr>
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true
+        .Other { code } => code == std.os.EAGAIN
+        _ => false
+    }
+}
+
+/// How long until `deadline`, or a failure once it has passed.
+priv fn time_left(deadline: u64, doing: str) -> Option<u64> needs { std.sys.Clock } fails { Error } {
+    if deadline == NEVER { return .None }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline { fail .Timeout(doing.clone()) }
+    .Some(deadline - now)
+}
+
+priv fn dial(c: Config, peer: Option<std.sys.SocketAddr>, deadline: u64) -> (std.os.Fd, Option<std.sys.SocketAddr>) needs { mysql_adbc.Host } fails { Error } {
+    if c.socket.len() > 0 { return (dial_unix(c.socket, deadline)?, .None) }
+    let addresses: Vec<std.sys.SocketAddr> = match peer { .Some(address) => [address], .None => resolve(c, deadline)? }
+    let last: Error = .Io("the host name has no addresses")
+    for address in addresses {
+        let timeout: Option<std.os.Timespec> = match time_left(deadline, "connecting")? {
+            .Some(ns) => .Some(std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() })
+            .None => .None
+        }
+        let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(address, timeout)
+        match move dialled {
+            .Ok(fd) => return (fd, .Some(address))
+            .Err(e) => { last = io_error("connecting", e) }
+        }
+    }
+    fail last
+}
+
+/// Tries again while the listener's queue is full, which a blocking connect would wait out.
+priv fn dial_unix(path: str, deadline: u64) -> std.os.Fd needs { std.sys.Unix, std.sys.Clock } fails { Error } {
+    loop {
+        let _ = time_left(deadline, "connecting")?
+        let dialled: Result<std.os.Fd, std.sys.IoError> = try std.sys.Unix.connect_nonblocking(path)
+        match move dialled {
+            .Ok(fd) => return fd
+            .Err(e) => if !would_block(e) { fail io_error("connecting", e) }
+        }
+        std.time.sleep(std.time.millis(5))
+    }
+}
+
+priv fn resolve(c: Config, deadline: u64) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { Error } {
+    if (try std.sys.SocketAddr.parse_ip(c.host, c.port)) is .Ok(address) { return [address] }
+    // The system's resolver can't be interrupted, so a late answer is refused rather than used.
+    let found: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(c.host)
+    let _ = time_left(deadline, "connecting")?
+    let hosts: Vec<str> = match move found { .Ok(hosts) => hosts, .Err(_) => fail .Io("the host name did not resolve") }
+    try { std.sys.SocketAddr.from_dns(hosts, c.port)? } catch { _ => fail .Io("the host name resolved to something unusable") }
+}
+
+priv fn open_link(c: Config, want: Option<std.sys.SocketAddr>, deadline: u64) -> Link needs { mysql_adbc.Host } fails { Error } {
+    let (fd, peer) = dial(c, want, deadline)?
+    let ready: Result<u64, Error> = try { watch(fd)? }
+    match move ready {
+        .Ok(handle) => Link { socket: .Plain(fd), watch: handle, peer }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+/// The poller lives outside the session so a trap in the driver can't strand it along with the
+/// query state. Only the socket's owner waits; a canceller never borrows this handle.
+priv struct Watch {
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv watching_writes: bool
+}
+
+priv fn watch(fd: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let poll: std.sys.Poller = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let p = std.sys.Poll.open()?
+        errdefer std.sys.Poll.close(mut p) ?? ()
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        p
+    } catch { e => fail io_error("preparing the socket", e) }
+    match std.hot.try_box_new_shared<Watch>(Watch { poll, events: [], watching_writes: false }) {
+        .Ok(handle) => handle
+        .Err(w) => { std.sys.Poll.close(mut w.poll) ?? (); fail .Io("too many connections are open in this process") }
+    }
+}
+
+priv fn close_watch(handle: u64) needs { std.sys.Poll } {
+    if std.hot.try_box_into_inner<Watch>(handle) is .Some(w) { std.sys.Poll.close(mut w.poll) ?? () }
+}
+
+priv fn link_fd(l: Link) -> i32 {
+    match l.socket {
+        .Plain(fd) => fd.borrow().raw_fd()
+        .Tls(s) => s.borrow_fd().raw_fd()
+    }
+}
+
+/// Waits until the socket can be read, or also written when `write`.
+priv fn wait_ready(handle: u64, raw: i32, write: bool, deadline: u64, doing: str) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    let .Claimed { value: w } = std.hot.try_box_claim<Watch>(handle) else { fail .Broken }
+    defer std.hot.box_put(handle, move w)
+    if write != w.watching_writes {
+        let want = std.sys.Interest.of(.Readable)
+        try { std.sys.Poll.modify(mut w.poll, raw, std.sys.Token { raw: 1 }, if write { want.with(.Writable) } else { want })? } catch {
+            e => fail io_error(doing, e)
+        }
+        w.watching_writes = write
+    }
+    while true {
+        let timeout: Option<u64> = time_left(deadline, doing)?
+        let ready: u64 = try { std.sys.Poll.wait(mut w.poll, mut w.events, timeout)? } catch { e => fail io_error(doing, e) }
+        if ready > 0 { return }
+    }
+}
+
+priv enum Step { Moved(u64), Blocked, Ended, Failed(Error) }
+
+priv fn step_of(got: Result<u64, std.sys.IoError>, doing: str) -> Step {
+    match got {
+        .Ok(n) => if n == 0 { .Ended } else { .Moved(n) }
+        .Err(e) => if would_block(e) { .Blocked } else if e.is_interrupted() { .Moved(0) } else { .Failed(io_error(doing, e)) }
+    }
+}
+
+priv fn step_of_flow(flow: tls.io.Flow, doing: str) -> Step {
+    match flow {
+        .Moved { n } => .Moved(n)
+        .Blocked => .Blocked
+        .Ended => .Ended
+        .Failed { error } => .Failed(tls_error(error, doing))
+    }
+}
+
+/// Drops the address an I/O fault carries. The other faults name only protocol rules.
+priv fn tls_error(e: tls.Error, doing: str) -> Error {
+    match e {
+        .Io { fault } => io_error(doing, fault)
+        .Cert { fault, .. } => .Tls("the server's certificate was refused (${std.text.show(fault)})")
+        .Truncated { .. } => .Io("the server closed the connection while $doing")
+        other => .Tls(std.text.show(other))
+    }
+}
+
+priv fn Link.try_read(mut l: Link, mut into: std.bytes.Bytes, doing: str) -> Step needs { std.sys.Net } {
+    let socket: Socket = move l.socket
+    match socket {
+        .Plain(fd) => {
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)
+            l.socket = .Plain(fd)
+            step_of(got, doing)
+        }
+        .Tls(s) => {
+            let (next, flow) = s.read(mut into)
+            l.socket = .Tls(next)
+            step_of_flow(flow, doing)
+        }
+    }
+}
+
+/// Appends what the server has sent to `into`. Fails when the server has closed the connection.
+priv fn link_read(mut l: Link, mut into: std.bytes.Bytes, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        match l.try_read(mut into, doing) {
+            .Moved(n) => { if n > 0 { return } }
+            .Ended => fail .Io("the server closed the connection while $doing")
+            .Failed(e) => fail e
+            .Blocked => {
+                let write: bool = l.wants_write()
+                wait_ready(l.watch, link_fd(l), write, deadline, doing)?
+            }
+        }
+    }
+}
+
+/// Whether ciphertext is still queued.
+priv fn Link.wants_write(l: Link) -> bool {
+    match l.socket {
+        .Plain(_) => false
+        .Tls(s) => s.wants_write()
+    }
+}
+
+priv fn Link.try_write(mut l: Link, bytes: [u8], doing: str) -> Step needs { std.sys.Net } {
+    let socket: Socket = move l.socket
+    match socket {
+        .Plain(fd) => {
+            let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, bytes, "")
+            l.socket = .Plain(fd)
+            step_of(sent, doing)
+        }
+        .Tls(s) => {
+            let (next, flow) = s.write(bytes[..std.num.min<u64>(bytes.len(), TLS_WRITE_CHUNK)])
+            l.socket = .Tls(next)
+            step_of_flow(flow, doing)
+        }
+    }
+}
+
+priv fn link_write(mut l: Link, bytes: [u8], deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let _ = time_left(deadline, doing)?
+        match l.try_write(bytes[at..], doing) {
+            .Moved(n) => { at += n }
+            .Ended => fail .Io("the server closed the connection while $doing")
+            .Failed(e) => fail e
+            .Blocked => wait_ready(l.watch, link_fd(l), true, deadline, doing)?
+        }
+    }
+    l.flush(deadline, doing)?
+}
+
+priv fn Link.flush(mut l: Link, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    while l.wants_write() {
+        let socket: Socket = move l.socket
+        let step: Step = match socket {
+            .Plain(fd) => { l.socket = .Plain(fd); .Ended }
+            .Tls(s) => {
+                let flushed: tls.io.Flush = s.flush()
+                l.socket = .Tls(s)
+                match flushed {
+                    .Done => .Ended
+                    .Pending => .Blocked
+                    .Failed { error } => .Failed(tls_error(error, doing))
+                }
+            }
+        }
+        match step {
+            .Blocked => wait_ready(l.watch, link_fd(l), true, deadline, doing)?
+            .Failed(e) => fail e
+            _ => return
+        }
+    }
+}
+
+priv fn link_close(move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { socket, watch, .. } = move l
+    close_watch(watch)
+    match move socket {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(s) => { let _ = s.shutdown_write().close() }
+    }
+}
+
+priv fn trusted_roots(c: Config) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if c.tls_ca_file.len() == 0 {
+        return try { tls.TrustStore.system()? } catch { _ => fail .Tls("the system's trusted roots could not be read") }
+    }
+    let pem: Vec<u8> = try { std.sys.Fs.read(c.tls_ca_file)? } catch { e => fail .Config("tls_ca_file could not be read (${e.kind})") }
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(pem)? } catch { _ => fail .Config("tls_ca_file is not a PEM file of certificates") }
+    if roots.len() == 0 { fail .Config("tls_ca_file holds no usable certificate") }
+    roots
+}
+
+/// Runs the TLS handshake over the plain socket, verifying the chain and the name.
+priv fn secure(move l: Link, c: Config, deadline: u64) -> Link needs { mysql_adbc.Host } fails { Error } {
+    let Link { socket, watch, peer } = move l
+    let fd: std.os.Fd = match move socket { .Plain(fd) => fd, .Tls(s) => s.into_fd() }
+    let ready: Result<(tls.ClientConfig, [u8; 32]), Error> = try { tls_setup(c)? }
+    match move ready {
+        .Err(e) => {
+            close_watch(watch)
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+        .Ok(setup) => {
+            let (config, seed) = move setup
+            defer std.mem.volatile_zero(mut seed)
+            let first = tls.io.Handshake.client_manual(move config, move fd, seed, std.sys.Clock.wall())
+            shake(move first, watch, peer, deadline)?
+        }
+    }
+}
+
+priv fn tls_setup(c: Config) -> (tls.ClientConfig, [u8; 32]) needs { mysql_adbc.Host } fails { Error } {
+    let name: str = if c.tls_server_name.len() > 0 { c.tls_server_name.clone() } else { c.host.clone() }
+    let server_name: tls.ServerName = try { tls.ServerName.parse(name)? } catch { _ => fail .Config("the TLS server name is not a valid host name") }
+    let roots: tls.TrustStore = trusted_roots(c)?
+    let random: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail .Tls("no randomness for the handshake") }
+    let seed: [u8; 32] = [0; 32]
+    if random.len() != 32 { fail .Tls("no randomness for the handshake") }
+    let _ = std.slice.copy_bytes(mut seed, random)
+    (tls.ClientConfig { server_name, roots }, seed)
+}
+
+priv fn shake(
+    move first: tls.io.Handshake, watch: u64, peer: Option<std.sys.SocketAddr>, deadline: u64,
+) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let doing: str = "securing the connection"
+    loop (hs: tls.io.Handshake = first) {
+        // `advance` closes the socket itself when it fails.
+        let step: tls.io.Drive = try { hs.advance()? } catch {
+            e => {
+                close_watch(watch)
+                fail tls_error(e, doing)
+            }
+        }
+        match step {
+            .Open { stream } => break Link { socket: .Tls(stream), watch, peer }
+            .Waiting { hs: next } => {
+                let waited: Result<(), Error> = try { wait_ready(watch, next.borrow_fd().raw_fd(), next.wants_write(), deadline, doing)? }
+                if waited is .Err(e) {
+                    next.close()
+                    close_watch(watch)
+                    fail e
+                }
+                continue(next)
+            }
+        }
+    }
+}

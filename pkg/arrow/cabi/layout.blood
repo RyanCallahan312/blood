@@ -1,0 +1,75 @@
+/// The C structs of the Arrow C data and stream interfaces. Pointers are `u64`: C may leave any of
+/// them NULL.
+namespace arrow.cabi
+
+@repr(C) @derive(Copy)
+pub struct ArrowSchema {
+    pub format: u64
+    pub name: u64
+    pub metadata: u64
+    pub flags: i64
+    pub n_children: i64
+    pub children: u64
+    pub dictionary: u64
+    pub release: u64
+    pub private_data: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct ArrowArray {
+    pub length: i64
+    pub null_count: i64
+    pub offset: i64
+    pub n_buffers: i64
+    pub n_children: i64
+    pub buffers: u64
+    pub children: u64
+    pub dictionary: u64
+    pub release: u64
+    pub private_data: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct ArrowArrayStream {
+    pub get_schema: u64
+    pub get_next: u64
+    pub get_last_error: u64
+    pub release: u64
+    pub private_data: u64
+}
+
+pub const SCHEMA_BYTES: u64 = 72
+pub const ARRAY_BYTES: u64 = 80
+pub const STREAM_BYTES: u64 = 40
+
+priv const SCHEMA_RELEASE_AT: u64 = 56
+priv const ARRAY_RELEASE_AT: u64 = 64
+/// Where a stream keeps its `release` and `private_data`.
+pub const STREAM_RELEASE_AT: u64 = 24
+pub const STREAM_PRIVATE_AT: u64 = 32
+
+/// `ArrowSchema.flags`.
+priv const FLAG_ORDERED: i64 = 1
+priv const FLAG_NULLABLE: i64 = 2
+
+/// A released array, which is how a stream says it has ended.
+pub const NO_ARRAY: ArrowArray = ArrowArray {
+    length: 0, null_count: 0, offset: 0, n_buffers: 0, n_children: 0, buffers: 0, children: 0, dictionary: 0, release: 0, private_data: 0,
+}
+
+/// Why something couldn't be exported or imported.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// `arrow` refused the data, or has no such type.
+    Arrow(arrow.Error)
+    /// The struct was NULL or already released.
+    Released
+    /// The struct contradicts itself or the interface, as a negative length does.
+    Malformed
+    /// A stream's callback answered this `errno`.
+    Stream(i32)
+    /// No more handles can be allocated.
+    Capacity
+    /// An object of this package is closed, or was in use on another thread for two seconds.
+    Closed
+}

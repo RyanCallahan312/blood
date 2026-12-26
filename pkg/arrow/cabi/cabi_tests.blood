@@ -1,0 +1,210 @@
+namespace arrow.cabi
+
+priv bundle Everything = { arrow.cabi.Host, std.sys.Clock.Live }
+
+priv fn nested_field(name: str, t: arrow.DataType) -> arrow.Field { arrow.Field.new(name, t.clone(), true) }
+
+/// One column of every kind `arrow` has, over three rows with a NULL in the middle where it can be.
+priv fn everything() -> arrow.RecordBatch fails { arrow.Error } {
+    let fields: Vec<arrow.Field> = []
+    let columns: Vec<arrow.Array> = []
+    let widths: [(arrow.DataType, u64); 18] = [
+        (.Int8, 1), (.UInt8, 1), (.Int16, 2), (.UInt16, 2), (.Int32, 4), (.UInt32, 4), (.Int64, 8), (.UInt64, 8), (.Float32, 4), (.Float64, 8),
+        (.Date32, 4), (.Date64, 8), (.Time32 { unit: .Second }, 4), (.Time64 { unit: .Nanosecond }, 8),
+        (.Timestamp { unit: .Millisecond, timezone: .Some("Europe/Paris") }, 8), (.Timestamp { unit: .Microsecond, timezone: .None }, 8),
+        (.Duration { unit: .Second }, 8), (.Decimal128 { precision: 20, scale: 3 }, 16),
+    ]
+    for w in widths {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..3 * w.1 { bytes.push_byte((i + 1).to_u8()) }
+        let valid = arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice([0b101]), 0, 3)?
+        columns.push(.Primitive(arrow.PrimitiveArray.from_parts(w.0.clone(), arrow.Buffer.from_bytes(bytes), move valid, 0, 3)?))
+        fields.push(nested_field("c${columns.len()}", w.0))
+    }
+    columns.push(.Null(arrow.NullArray.new(3)))
+    fields.push(nested_field("nothing", .Null))
+    let flags = arrow.BooleanBuilder.new()
+    flags.append(true)
+    flags.append_null()
+    flags.append(false)
+    columns.push(flags.finish())
+    fields.push(nested_field("flags", .Boolean))
+    columns.push(arrow.Array.from_str_options([.Some("one"), .None, .Some("trois é")])?)
+    fields.push(nested_field("text", .Utf8))
+    let raw = arrow.BinaryBuilder.with_capacity(3, 8)
+    raw.append([1, 2, 0])?
+    raw.append_null()
+    raw.append([])?
+    columns.push(raw.finish())
+    fields.push(nested_field("raw", .Binary))
+    let large = arrow.LargeStringBuilder.with_capacity(3, 8)
+    large.append("big")
+    large.append_null()
+    large.append("")
+    columns.push(large.finish())
+    fields.push(nested_field("large", .LargeUtf8))
+    let fixed = arrow.FixedSizeBinaryBuilder.with_capacity(2, 3)?
+    fixed.append([7, 8])?
+    fixed.append_null()
+    fixed.append([9, 0])?
+    columns.push(fixed.finish())
+    fields.push(nested_field("fixed", .FixedSizeBinary { byte_width: 2 }))
+    let item: arrow.Field = nested_field("item", .Int32)
+    let ends = std.bytes.Bytes.new()
+    for end in [0u32, 2, 2, 3] { ends.push_u32_le(end) }
+    let list_nulls = arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice([0b101]), 0, 3)?
+    columns.push(.List(arrow.ListArray.from_parts(item.clone(), false, arrow.Buffer.from_bytes(ends), arrow.Array.from_i32s([5, 6, 7]), move list_nulls, 0, 3)?))
+    fields.push(nested_field("list", .List { item: Box.new(item.clone()) }))
+    columns.push(.FixedSizeList(arrow.FixedSizeListArray.from_parts(item.clone(), 2, arrow.Array.from_i32s([1, 2, 3, 4, 5, 6]), arrow.NullBuffer.none(3), 0, 3)?))
+    fields.push(nested_field("pairs", .FixedSizeList { item: Box.new(item.clone()), list_size: 2 }))
+    let inner: Vec<arrow.Field> = [nested_field("a", .Int64), nested_field("b", .Utf8)]
+    let struct_nulls = arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice([0b011]), 0, 3)?
+    columns.push(.Struct(arrow.StructArray.from_parts(inner.clone(), [arrow.Array.from_i64s([1, 2, 3]), arrow.Array.from_strs(["x", "y", "z"])?], move struct_nulls, 3)?))
+    fields.push(nested_field("pair", .Struct { fields: inner.clone() }))
+    let keys = std.bytes.Bytes.new()
+    for k in [1u8, 0, 1] { keys.push_byte(k) }
+    let key_array = arrow.PrimitiveArray.from_parts(.Int8, arrow.Buffer.from_bytes(keys), arrow.NullBuffer.none(3), 0, 3)?
+    columns.push(.Dictionary(arrow.DictionaryArray.from_parts(.Int8, true, move key_array, arrow.Array.from_strs(["red", "green"])?)?))
+    fields.push(nested_field("colour", .Dictionary { key_type: .Int8, value_type: Box.new(arrow.DataType.Utf8), ordered: true }))
+    fields[0].metadata = [arrow.MetadataEntry { key: "unit", value: "m" }, arrow.MetadataEntry { key: "", value: "" }]
+    let schema = arrow.Schema.with_metadata(fields, [arrow.MetadataEntry { key: "from", value: "test" }])
+    arrow.RecordBatch.new(move schema, move columns)?
+}
+
+/// A batch as Arrow IPC writes it, which is the same for any two with equal rows and types.
+priv fn written(b: arrow.RecordBatch) -> Vec<u8> fails { arrow.Error } { arrow.write_stream(b.schema(), [b.clone()])?.into_vec() }
+
+test "every type comes back from C as it went" {
+    provide { std.Unsafe } { provide { Everything } {
+        let batch = everything()?
+        let at: u64 = alloc(SCHEMA_BYTES + ARRAY_BYTES)
+        let lender = Lender.new()?
+        export_schema(batch.schema(), at)
+        lender.lend(batch.clone(), at + SCHEMA_BYTES)?
+        // Batches C still holds outlive the lender.
+        lender.close()?
+        assert import_schema(at)? == batch.schema()
+        let back = import_batch(at + SCHEMA_BYTES, at)?
+        release_array(at + SCHEMA_BYTES)
+        release_schema(at)
+        assert (try import_schema(at)) is .Err(.Released)
+        assert (try import_batch(at + SCHEMA_BYTES, at)) is .Err(.Released)
+        assert written(back)? == written(batch)?
+        release_memory(at)
+    } }
+}
+
+test "a slice exports the rows it has" {
+    provide { std.Unsafe } { provide { Everything } {
+        let batch = everything()?.into_slice(1, 2)?
+        let at: u64 = alloc(SCHEMA_BYTES + ARRAY_BYTES)
+        let lender = Lender.new()?
+        export_schema(batch.schema(), at)
+        lender.lend(batch.clone(), at + SCHEMA_BYTES)?
+        let back = import_batch(at + SCHEMA_BYTES, at)?
+        assert back.num_rows() == 2 && written(back)? == written(batch.slice(0, 2)?)?
+        // The same, one row further in, by C's own offset.
+        let a: ArrowArray = get<ArrowArray>(at + SCHEMA_BYTES)
+        put<ArrowArray>(at + SCHEMA_BYTES, ArrowArray { offset: 1, length: 1, ..a })
+        assert written(import_batch(at + SCHEMA_BYTES, at)?)? == written(batch.slice(1, 1)?)?
+        release_array(at + SCHEMA_BYTES)
+        release_schema(at)
+        release_memory(at)
+        lender.close()?
+    } }
+}
+
+test "a child moved out keeps the batch alive on its own" {
+    provide { std.Unsafe } { provide { Everything } {
+        let batch = arrow.RecordBatch.new(arrow.Schema.new([nested_field("n", .Int64)]), [arrow.Array.from_i64s([41, 42])])?
+        let at: u64 = alloc(2 * ARRAY_BYTES)
+        let lender = Lender.new()?
+        lender.lend(move batch, at)?
+        let child_at: u64 = get<u64>(get<ArrowArray>(at).children)
+        let child: ArrowArray = get<ArrowArray>(child_at)
+        put<ArrowArray>(at + ARRAY_BYTES, child)
+        put<ArrowArray>(child_at, ArrowArray { release: 0, ..child })
+        release_array(at)
+        lender.close()?
+        assert get<i64>(get<u64>(child.buffers + 8) + 8) == 42
+        let more = arrow.RecordBatch.new(arrow.Schema.new([nested_field("m", .Int64)]), [arrow.Array.from_i64s([1])])?
+        assert (try lender.lend(move more, at)) is .Err(.Closed)
+        release_array(at + ARRAY_BYTES)
+        assert std.hot.try_box_claim<Loans>(lender.handle) is .Invalid
+        release_memory(at)
+    } }
+}
+
+test "a stream gives its batches in order, then ends" {
+    provide { std.Unsafe } { provide { Everything } {
+        let schema = arrow.Schema.new([nested_field("n", .Int64)])
+        let batches: Vec<arrow.RecordBatch> = []
+        for i in 0..3i64 { batches.push(arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([i, i + 10])])?) }
+        let at: u64 = alloc(STREAM_BYTES)
+        export_batches(schema.clone(), batches.clone(), at)?
+        let (shape, read) = import_batches(at)?
+        assert shape == schema && read.len() == 3
+        for i in 0..3 { assert written(read[i])? == written(batches[i])? }
+        assert import_batches(at)?.1.len() == 0
+        release_stream(at)
+        assert (try import_batches(at)) is .Err(.Released)
+        release_memory(at)
+    } }
+}
+
+/// A one-column struct array around `child`, whose format is `format`.
+priv fn wrapped(at: u64, format: str, child: ArrowArray) needs { Heap, Symbols, std.Unsafe } {
+    put<ArrowSchema>(at, schema_struct("+s", "", false, [schema_struct(format, "v", true, [])]))
+    put<ArrowArray>(at + SCHEMA_BYTES, owned_array(child.length.to_u64(), true, [], [child]))
+}
+
+test "views become plain strings" {
+    provide { std.Unsafe } { provide { Everything } {
+        let at: u64 = alloc(SCHEMA_BYTES + ARRAY_BYTES)
+        let views = std.bytes.Bytes.new()
+        views.push_u32_le(5)
+        views.push_str("short")
+        views.resize(16, 0)
+        views.push_u32_le(20)
+        views.push_str("a lo")
+        views.push_u32_le(0)
+        views.push_u32_le(3)
+        let data = std.bytes.Bytes.new()
+        data.push_str("...a longer piece here...")
+        wrapped(at, "vu", owned_array(2, true, [move views, move data], []))
+        let batch = import_batch(at + SCHEMA_BYTES, at)?
+        let .Binary(text) = batch.column(0) else { fail Error.Malformed }
+        assert text.get_str(0)? == .Some("short") && text.get_str(1)? == .Some("a longer piece here.")
+        release_array(at + SCHEMA_BYTES)
+        release_schema(at)
+        release_memory(at)
+    } }
+}
+
+test "structs that contradict themselves are refused" {
+    provide { std.Unsafe } { provide { Everything } {
+        let at: u64 = alloc(SCHEMA_BYTES + ARRAY_BYTES)
+        let ends = std.bytes.Bytes.new()
+        for end in [0u32, 5, 3] { ends.push_u32_le(end) }
+        let text = std.bytes.Bytes.new()
+        text.push_str("hello")
+        let none: ArrowArray = owned_array(2, true, [], [])
+        let cases: [(str, ArrowArray, Error); 6] = [
+            ("u", owned_array(2, true, [ends.clone(), text.clone()], []), .Arrow(.InvalidOffset)),
+            ("l", owned_array(2, true, [], []), .Malformed),
+            ("l", ArrowArray { length: -1, ..none }, .Malformed),
+            ("+ud:0", owned_array(0, false, [], []), .Arrow(.UnsupportedType)),
+            ("d:39,2", owned_array(0, true, [text.clone()], []), .Malformed),
+            ("d:9,2,256", owned_array(0, true, [text.clone()], []), .Arrow(.UnsupportedType)),
+        ]
+        for c in cases {
+            wrapped(at, c.0, ArrowArray { ..c.1 })
+            if c.1.length < 0 { put<i64>(at + SCHEMA_BYTES, 0) }
+            let .Err(e) = (try import_batch(at + SCHEMA_BYTES, at)) else { fail Error.Closed }
+            assert e == c.2
+            release_array(at + SCHEMA_BYTES)
+            release_schema(at)
+        }
+        release_memory(at)
+    } }
+}

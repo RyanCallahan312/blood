@@ -1,4 +1,4 @@
-/// Collecting a column's distinct values while it's written.
+/// Collecting a column's distinct values, while it's written or read as codes.
 namespace parquet
 
 /// Slot of the hash table. The key sits beside the entry number, so a lookup touches one cache line.
@@ -90,7 +90,7 @@ priv fn intern_values(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u
         .Float => intern_numbers(mut d, v.f32s.view_of()[from..to], 4, limit, mut indices) { x => x.to_bits().to_u64() },
         .Int64 => intern_numbers(mut d, v.i64s.view_of()[from..to], 8, limit, mut indices) { x => x.to_u64() },
         .Double => intern_numbers(mut d, v.f64s.view_of()[from..to], 8, limit, mut indices) { x => x.to_bits() },
-        .Boolean => false,
+        .Boolean => intern_numbers(mut d, v.bools.view_of()[from..to], 1, limit, mut indices) { x => if x { 1 } else { 0 } },
         .ByteArray | .FixedLenByteArray | .Int96 => intern_bytes(mut d, v, from, to, limit, mut indices),
     }
 }
@@ -236,6 +236,20 @@ priv fn dictionary_bounds(d: Dictionary, indices: [u32], order: SortOrder, mut u
     if low is .Some(i) { out.min = .Some(std.slice.to_vec(d.values.bytes_at(i))) }
     if high is .Some(i) { out.max = .Some(std.slice.to_vec(d.values.bytes_at(i))) }
     out
+}
+
+/// The entries, in the order of their numbers.
+priv fn dictionary_values(move d: Dictionary) -> Values {
+    let Dictionary { keys, values, .. } = move d
+    match values.phys_type {
+        .Boolean => { values.bools = [key != 0 for key in keys] },
+        .Int32 => { values.i32s = [key.to_u32().to_i32() for key in keys] },
+        .Int64 => { values.i64s = [key.to_i64() for key in keys] },
+        .Float => { values.f32s = [std.f32.from_bits(key.to_u32()) for key in keys] },
+        .Double => { values.f64s = [std.f64.from_bits(key) for key in keys] },
+        .ByteArray | .FixedLenByteArray | .Int96 => {},
+    }
+    values
 }
 
 /// Append the entries as PLAIN values.

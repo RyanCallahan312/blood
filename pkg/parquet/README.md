@@ -69,6 +69,7 @@ fn prices_in(path: str, name: str) -> Vec<f64> needs { std.sys.Fs } fails { std.
 |---|---|
 | The footer | `read_metadata`, or `read_encrypted_metadata` with keys |
 | A column's values and levels | `read_column` |
+| A column's distinct values, and a code for each value | `read_column_codes` |
 | Structs, lists and maps, for some or all fields | `read_table` |
 | Some rows at a time | `BatchReader`, or `parquet.io.FileReader.batches` |
 | Rows that match conditions | `find_rows`, or `plan_rows` to use only indexes and statistics |
@@ -80,8 +81,20 @@ These take the file as bytes. Those that start with `fetch_`, along with `find_r
 `parquet.io.FileReader` does this for files on disk, and also follows chunks that a `_metadata` file places in
 other files.
 
-`Column` keeps nulls out of its values: a definition level below `max_def` marks an absent one. An annotation
-such as `DECIMAL` or `TIMESTAMP` is reported on the leaf but doesn't change the values, which stay in their
+A `Column` stores only present values. `validity()` marks which slots are present; `padded_values()` fills
+the missing slots with zero, false or empty bytes. A slot is a row unless the column is repeated. For a list
+or map, use the repetition levels to find row boundaries, or use `read_table` for assembled rows.
+
+`read_column_codes` returns a dictionary for one column of one row group and an `INT32` code for each
+present value. Use `result.codes.validity()` and `result.codes.padded_values().i32s` for aligned slots.
+Check validity first: code zero also refers to the first dictionary entry. Codes are local to the result;
+compare dictionary values before combining codes from different row groups. Duplicate entries are merged
+and values from non-dictionary pages get codes too.
+
+This helps most when a file uses a dictionary. In 4 million rows, reading 50 region names as codes and
+counting each took half as long as reading the strings. Nearly unique names took 288 ms instead of 7.
+
+An annotation such as `DECIMAL` or `TIMESTAMP` is reported on the leaf but doesn't change the values, which stay in their
 physical type. `parquet.arrow` does convert them.
 
 ### Writing
@@ -130,7 +143,8 @@ encrypted files and chunks stored in other files. Use `read_column` for anything
   4 GiB for a decoded column by default. Raise a field for a larger file, or use `Limits.format_maximum()`
   for files you trust.
 - A page whose checksum is wrong is an error, unless `verify_crc` is off.
-- The writer refuses values that contradict the schema, and annotations that a column's type can't carry.
+- The writer refuses values that contradict the schema, and annotations and encodings that a column's type can't
+  carry. A row group that fails to write leaves nothing in the file, and you can go on with the next one.
 - An encrypted file holds at most 32,768 row groups, and at most 32,768 pages in each column chunk.
 - Every encrypted file needs a new random `seed` in `EncryptionOptions`. Reusing one with the same key exposes
   both files.

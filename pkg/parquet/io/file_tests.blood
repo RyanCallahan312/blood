@@ -34,6 +34,9 @@ test "files are written and read piece by piece" {
         defer FileReader.close(move r)
         assert r.metadata().num_rows == 2500
         assert r.read_column(1, 0, .None)?.values.i64s[0] == 1000
+        let coded = r.read_column_codes(1, 1, .Some([parquet.RowRange { start: 205, end: 207 }]))?
+        assert coded.codes.num_rows == 2
+        assert std.bytes.eq(coded.dictionary.bytes_at(coded.codes.values.i32s[1].to_u64()), "row 1206")
         let key: Vec<u8> = []
         key.push_bytes("row 1234")
         let conditions: Vec<parquet.Condition> = [.Compare { column: 1, op: .Eq, value: move key }]

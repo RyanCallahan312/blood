@@ -1,0 +1,213 @@
+/// Arrow arrays as Parquet columns.
+namespace parquet.arrow
+
+/// Add a record batch to a file that `new_writer` started, or one with the same Parquet schema.
+pub fn write_batch(mut w: parquet.FileWriter, batch: arrow.RecordBatch) fails { parquet.Error } {
+    w.write_table(from_batch(w.tree()?, batch)?, batch.num_rows())?
+}
+
+/// Columns of a record batch as arrays for `FileWriter.write_table`. `tree` belongs to the file's schema.
+pub fn from_batch(tree: parquet.SchemaTree, batch: arrow.RecordBatch) -> Vec<parquet.Array> fails { parquet.Error } {
+    if batch.num_columns() != tree.roots.len() {
+        fail .InvalidArgument { msg: "expected ${tree.roots.len()} columns but got ${batch.num_columns()}" }
+    }
+    let rows: Vec<u64> = [i for i in 0..batch.num_rows()]
+    let out: Vec<parquet.Array> = []
+    for k in 0..batch.num_columns() { out.push(from_array(tree, tree.roots[k], batch.column(k), rows)?) }
+    out
+}
+
+priv fn mismatch(tree: parquet.SchemaTree, node: u64) -> parquet.Error {
+    .InvalidArgument { msg: "${tree.nodes[node].name} has an Arrow type that doesn't match the file's schema" }
+}
+
+/// Entries of `a` at the positions `from`, where `ABSENT` stands for an entry of a null struct.
+priv fn from_array(tree: parquet.SchemaTree, node: u64, a: arrow.Array, from: Vec<u64>) -> parquet.Array fails { parquet.Error } {
+    let n = tree.nodes[node]
+    if a is .Dictionary(d) {
+        let picked: Vec<u64> = [if i != ABSENT && d.is_valid(i) { d.key_index(i) } else { ABSENT } for i in from]
+        return from_array(tree, node, d.values(), picked)?
+    }
+    let out = parquet.Array { node, len: from.len() }
+    out.validity.reserve(from.len())
+    let all: bool = a.null_count() == 0
+    for i in from { out.validity.push(i != ABSENT && (all || a.is_valid(i))) }
+    match n.kind {
+        .Leaf(_) => out.values = .Some(leaf_values(tree, node, a, from, out.validity)?),
+        .Struct => {
+            let .Struct(s) = a else { fail mismatch(tree, node) }
+            if s.num_fields() != n.children.len() { fail mismatch(tree, node) }
+            let inner: Vec<u64> = [if out.validity[k] { from[k] } else { ABSENT } for k in 0..from.len()]
+            for k in 0..n.children.len() { out.children.push(from_array(tree, n.children[k], s.column(k), inner)?) }
+        },
+        .List | .Map => {
+            let items: Vec<u64> = []
+            out.offsets.push(0)
+            for k in 0..from.len() {
+                if out.validity[k] {
+                    let (start, end) = match a {
+                        .List(l) => l.value_range(from[k]),
+                        .FixedSizeList(l) => {
+                            let first: u64 = (l.offset() + from[k]) * l.list_size()
+                            (first, first + l.list_size())
+                        },
+                        _ => fail mismatch(tree, node),
+                    }
+                    for j in start..end { items.push(j) }
+                }
+                out.offsets.push(items.len())
+            }
+            match a {
+                .List(l) => {
+                    if n.kind is .Map {
+                        let .Struct(entries) = l.values() else { fail mismatch(tree, node) }
+                        if entries.num_fields() != n.children.len() { fail mismatch(tree, node) }
+                        for k in 0..n.children.len() { out.children.push(from_array(tree, n.children[k], entries.column(k), items)?) }
+                    } else {
+                        out.children.push(from_array(tree, n.children[0], l.values(), items)?)
+                    }
+                },
+                .FixedSizeList(l) => {
+                    if n.kind is .Map { fail mismatch(tree, node) }
+                    out.children.push(from_array(tree, n.children[0], l.values(), items)?)
+                },
+                _ => fail mismatch(tree, node),
+            }
+        },
+    }
+    out
+}
+
+/// The present values of a leaf.
+priv fn leaf_values(
+    tree: parquet.SchemaTree,
+    node: u64,
+    a: arrow.Array,
+    from: Vec<u64>,
+    valid: Vec<bool>,
+) -> parquet.Values fails { parquet.Error } {
+    let .Some((pt, length)) = tree.leaf_shape(node) else { fail mismatch(tree, node) }
+    let v = parquet.Values.new(pt, length)
+    match a {
+        .Null(_) => {},
+        .Boolean(b) => {
+            if pt != .Boolean { fail mismatch(tree, node) }
+            for k in 0..from.len() { if valid[k] { v.bools.push(b.value(from[k])) } }
+        },
+        .Binary(b) => {
+            if pt != .ByteArray { fail mismatch(tree, node) }
+            for k in 0..from.len() {
+                if !valid[k] { continue }
+                v.bytes.push_bytes(b.bytes_at(from[k]))
+                v.offsets.push(v.bytes.len())
+            }
+        },
+        .FixedSizeBinary(b) => {
+            if pt != .FixedLenByteArray || b.byte_width() != v.width { fail mismatch(tree, node) }
+            for k in 0..from.len() {
+                if !valid[k] { continue }
+                v.bytes.push_bytes(b.bytes_at(from[k]))
+                v.fixed_count += 1
+            }
+        },
+        .Primitive(p) => {
+            let raw = p.raw_values()
+            let width: u64 = p.byte_width()
+            if !same_kind(p.data_type(), pt, v.width) { fail mismatch(tree, node) }
+            for k in 0..from.len() {
+                if valid[k] { push_primitive_value(p.data_type(), raw[from[k] * width..(from[k] + 1) * width], mut v)? }
+            }
+        },
+        .List(_) | .FixedSizeList(_) | .Struct(_) | .Dictionary(_) => fail mismatch(tree, node),
+    }
+    v
+}
+
+/// Whether `leaf_element` stores this Arrow type with this physical type.
+priv fn same_kind(dt: arrow.DataType, pt: parquet.PhysicalType, width: u64) -> bool {
+    match dt {
+        .Int64 | .UInt64 | .Duration { .. } | .Time64 { .. } | .Timestamp { .. } => pt == .Int64,
+        .Float32 => pt == .Float,
+        .Float64 => pt == .Double,
+        .Float16 => pt == .FixedLenByteArray && width == 2,
+        .Interval { .. } => pt == .FixedLenByteArray && width == 12,
+        .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } => pt == .Int32 || pt == .Int64 || pt == .FixedLenByteArray,
+        _ => pt == .Int32,
+    }
+}
+
+priv fn inexact(what: str) -> parquet.Error {
+    .InvalidArgument { msg: "Parquet can't store ${what} exactly" }
+}
+
+/// Append one value given in Arrow's little-endian layout.
+priv fn push_primitive_value(dt: arrow.DataType, b: [u8], mut v: parquet.Values) fails { parquet.Error } {
+    match dt {
+        .Int8 => v.i32s.push(b[0].to_i8().to_i32()),
+        .UInt8 => v.i32s.push(b[0].to_i32()),
+        .Int16 => v.i32s.push(std.bytes.load_i16_le(b, 0).to_i32()),
+        .UInt16 => v.i32s.push(std.bytes.load_u16_le(b, 0).to_i32()),
+        .Int32 | .UInt32 | .Date32 => v.i32s.push(std.bytes.load_i32_le(b, 0)),
+        .Time32 { unit } => {
+            let x: i32 = std.bytes.load_i32_le(b, 0)
+            if unit is .Millisecond { v.i32s.push(x); return }
+            v.i32s.push(x.checked_mul(1000) catch { std.Overflow { .. } => fail inexact("this time"), })
+        },
+        .Date64 => {
+            let x: i64 = std.bytes.load_i64_le(b, 0)
+            if x % 86400000 != 0 { fail inexact("a date64 with a time of day") }
+            let days: i64 = x / 86400000
+            if days < std.i32.MIN.to_i64() || days > std.i32.MAX.to_i64() { fail inexact("this date") }
+            v.i32s.push(days.to_i32())
+        },
+        .Timestamp { unit: .Second, .. } => {
+            v.i64s.push(std.bytes.load_i64_le(b, 0).checked_mul(1000) catch { std.Overflow { .. } => fail inexact("this timestamp"), })
+        },
+        .Int64 | .UInt64 | .Duration { .. } | .Time64 { .. } | .Timestamp { .. } => v.i64s.push(std.bytes.load_i64_le(b, 0)),
+        .Float32 => v.f32s.push(std.f32.from_bits(std.bytes.load_u32_le(b, 0))),
+        .Float64 => v.f64s.push(std.f64.from_bits(std.bytes.load_u64_le(b, 0))),
+        .Float16 => {
+            v.bytes.push_bytes(b)
+            v.fixed_count += 1
+        },
+        .Interval { unit } => {
+            let months: i32 = if unit is .DayTime { 0 } else { std.bytes.load_i32_le(b, 0) }
+            let days: i32 = match unit { .YearMonth => 0, .DayTime => std.bytes.load_i32_le(b, 0), .MonthDayNano => std.bytes.load_i32_le(b, 4) }
+            let millis: i64 = match unit {
+                .YearMonth => 0,
+                .DayTime => std.bytes.load_i32_le(b, 4).to_i64(),
+                .MonthDayNano => {
+                    let nanos: i64 = std.bytes.load_i64_le(b, 8)
+                    if nanos % 1000000 != 0 { fail inexact("an interval with less than a millisecond") }
+                    nanos / 1000000
+                },
+            }
+            if months < 0 || days < 0 || millis < 0 || millis > 4294967295 { fail inexact("a negative or very long interval") }
+            for x in [months.to_u32(), days.to_u32(), millis.to_u32()] {
+                for shift in 0..4u32 { v.bytes.push_byte((x >> (8 * shift) & 255).to_u8()) }
+            }
+            v.fixed_count += 1
+        },
+        .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } => push_decimal_bytes(b, mut v)?,
+        _ => fail inexact("this type"),
+    }
+}
+
+/// Append a little-endian decimal in the column's physical type.
+priv fn push_decimal_bytes(b: [u8], mut v: parquet.Values) fails { parquet.Error } {
+    let size: u64 = match v.phys_type { .Int32 => 4, .Int64 => 8, _ => v.width }
+    let sign: u8 = if b[b.len - 1] >= 128 { 255 } else { 0 }
+    for k in size..b.len { if b[k] != sign { fail wide_decimal() } }
+    if size < b.len && (b[size - 1] >= 128) != (sign == 255) { fail wide_decimal() }
+    match v.phys_type {
+        .Int32 => v.i32s.push(std.bytes.load_i32_le(b, 0)),
+        .Int64 => v.i64s.push(if b.len == 4 { std.bytes.load_i32_le(b, 0).to_i64() } else { std.bytes.load_i64_le(b, 0) }),
+        _ => {
+            for k in 0..size {
+                let at: u64 = size - 1 - k
+                v.bytes.push_byte(if at < b.len { b[at] } else { sign })
+            }
+            v.fixed_count += 1
+        },
+    }
+}

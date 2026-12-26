@@ -1,0 +1,386 @@
+/// Parquet columns as Arrow arrays.
+namespace parquet.arrow
+
+/// Position that stands for an absent entry.
+priv const ABSENT: u64 = std.u64.MAX
+
+/// Read top-level fields of one row group as a record batch. `fields` names them, or is empty for all.
+pub fn read_batch(
+    file: [u8],
+    meta: parquet.FileMetaData,
+    row_group: u64,
+    fields: [str],
+    read: parquet.ReadOptions,
+    options: ConvertOptions,
+) -> arrow.RecordBatch fails { parquet.Error } {
+    to_batch(meta, parquet.read_table(file, meta, row_group, fields, read)?, options)?
+}
+
+/// Convert columns that `parquet.read_table`, `parquet.assemble` or `parquet.io` returned.
+pub fn to_batch(meta: parquet.FileMetaData, t: parquet.Table, options: ConvertOptions) -> arrow.RecordBatch fails { parquet.Error } {
+    let schema = arrow_schema(meta, t.tree, options)?
+    let columns: Vec<arrow.Array> = []
+    for k in 0..t.columns.len() { columns.push(to_array(t.columns[k], schema.fields[k])?) }
+    built(try arrow.RecordBatch.with_row_count(move schema, move columns, t.num_rows))?
+}
+
+priv fn null_buffer(a: parquet.Array, nullable: bool) -> arrow.NullBuffer {
+    // A required field is only absent where a struct around it is null, which Arrow doesn't record.
+    if a.validity.is_empty() || !nullable { return arrow.NullBuffer.none(a.len) }
+    let b = arrow.BitmapBuilder.with_capacity(a.len)
+    for valid in a.validity { b.append(valid) }
+    b.finish_nulls()
+}
+
+priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { parquet.Error } {
+    match field.data_type {
+        .Struct { fields } => {
+            let columns: Vec<arrow.Array> = []
+            for k in 0..a.children.len() { columns.push(to_array(a.children[k], fields[k])?) }
+            .Struct(built(try arrow.StructArray.from_parts(fields.clone(), move columns, null_buffer(a, field.nullable), a.len))?)
+        },
+        .List { item } | .LargeList { item } => .List(list_array(a, field, item.view(), to_array(a.children[0], item.view())?)?),
+        .Map { item, keys_sorted } => {
+            for valid in a.children[0].validity { if !valid { fail .Arrow { msg: "${field.name} has a null key" } } }
+            let .Struct { fields } = item.view().data_type else { fail .InvalidLevels }
+            let columns: Vec<arrow.Array> = []
+            for k in 0..a.children.len() { columns.push(to_array(a.children[k], fields[k])?) }
+            let len: u64 = a.children[0].len
+            let entries = built(try arrow.StructArray.from_parts(fields.clone(), move columns, arrow.NullBuffer.none(len), len))?
+            .List(built(try arrow.ListArray.into_map(list_array(a, field, item.view(), .Struct(move entries))?, keys_sorted))?)
+        },
+        .FixedSizeList { item, list_size } => {
+            let size: u64 = list_size.to_u64()
+            let absent: bool = false
+            for i in 0..a.len {
+                if !a.is_valid(i) { absent = true }
+                else if a.offsets[i + 1] - a.offsets[i] != size {
+                    fail .InvalidSchema { msg: "${field.name} has a list with ${a.offsets[i + 1] - a.offsets[i]} items instead of ${size}" }
+                }
+            }
+            let child = if absent {
+                // Arrow keeps room for the items of a null list.
+                let from: Vec<u64> = []
+                for i in 0..a.len {
+                    for j in 0..size { from.push(if a.is_valid(i) { a.offsets[i] + j } else { ABSENT }) }
+                }
+                to_array(spread_entries(a.children[0], from), item.view())?
+            } else {
+                to_array(a.children[0], item.view())?
+            }
+            .FixedSizeList(built(try arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move child, null_buffer(a, field.nullable), 0, a.len))?)
+        },
+        .Null => .Null(arrow.NullArray.new(a.len)),
+        .Dictionary { value_type, ordered, .. } => {
+            let .Some(v) = a.values else { fail .InvalidLevels }
+            let (distinct, keys) = distinct_values(v)
+            let raw = std.bytes.Bytes.with_capacity(keys.len() * 4)
+            for k in keys { raw.push_u32_le(k) }
+            let indexes = built(try arrow.PrimitiveArray.from_parts(
+                .Int32, arrow.Buffer.from_bytes(spread_bytes(a, move raw, 4)), null_buffer(a, field.nullable), 0, a.len,
+            ))?
+            let all = parquet.Array { node: a.node, len: distinct.len() }
+            let values = leaf_array(all, distinct, value_type.view(), false)?
+            .Dictionary(built(try arrow.DictionaryArray.from_parts(.Int32, ordered, move indexes, move values))?)
+        },
+        _ => {
+            let .Some(v) = a.values else { fail .InvalidLevels }
+            leaf_array(a, v, field.data_type, field.nullable)?
+        },
+    }
+}
+
+priv fn list_array(a: parquet.Array, field: arrow.Field, item: arrow.Field, move child: arrow.Array) -> arrow.ListArray fails { parquet.Error } {
+    let large: bool = field.data_type is .LargeList { .. }
+    let offsets = offset_buffer(a.offsets, large, field.name)?
+    built(try arrow.ListArray.from_parts(item.clone(), large, move offsets, move child, null_buffer(a, field.nullable), 0, a.len))?
+}
+
+priv fn offset_buffer(offsets: Vec<u64>, large: bool, name: str) -> arrow.Buffer fails { parquet.Error } {
+    let out = std.bytes.Bytes.with_capacity(offsets.len() * (if large { 8 } else { 4 }))
+    if large {
+        for x in offsets { out.push_u64_le(x) }
+    } else {
+        if offsets[offsets.len() - 1] > 2147483647 { fail .InvalidArgument { msg: "${name} needs 64-bit offsets; read fewer rows at a time" } }
+        for x in offsets { out.push_u32_le(x.to_u32()) }
+    }
+    arrow.Buffer.from_bytes(move out)
+}
+
+/// Entries of `a` at the positions `from`, which rise and leave none out. `ABSENT` adds an absent entry.
+priv fn spread_entries(a: parquet.Array, from: Vec<u64>) -> parquet.Array {
+    let out = parquet.Array { node: a.node, len: from.len(), values: a.values.clone() }
+    let is_list: bool = !a.offsets.is_empty()
+    let end: u64 = 0
+    if is_list { out.offsets.push(0) }
+    for i in from {
+        out.validity.push(i != ABSENT && a.is_valid(i))
+        if is_list {
+            if i != ABSENT { end = a.offsets[i + 1] }
+            out.offsets.push(end)
+        }
+    }
+    for c in a.children { out.children.push(if is_list { c.clone() } else { spread_entries(c, from) }) }
+    out
+}
+
+/// Give each absent entry `width` zero bytes among the values.
+priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64) -> std.bytes.Bytes {
+    if a.validity.is_empty() { return values }
+    let out = std.bytes.Bytes.zeroed(a.len * width)
+    let at: u64 = 0
+    // Copy runs of present entries at once.
+    let i: u64 = 0
+    while i < a.len {
+        if !a.validity[i] {
+            i += 1
+            continue
+        }
+        let start: u64 = i
+        while i < a.len && a.validity[i] { i += 1 }
+        let size: u64 = (i - start) * width
+        out.copy_from_slice(start * width, values.view_of(), at, size)
+        at += size
+    }
+    out
+}
+
+priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
+    match dt {
+        .Boolean => {
+            let bits = arrow.BitmapBuilder.with_capacity(a.len)
+            let at: u64 = 0
+            for i in 0..a.len {
+                let valid: bool = a.is_valid(i)
+                bits.append(valid && v.bools[at])
+                if valid { at += 1 }
+            }
+            .Boolean(built(try arrow.BooleanArray.from_parts(bits.finish_buffer(), null_buffer(a, nullable), 0, a.len))?)
+        },
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
+            let kind: arrow.BinaryKind = match dt { .Utf8 => .Utf8, .LargeUtf8 => .LargeUtf8, .Binary => .Binary, _ => .LargeBinary }
+            let large: bool = dt is .LargeUtf8 | .LargeBinary
+            let data = arrow.Buffer.from_slice(v.bytes)
+            let offsets = if a.validity.is_empty() {
+                offset_buffer(v.offsets, large, "a column")?
+            } else {
+                let all: Vec<u64> = [0]
+                all.reserve(a.len)
+                let at: u64 = 0
+                for valid in a.validity {
+                    if valid { at += 1 }
+                    all.push(v.offsets[at])
+                }
+                offset_buffer(all, large, "a column")?
+            }
+            .Binary(built(try arrow.BinaryArray.from_parts(kind, move offsets, move data, null_buffer(a, nullable), 0, a.len))?)
+        },
+        .FixedSizeBinary { byte_width } => {
+            let data = spread_bytes(a, copied(v.bytes), v.width)
+            .FixedSizeBinary(built(try arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.from_bytes(move data), null_buffer(a, nullable), 0, a.len))?)
+        },
+        _ => {
+            let .Some(width) = dt.primitive_byte_width() else { fail .Arrow { msg: "unsupported type" } }
+            let data = spread_bytes(a, fixed_values(v, dt, width)?, width)
+            .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable), 0, a.len))?)
+        },
+    }
+}
+
+priv fn copied(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    out.push_bytes(b)
+    out
+}
+
+/// Values in Arrow's little-endian layout, `width` bytes each.
+priv fn fixed_values(v: parquet.Values, dt: arrow.DataType, width: u64) -> std.bytes.Bytes fails { parquet.Error } {
+    let n: u64 = v.len()
+    let out = std.bytes.Bytes.with_capacity(n * width)
+    if dt is .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } {
+        for i in 0..n { push_decimal_value(v, i, width, mut out)? }
+        return out
+    }
+    match v.phys_type {
+        .Int32 => {
+            if dt is .Date64 { for x in v.i32s { out.push_u64_le((x.to_i64() * 86400000).to_u64()) } }
+            else if width == 1 { for x in v.i32s { out.push_byte((x.to_u32() & 255).to_u8()) } }
+            else if width == 2 { for x in v.i32s { out.push_u16_le((x.to_u32() & 65535).to_u16()) } }
+            else { for x in v.i32s { out.push_u32_le(x.to_u32()) } }
+        },
+        .Int64 => for x in v.i64s { out.push_u64_le(x.to_u64()) },
+        .Float => for x in v.f32s { out.push_u32_le(x.to_bits()) },
+        .Double => for x in v.f64s { out.push_u64_le(x.to_bits()) },
+        .Int96 => {
+            let .Timestamp { unit, .. } = dt else { fail .InvalidLevels }
+            for i in 0..n { out.push_u64_le(int96_time(v.bytes_at(i), unit)?.to_u64()) }
+        },
+        .FixedLenByteArray => {
+            match dt {
+                .Float16 => out.push_bytes(v.bytes),
+                .Interval { unit } => for i in 0..n { push_interval(v.bytes_at(i), unit, mut out)? },
+                .Timestamp { .. } => for i in 0..n {
+                    let b = v.bytes_at(i)
+                    let low: i64 = std.bytes.load_i64_le(b, 0)
+                    if std.bytes.load_i32_le(b, 8) != (if low < 0 { -1 } else { 0 }) { fail out_of_range() }
+                    out.push_u64_le(low.to_u64())
+                },
+                _ => fail .InvalidLevels,
+            }
+        },
+        .Boolean | .ByteArray => fail .InvalidLevels,
+    }
+    out
+}
+
+priv fn out_of_range() -> parquet.Error {
+    .InvalidArgument { msg: "a timestamp is outside the range of its Arrow type" }
+}
+
+/// Time since 1970 of an `INT96` value: nanoseconds within a day, then a Julian day number.
+priv fn int96_time(b: [u8], unit: arrow.TimeUnit) -> i64 fails { parquet.Error } {
+    let nanos: i64 = std.bytes.load_i64_le(b, 0)
+    let days: i64 = std.bytes.load_i32_le(b, 8).to_i64() - 2440588
+    if unit is .Nanosecond {
+        let whole: i64 = days.checked_mul(86400000000000) catch { std.Overflow { .. } => fail out_of_range(), }
+        return whole.checked_add(nanos) catch { std.Overflow { .. } => fail out_of_range(), }
+    }
+    let micros: i64 = int96_micros(days, nanos)
+    match unit { .Second => std.i64.div_floor(micros, 1000000), .Millisecond => std.i64.div_floor(micros, 1000), _ => micros }
+}
+
+/// Spark counts microseconds modulo 2^64 when it writes a day number, so doing the same recovers the time
+/// for every year that microseconds reach.
+@overflow(wrap)
+priv fn int96_micros(days: i64, nanos: i64) -> i64 {
+    days * 86400000000 + std.i64.div_floor(nanos, 1000)
+}
+
+/// Append an `INTERVAL`: months, days and milliseconds, each an unsigned 32-bit number.
+priv fn push_interval(b: [u8], unit: arrow.IntervalUnit, mut out: std.bytes.Bytes) fails { parquet.Error } {
+    let months: u32 = std.bytes.load_u32_le(b, 0)
+    let days: u32 = std.bytes.load_u32_le(b, 4)
+    let millis: u32 = std.bytes.load_u32_le(b, 8)
+    let top: u32 = 2147483647
+    let fits: bool = match unit {
+        .YearMonth => months <= top && days == 0 && millis == 0,
+        .DayTime => months == 0 && days <= top && millis <= top,
+        .MonthDayNano => months <= top && days <= top,
+    }
+    if !fits { fail .InvalidArgument { msg: "an interval doesn't fit its Arrow type" } }
+    if unit is .YearMonth | .MonthDayNano { out.push_u32_le(months) }
+    if unit is .DayTime | .MonthDayNano { out.push_u32_le(days) }
+    if unit is .DayTime { out.push_u32_le(millis) }
+    if unit is .MonthDayNano { out.push_u64_le(millis.to_u64() * 1000000) }
+}
+
+/// Append decimal `i` as a little-endian number of `width` bytes.
+priv fn push_decimal_value(v: parquet.Values, i: u64, width: u64, mut out: std.bytes.Bytes) fails { parquet.Error } {
+    if v.phys_type == .Int32 || v.phys_type == .Int64 {
+        let x: i64 = if v.phys_type == .Int32 { v.i32s[i].to_i64() } else { v.i64s[i] }
+        if width == 4 {
+            if x < std.i32.MIN.to_i64() || x > std.i32.MAX.to_i64() { fail wide_decimal() }
+            out.push_u32_le(x.to_i32().to_u32())
+            return
+        }
+        out.push_u64_le(x.to_u64())
+        for _ in 1..width / 8 { out.push_u64_le(if x < 0 { std.u64.MAX } else { 0 }) }
+        return
+    }
+    let b = v.bytes_at(i)
+    let sign: u8 = if b.len > 0 && b[0] >= 128 { 255 } else { 0 }
+    for k in 0..width { out.push_byte(if k < b.len { b[b.len - 1 - k] } else { sign }) }
+    if b.len > width {
+        for k in 0..b.len - width { if b[k] != sign { fail wide_decimal() } }
+        if (b[b.len - width] >= 128) != (sign == 255) { fail wide_decimal() }
+    }
+}
+
+priv fn wide_decimal() -> parquet.Error {
+    .InvalidArgument { msg: "a decimal has more digits than its type allows" }
+}
+
+/// The distinct values of a column in order of appearance, and each value's position among them.
+priv fn distinct_values(v: parquet.Values) -> (parquet.Values, Vec<u32>) {
+    let n: u64 = v.len()
+    let out = parquet.Values.new(v.phys_type, v.width.to_i32())
+    let keys: Vec<u32> = []
+    keys.reserve(n)
+    // Open addressing: each slot holds the number of a distinct value plus one, or 0.
+    let slots: Vec<u32> = Vec.filled(1024, 0)
+    let hashes: Vec<u64> = []
+    for i in 0..n {
+        let hash: u64 = value_hash(v, i)
+        let mask: u64 = slots.len() - 1
+        let at: u64 = hash & mask
+        loop {
+            let found: u64 = slots[at].to_u64()
+            if found == 0 {
+                push_value(v, i, mut out)
+                hashes.push(hash)
+                slots[at] = hashes.len().to_u32()
+                keys.push((hashes.len() - 1).to_u32())
+                break
+            }
+            if hashes[found - 1] == hash && same_value(out, found - 1, v, i) {
+                keys.push((found - 1).to_u32())
+                break
+            }
+            at = (at + 1) & mask
+        }
+        if hashes.len() * 2 > slots.len() {
+            slots = Vec.filled(slots.len() * 2, 0)
+            for k in 0..hashes.len() {
+                let spot: u64 = hashes[k] & (slots.len() - 1)
+                while slots[spot] != 0 { spot = (spot + 1) & (slots.len() - 1) }
+                slots[spot] = (k + 1).to_u32()
+            }
+        }
+    }
+    (move out, move keys)
+}
+
+/// A number's bits, so that floats that differ in any bit stay apart.
+priv fn number_bits(v: parquet.Values, i: u64) -> u64 {
+    match v.phys_type {
+        .Boolean => if v.bools[i] { 1 } else { 0 },
+        .Int32 => v.i32s[i].to_u64(),
+        .Int64 => v.i64s[i].to_u64(),
+        .Float => v.f32s[i].to_bits().to_u64(),
+        .Double => v.f64s[i].to_bits(),
+        _ => 0,
+    }
+}
+
+priv fn has_bytes(v: parquet.Values) -> bool {
+    v.phys_type == .ByteArray || v.phys_type == .FixedLenByteArray || v.phys_type == .Int96
+}
+
+@overflow(wrap)
+priv fn value_hash(v: parquet.Values, i: u64) -> u64 {
+    if has_bytes(v) { return parquet.BloomFilter.hash(v.bytes_at(i)) }
+    let x: u64 = number_bits(v, i) * 0x9e3779b97f4a7c15
+    x ^ (x >> 32)
+}
+
+priv fn same_value(a: parquet.Values, i: u64, b: parquet.Values, j: u64) -> bool {
+    if has_bytes(a) { a.bytes_at(i) == b.bytes_at(j) } else { number_bits(a, i) == number_bits(b, j) }
+}
+
+priv fn push_value(v: parquet.Values, i: u64, mut out: parquet.Values) {
+    match v.phys_type {
+        .Boolean => out.bools.push(v.bools[i]),
+        .Int32 => out.i32s.push(v.i32s[i]),
+        .Int64 => out.i64s.push(v.i64s[i]),
+        .Float => out.f32s.push(v.f32s[i]),
+        .Double => out.f64s.push(v.f64s[i]),
+        .ByteArray => {
+            out.bytes.push_bytes(v.bytes_at(i))
+            out.offsets.push(out.bytes.len())
+        },
+        .FixedLenByteArray | .Int96 => {
+            out.bytes.push_bytes(v.bytes_at(i))
+            out.fixed_count += 1
+        },
+    }
+}

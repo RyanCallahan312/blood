@@ -137,19 +137,18 @@ encrypted files and chunks stored in other files. Use `read_column` for anything
 
 ## Speed
 
-Milliseconds to read and write 4 million rows of nine columns in memory on one thread of an Apple M5 Pro,
-beside PyArrow 27.0.0 with the same row groups, page limits and codec. Each number adds up the best of nine
-runs for each column.
+Milliseconds to read and write 4 million rows of nine columns on one thread of an Apple M5 Pro, beside PyArrow 27.0.0
+with the same row groups, page limits and codec. Each number adds up the fastest run for each column.
 
 | Codec | Read | PyArrow | Write | PyArrow |
 |---|---|---|---|---|
-| none | 63 | 60 | 244 | 366 |
-| Snappy | 122 | 115 | 351 | 488 |
-| Zstandard | 138 | 146 | 495 | 557 |
+| none | 22 | 63 | 68 | 384 |
+| Snappy | 83 | 118 | 186 | 509 |
+| Zstandard | 98 | 149 | 346 | 578 |
 
-Totals hide differences between columns. Fixed-width columns without a dictionary read 2 to 6 times slower than in
-PyArrow, and a list of integers takes twice as long, while booleans and short strings read faster.
-`bparquet --time` in `apps/bparquet` measures a file of your own.
+Totals hide differences between columns. Plain numbers without compression read up to 1.6 times slower than in PyArrow,
+and Zstandard writes of long unique strings take 1.2 times as long. `bparquet --time` in
+`apps/bparquet` measures a file of your own.
 
 ## Source layout
 

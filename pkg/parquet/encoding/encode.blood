@@ -37,70 +37,59 @@ priv fn bits_needed(x: u64) -> u64 {
 }
 
 /// Append values as an RLE/bit-packed hybrid stream, using a run for every 8 or more equal values.
+@overflow(wrap)
 priv fn encode_rle(values: [u32], width: u64, mut out: Vec<u8>) {
     let n: u64 = values.len()
     let packed_from: u64 = 0
     let i: u64 = 0
     while i < n {
-        let first: u32 = values[i]
-        let end: u64 = i + 1
-        while end < n && values[end] == first { end += 1 }
-        if end - i >= 8 {
-            encode_packed_groups(values[packed_from..i], width, mut out)
-            thrift_write_uvarint(mut out, (end - i) << 1)
-            let bytes: u64 = (width + 7) / 8
-            for k in 0..bytes { out.push_byte((first >> (k * 8).to_u32()).to_u8()) }
-            i = end
-            packed_from = end
-        } else {
-            // Packed groups hold 8 values, so look for runs only between groups.
-            i = std.num.min(i + 8, n)
+        // Packed groups hold 8 values, so look for runs only between groups.
+        if i + 8 > n { break }
+        let s: [u32] = values[i..i + 8]
+        let first: u32 = s[0]
+        if (first ^ s[1]) | (first ^ s[4]) | (first ^ s[7]) != 0 || (first ^ s[2]) | (first ^ s[3]) | (first ^ s[5]) | (first ^ s[6]) != 0 {
+            i += 8
+            continue
         }
+        let end: u64 = i + 8
+        while end < n && values[end] == first { end += 1 }
+        encode_packed_groups(values[packed_from..i], width, mut out)
+        thrift_write_uvarint(mut out, (end - i) << 1)
+        let bytes: u64 = (width + 7) / 8
+        for k in 0..bytes { out.push_byte((first >> (k * 8).to_u32()).to_u8()) }
+        i = end
+        packed_from = end
     }
     encode_packed_groups(values[packed_from..n], width, mut out)
 }
 
-priv fn encode_packed_groups(values: [u32], width: u64, mut out: Vec<u8>) {
-    if values.is_empty() { return }
-    let groups: u64 = (values.len() + 7) / 8
-    thrift_write_uvarint(mut out, (groups << 1) | 1)
-    let w = BitWriter {}
-    for v in values { put_bits(mut w, v.to_u64(), width, mut out) }
-    for _ in values.len()..groups * 8 { put_bits(mut w, 0, width, mut out) }
-    flush_bits(mut w, mut out)
+/// Append a few values as PLAIN. Bloom filters and conditions encode one at a time, and filling a block
+/// for each would cost far more than the value.
+priv fn encode_few(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    match v.phys_type {
+        .Int32 => for x in v.i32s.view_of()[from..to] { out.push_u32_le(x.to_u32()) },
+        .Int64 => for x in v.i64s.view_of()[from..to] { out.push_u64_le(x.to_u64()) },
+        .Float => for x in v.f32s.view_of()[from..to] { out.push_u32_le(x.to_bits()) },
+        .Double => for x in v.f64s.view_of()[from..to] { out.push_u64_le(x.to_bits()) },
+        .Boolean => pack_bools(v.bools.view_of()[from..to], mut out),
+        .ByteArray => put_byte_arrays(v, from, to, mut out),
+        .FixedLenByteArray | .Int96 => out.push_bytes(v.bytes.view_of()[from * v.width..to * v.width]),
+    }
 }
 
 /// Append values `from..to` as PLAIN.
 priv fn encode_plain(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    if to - from < 64 {
+        encode_few(v, from, to, mut out)
+        return
+    }
     match v.phys_type {
-        .Boolean => {
-            let w = BitWriter {}
-            for i in from..to { put_bits(mut w, if v.bools[i] { 1u64 } else { 0u64 }, 1, mut out) }
-            flush_bits(mut w, mut out)
-        },
-        .Int32 => {
-            out.reserve_u8((to - from) * 4)
-            for i in from..to { out.push_u32_le(v.i32s[i].to_u32()) }
-        },
-        .Int64 => {
-            out.reserve_u8((to - from) * 8)
-            for i in from..to { out.push_u64_le(v.i64s[i].to_u64()) }
-        },
-        .Float => {
-            out.reserve_u8((to - from) * 4)
-            for i in from..to { out.push_u32_le(v.f32s[i].to_bits()) }
-        },
-        .Double => {
-            out.reserve_u8((to - from) * 8)
-            for i in from..to { out.push_u64_le(v.f64s[i].to_bits()) }
-        },
-        .ByteArray => {
-            for i in from..to {
-                let x: [u8] = v.bytes_at(i)
-                out.push_u32_le(x.len().to_u32())
-                out.push_bytes(x)
-            }
-        },
+        .Boolean => pack_bools(v.bools.view_of()[from..to], mut out),
+        .Int32 => put_fixed(v.i32s.view_of()[from..to], 4, 0i32, mut out) { dst, at, x => std.bytes.store_u32_le_slice(mut dst, at, x.to_u32()) },
+        .Int64 => put_fixed(v.i64s.view_of()[from..to], 8, 0i64, mut out) { dst, at, x => std.bytes.store_u64_le_slice(mut dst, at, x.to_u64()) },
+        .Float => put_fixed(v.f32s.view_of()[from..to], 4, 0.0f32, mut out) { dst, at, x => std.bytes.store_u32_le_slice(mut dst, at, x.to_bits()) },
+        .Double => put_fixed(v.f64s.view_of()[from..to], 8, 0.0f64, mut out) { dst, at, x => std.bytes.store_u64_le_slice(mut dst, at, x.to_bits()) },
+        .ByteArray => put_byte_arrays(v, from, to, mut out),
         .FixedLenByteArray | .Int96 => out.push_bytes(v.bytes.view_of()[from * v.width..to * v.width]),
     }
 }
@@ -194,9 +183,10 @@ priv fn encode_byte_stream_split(v: Values, from: u64, to: u64, mut out: Vec<u8>
 }
 
 priv fn encode_rle_bools(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
-    let bits: Vec<u32> = [if v.bools[i] { 1u32 } else { 0u32 } for i in from..to]
+    let bits: Vec<u8> = []
+    pack_bools(v.bools.view_of()[from..to], mut bits)
     let at: u64 = out.len()
     out.push_u32_le(0)
-    encode_rle(bits, 1, mut out)
+    encode_bit_runs(bits, to - from, mut out)
     out.put_u32_le(at, (out.len() - at - 4).to_u32())
 }

@@ -1,0 +1,239 @@
+/// The block kernels against one-at-a-time code, at every width and around every block edge.
+namespace parquet
+
+@overflow(wrap)
+priv fn next_random(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state ^ (state >> 29)
+}
+
+/// Lengths around the edges of groups, words and blocks.
+priv fn edge_lengths() -> Vec<u64> {
+    [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2100]
+}
+
+test "packed runs of every width come back" {
+    let seed: u64 = 1
+    for width in 1..33u64 {
+        let mask: u64 = (1u64 << width) - 1
+        for n in edge_lengths() {
+            // Every third group repeats one value, so that the stream mixes both kinds of run.
+            let values: Vec<u32> = []
+            for i in 0..n {
+                let x: u64 = next_random(mut seed) & mask
+                values.push(if i / 24 % 3 == 1 { (mask / 3).to_u32() } else { x.to_u32() })
+            }
+            let bytes: Vec<u8> = []
+            encode_rle(values, width, mut bytes)
+            let slow: Vec<u32> = []
+            decode_rle_limited(bytes, width, n, n, mut slow)?
+            assert slow == values
+            let fast: Vec<u32> = []
+            let r = HybridReader { width, left: n }
+            let block: [u32; 512] = [0; 512]
+            loop {
+                match read_batch(mut r, bytes, 100, mut block)? {
+                    .Run { value, n } => for _ in 0..n { fast.push(value) },
+                    .Block { n } => for i in 0..n { fast.push(block[i]) },
+                    .Done => break,
+                }
+            }
+            assert fast == values
+        }
+    }
+}
+
+test "one-bit levels and booleans come back" {
+    let seed: u64 = 2
+    for n in edge_lengths() {
+        for density in [0u64, 1, 50, 99, 100] {
+            let levels: Vec<u16> = []
+            let bools: Vec<bool> = []
+            let set: u64 = 0
+            for i in 0..n {
+                let on: bool = next_random(mut seed) % 100 < density || i / 100 % 4 == 2
+                if on { set += 1 }
+                bools.push(on)
+                levels.push(if on { 1u16 } else { 0u16 })
+            }
+            let histogram: Vec<i64> = [0, 0]
+            let bytes: Vec<u8> = []
+            encode_levels(levels, 1, .Rle, false, mut histogram, mut bytes)
+            assert histogram[1] == set.to_i64()
+            assert histogram[0] == (n - set).to_i64()
+            let slow: Vec<u32> = []
+            decode_rle_limited(bytes, 1, n, n, mut slow)?
+            assert [x.to_u16() for x in slow] == levels
+            let fast: Vec<u16> = []
+            assert decode_levels_rle(bytes, 1, n, mut fast)? == set
+            assert fast == levels
+
+            let v = Values.new(.Boolean, 0)
+            v.bools = bools.clone()
+            let plain: Vec<u8> = []
+            encode_plain(v, 0, n, mut plain)
+            assert plain.len() == (n + 7) / 8
+            for i in 0..n { assert ((plain[i / 8] >> (i % 8).to_u8()) & 1 == 1) == bools[i] }
+            let back = Values.new(.Boolean, 0)
+            decode_plain(plain, n, 1000000, mut back)?
+            assert back.bools == bools
+            let runs: Vec<u8> = []
+            encode_rle_bools(v, 0, n, mut runs)
+            let again = Values.new(.Boolean, 0)
+            decode_rle_bools(runs, n, mut again)?
+            assert again.bools == bools
+        }
+    }
+}
+
+test "levels above one come back" {
+    let seed: u64 = 3
+    for n in edge_lengths() {
+        let levels: Vec<u16> = []
+        for i in 0..n { levels.push(if i / 40 % 2 == 0 { 3u16 } else { (next_random(mut seed) % 4).to_u16() }) }
+        let histogram: Vec<i64> = [0, 0, 0, 0]
+        let bytes: Vec<u8> = []
+        encode_levels(levels, 3, .Rle, false, mut histogram, mut bytes)
+        let back: Vec<u16> = []
+        assert decode_levels_rle(bytes, 3, n, mut back)? == count_levels(levels, 3)
+        assert back == levels
+        assert highest_level(levels) == if n == 0 { 0u16 } else { 3u16 }
+    }
+}
+
+/// Byte arrays of up to `longest` bytes that share prefixes, drawn from `distinct` different ones.
+priv fn some_texts(n: u64, distinct: u64, longest: u64, mut seed: u64) -> Values {
+    let pool: Vec<Vec<u8>> = []
+    for _ in 0..distinct {
+        let len: u64 = next_random(mut seed) % (longest + 1)
+        pool.push([if k < len / 2 { 0u8 } else { next_random(mut seed).to_u8() } for k in 0..len])
+    }
+    let out = Values.new(.ByteArray, 0)
+    for _ in 0..n {
+        out.bytes.push_bytes(pool[next_random(mut seed) % distinct])
+        out.offsets.push(out.bytes.len())
+    }
+    out
+}
+
+test "byte arrays come back from PLAIN and dictionary pages" {
+    let seed: u64 = 4
+    for n in edge_lengths() {
+        for shape in [(3u64, 5u64), (300, 16), (300, 17), (1100, 40)] {
+            let v = some_texts(n, shape.0, shape.1, mut seed)
+            let plain: Vec<u8> = [9]
+            encode_plain(v, 0, n, mut plain)
+            assert plain.len() == 1 + n * 4 + v.bytes.len()
+            let back = Values.new(.ByteArray, 0)
+            decode_plain(plain.view_of()[1..plain.len()], n, 1000000, mut back)?
+            assert back == v
+
+            let d = new_dictionary(.ByteArray, 0)
+            let codes: Vec<u32> = []
+            assert intern_values(mut d, v, 0, n, 1000000, mut codes)
+            let width: u64 = std.num.max(1, bits_needed(std.num.max(1, d.keys.len()) - 1))
+            let page: Vec<u8> = []
+            encode_rle(codes, width, mut page)
+            let found = Values.new(.ByteArray, 0)
+            decode_dictionary_page(d.values, page, width, n, 1000000, mut found)?
+            assert found == v
+            if n > 0 {
+                let used: Vec<bool> = []
+                assert dictionary_bounds(d, codes, .Bytes, mut used) == v.bounds(0, n, .Bytes, false)
+                if v.bytes.len() > 0 {
+                    let small = Values.new(.ByteArray, 0)
+                    let r = try decode_dictionary_page(d.values, page, width, n, v.bytes.len() - 1, mut small)
+                    assert r is .Err(.SizeLimit)
+                }
+            }
+        }
+    }
+}
+
+test "numbers come back from PLAIN and dictionary pages" {
+    let seed: u64 = 5
+    for n in edge_lengths() {
+        for distinct in [1u64, 900, 5000] {
+            let v = Values.new(.Int64, 0)
+            let w = Values.new(.Int32, 0)
+            for _ in 0..n {
+                let x: u64 = next_random(mut seed) % distinct
+                v.i64s.push(x.to_i64() - 400)
+                w.i32s.push(x.to_i32() - 400)
+            }
+            for x in [v.clone(), w.clone()] {
+                let plain: Vec<u8> = []
+                encode_plain(x, 0, n, mut plain)
+                let back = Values.new(x.phys_type, 0)
+                decode_plain(plain, n, 1000000, mut back)?
+                assert back == x
+                let d = new_dictionary(x.phys_type, 0)
+                let codes: Vec<u32> = []
+                assert intern_values(mut d, x, 0, n, 1000000, mut codes)
+                let entries: Vec<u8> = []
+                write_dictionary(d, mut entries)
+                let dict = Values.new(x.phys_type, 0)
+                decode_plain(entries, d.keys.len(), 1000000, mut dict)?
+                let width: u64 = std.num.max(1, bits_needed(std.num.max(1, d.keys.len()) - 1))
+                let page: Vec<u8> = []
+                encode_rle(codes, width, mut page)
+                let found = Values.new(x.phys_type, 0)
+                decode_dictionary_page(dict, page, width, n, 1000000, mut found)?
+                assert found == x
+            }
+        }
+    }
+}
+
+test "a code past the end of a small dictionary fails" {
+    let dict = Values.new(.Int32, 0)
+    dict.i32s = [1, 2, 3]
+    let codes: Vec<u32> = [(i % 4).to_u32() for i in 0..100u64]
+    let page: Vec<u8> = []
+    encode_rle(codes, 2, mut page)
+    let out = Values.new(.Int32, 0)
+    let r = try decode_dictionary_page(dict, page, 2, 100, 1000, mut out)
+    assert r is .Err(.InvalidDictionary)
+}
+
+test "float bounds match a one-at-a-time search" {
+    let seed: u64 = 6
+    for n in 1..40u64 {
+        for total in [false, true] {
+            let v = Values.new(.Double, 0)
+            let w = Values.new(.Float, 0)
+            for _ in 0..n {
+                let bits: u64 = match next_random(mut seed) % 6 {
+                    0 => 0,
+                    1 => 0x8000000000000000,
+                    2 => 0x7ff8000000000000 | (next_random(mut seed) & 0x80000000000000ff),
+                    _ => next_random(mut seed),
+                }
+                v.f64s.push(std.f64.from_bits(bits))
+                w.f32s.push(std.f32.from_bits((bits >> 32).to_u32()))
+            }
+            let slow = Bounds {}
+            float_bounds(0, n, 8, total, mut slow) { i => v.f64s[i].to_bits() }
+            assert v.bounds(0, n, .Float, total) == slow
+            let slow32 = Bounds {}
+            float_bounds(0, n, 4, total, mut slow32) { i => w.f32s[i].to_bits().to_u64() }
+            assert w.bounds(0, n, .Float, total) == slow32
+        }
+    }
+}
+
+test "pages of text stop at the size target" {
+    let c = Column { values: some_texts(1000, 50, 30, mut 7u64), num_rows: 1000, max_def: 0, max_rep: 0 }
+    for limit in [0u64, 1, 100, 5000, 1000000] {
+        let options = WriteOptions { max_page_bytes: limit, max_page_rows: 300 }
+        let next: u64 = 0
+        for span in split_pages(c, options) {
+            assert span.values.start == next
+            next = span.values.end
+            let size: u64 = plain_size(c.values, RowRange { start: span.values.start, end: next - 1 })
+            assert size < std.num.max(1, limit)
+            assert next - span.values.start <= 300
+        }
+        assert next == 1000
+    }
+}

@@ -66,11 +66,10 @@ test "BYTE_STREAM_SPLIT decodes the example from the format" {
 }
 
 test "RLE booleans carry a length prefix" {
-    let scratch: Vec<u32> = []
     let out = Values.new(.Boolean, 0)
-    decode_rle_bools([4u8, 0, 0, 0, 6, 1, 4, 0], 5, mut scratch, mut out)?
+    decode_rle_bools([4u8, 0, 0, 0, 6, 1, 4, 0], 5, mut out)?
     assert out.bools == [true, true, true, false, false]
-    assert (try decode_rle_bools([9u8, 0, 0, 0, 6, 1], 3, mut scratch, mut out)) is .Err(.Truncated)
+    assert (try decode_rle_bools([9u8, 0, 0, 0, 6, 1], 3, mut out)) is .Err(.Truncated)
 }
 
 test "ALP decodes the worked example and keeps the exception's bits" {

@@ -1,0 +1,48 @@
+/// Page headers with their statistics, for tools that look inside a file.
+namespace parquet
+
+@derive(Eq, Show)
+pub struct PageInfo {
+    /// File offset of the page header.
+    pub offset: u64,
+    pub header: PageHeader,
+    /// Statistics that some writers repeat in data page headers.
+    pub statistics: Option<Statistics>,
+}
+
+/// List the pages of a column chunk in a file held in memory, without decoding them.
+pub fn read_page_headers(file: [u8], meta: FileMetaData, row_group: u64, column: u64, limits: Limits) -> Vec<PageInfo> fails { Error } {
+    require_local_chunk(meta, row_group, column)?
+    let c = chunk_of(meta, row_group, column)?
+    let .Some(m) = c[0].meta_data else { fail .MissingKey { column: meta.leaves[column].dotted_path() } }
+    let (start, len) = column_chunk_span(m, file.len)?
+    let cipher = chunk_cipher(meta, row_group, column)?
+    let end: u64 = start + len
+    let at: u64 = start
+    let slots: u64 = 0
+    let data_pages: u64 = 0
+    let out: Vec<PageInfo> = []
+    while at < end && slots < m.num_values.to_u64() {
+        let statistics: Option<Statistics> = .None
+        let body: u64 = 0
+        let header: PageHeader = if cipher is .Some(k) {
+            let plain: Vec<u8> = []
+            let is_dictionary: bool = out.is_empty() && (m.dictionary_page_offset ?? 0) > 0
+            body = at + open_module(k, if is_dictionary { MODULE_DICTIONARY_HEADER } else { MODULE_DATA_HEADER }, data_pages, file[at..end], mut plain)?
+            read_page_header(plain, 0, limits, true, mut statistics)?.0
+        } else {
+            let (h, next) = read_page_header(file[0..end], at, limits, true, mut statistics)?
+            body = next
+            h
+        }
+        if header.compressed_page_size.to_u64() > end - body { fail .Truncated }
+        if header.page_type == .DataPage || header.page_type == .DataPageV2 {
+            data_pages += 1
+            slots += data_page_shape(header, meta.leaves[column].max_rep)?.0
+        }
+        let next: u64 = body + header.compressed_page_size.to_u64()
+        out.push(PageInfo { offset: at, header: move header, statistics: move statistics })
+        at = next
+    }
+    out
+}

@@ -390,6 +390,7 @@ priv fn write_chunk(
         statistics: move chunk_stats,
         encoding_stats: move stats,
         size_statistics: .Some(move sizes),
+        geospatial_statistics: if column.statistics { geospatial_statistics(c.values, leaf.logical_type) } else { .None },
     }
     ChunkOutput {
         bytes: move bytes,

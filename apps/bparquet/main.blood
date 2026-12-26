@@ -29,19 +29,93 @@ priv fn dump_rows(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } 
     }
 }
 
+/// Encoding, codec and page version for `--copy`, as `ENCODING,CODEC,VERSION`.
+priv fn copy_options(text: str) -> Option<(Option<parquet.Encoding>, parquet.WriteOptions)> {
+    let parts = text.split(",")
+    if parts.len() != 3 { return .None }
+    let encoding: Option<parquet.Encoding> = .None
+    if parts[0] != "auto" {
+        for e in [parquet.Encoding.Plain, .Rle, .DeltaBinaryPacked, .DeltaLengthByteArray, .DeltaByteArray, .ByteStreamSplit, .Alp, .RleDictionary] {
+            if "${e}" == "Encoding.${parts[0]}" { encoding = .Some(e) }
+        }
+        if encoding is .None { return .None }
+    }
+    let codec: Option<parquet.CompressionCodec> = .None
+    for c in [parquet.CompressionCodec.Uncompressed, .Snappy, .Gzip, .Lzo, .Brotli, .Lz4, .Zstd, .Lz4Raw] {
+        if "${c}" == "CompressionCodec.${parts[1]}" { codec = .Some(c) }
+    }
+    let .Some(chosen) = codec else { return .None }
+    let options = parquet.WriteOptions {
+        page_version: if parts[2] == "2" { .V2 } else { .V1 },
+        page_statistics: true,
+        max_page_rows: 1000,
+        column: parquet.ColumnOptions { codec: chosen, bloom_filter_fpp: .Some(0.01) },
+    }
+    .Some((encoding, move options))
+}
+
+/// Rewrite a file with another encoding, codec and page version. A column that can't use the encoding
+/// keeps the default.
+priv fn copy_file(file: [u8], encoding: Option<parquet.Encoding>, move options: parquet.WriteOptions) -> Vec<u8> fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    options.key_value_metadata = meta.key_value_metadata.clone()
+    if encoding is .Some(e) {
+        for leaf in meta.leaves {
+            if e.supports(leaf.phys_type) {
+                options.columns.push((leaf.dotted_path(), parquet.ColumnOptions { encoding, dictionary: false, ..options.column }))
+            }
+        }
+    }
+    let w = parquet.FileWriter.new(meta.schema.clone(), move options)?
+    let out: Vec<u8> = []
+    for rg in 0..meta.row_groups.len() {
+        let columns: Vec<parquet.Column> = []
+        for i in 0..meta.leaves.len() { columns.push(parquet.read_column(file, meta, rg, i, parquet.ReadOptions {})?) }
+        w.write_row_group(columns)?
+        out.append_move(w.take_output())
+    }
+    let (rest, _) = parquet.FileWriter.finish(move w)?
+    out.append_move(move rest)
+    out
+}
+
+priv const USAGE: str = "usage: bparquet [--rows] FILE\n       bparquet --copy ENCODING,CODEC,VERSION FILE OUT"
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let rows: bool = args.len() == 2 && args[0] == "--rows"
-    if args.len() != 1 && !rows {
-        std.sys.Stdio.eprintln("usage: bparquet [--rows] FILE")
+    let copy: bool = args.len() == 4 && args[0] == "--copy"
+    if args.len() != 1 && !rows && !copy {
+        std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    let path = args[args.len() - 1].clone()
+    let path = args[if copy { 2 } else { args.len() - 1 }].clone()
     let file = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bparquet: can't read ${path}")
             return 1
         },
+    }
+    if copy {
+        let chosen = copy_options(args[1])
+        if move chosen is .Some(c) {
+            let (encoding, options) = move c
+            match try copy_file(file, encoding, move options) {
+                .Ok(bytes) => std.sys.Fs.write(args[3], bytes.clone()) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bparquet: can't write ${args[3]}")
+                        return 1
+                    },
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bparquet: ${e}")
+                    return 1
+                },
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
     }
     let out = std.bytes.Bytes.new()
     let failed = if rows { try dump_rows(file, mut out) } else { try dump(file, mut out) }

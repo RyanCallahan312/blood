@@ -1,4 +1,4 @@
-/// Page decompression for every codec the column reader supports.
+/// Page compression and decompression.
 namespace parquet
 
 /// Decompress a page into `out`, which must come to exactly `expected` bytes.
@@ -82,4 +82,48 @@ priv fn decompress_hadoop_lz4(src: [u8], expected: u64, mut out: Vec<u8>) fails 
         }
     }
     if out.len() != expected { fail .InvalidLz4 }
+}
+
+/// Buffers reused from page to page.
+priv struct CompressScratch {
+    priv zstd: std.compress.zstd.CompressScratch,
+    priv snappy: snappy.CompressScratch,
+    priv lz4: lz4.CompressScratch,
+    priv deflate: std.compress.deflate.CompressScratch,
+}
+
+priv fn new_compress_scratch() -> CompressScratch {
+    CompressScratch {
+        zstd: std.compress.zstd.CompressScratch.new(),
+        snappy: snappy.CompressScratch.new(),
+        lz4: lz4.CompressScratch.new(),
+        deflate: std.compress.deflate.CompressScratch.new(),
+    }
+}
+
+/// Append the compressed form of `src`. The deprecated `LZ4` codec gets Hadoop's framing.
+priv fn compress_page(codec: CompressionCodec, src: [u8], mut s: CompressScratch, mut out: Vec<u8>) fails { Error } {
+    match codec {
+        .Uncompressed => out.push_bytes(src),
+        .Snappy => {
+            let _ = snappy.compress_into(src, mut s.snappy, mut out) catch { _ => fail .SizeLimit }
+        },
+        .Zstd => {
+            let _ = std.compress.zstd.compress_with_scratch_into(src, mut s.zstd, mut out)
+        },
+        .Gzip => {
+            let _ = std.compress.gzip.compress_with_scratch_into(src, mut s.deflate, mut out)
+        },
+        .Lz4Raw => {
+            let _ = lz4.compress_block_into(src, mut s.lz4, mut out) catch { _ => fail .SizeLimit }
+        },
+        .Lz4 => {
+            let at: u64 = out.len()
+            out.push_u32_be(src.len().to_u32())
+            out.push_u32_be(0)
+            let size = lz4.compress_block_into(src, mut s.lz4, mut out) catch { _ => fail .SizeLimit }
+            out.put_u32_be(at + 4, size.to_u32())
+        },
+        other => fail .UnsupportedCodec { code: codec_code(other) },
+    }
 }

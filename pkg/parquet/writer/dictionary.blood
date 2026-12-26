@@ -1,0 +1,124 @@
+/// Collecting a column's distinct values while it's written.
+namespace parquet
+
+priv struct Dictionary {
+    /// Open-addressed table of entry numbers plus one. Its length is a power of two.
+    priv table: Vec<u32> = [],
+    /// Bits of numeric entries, or hashes of byte entries.
+    priv keys: Vec<u64> = [],
+    /// Byte entries.
+    priv values: Values,
+    /// PLAIN size of the entries.
+    priv size: u64 = 0,
+}
+
+priv fn new_dictionary(pt: PhysicalType, width: u64) -> Dictionary {
+    let values = Values.new(pt, width.to_i32())
+    Dictionary { table: Vec.filled(1024, 0), values: move values }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_key(key: u64) -> u64 {
+    let h: u64 = key * 0x9e3779b97f4a7c15
+    h ^ (h >> 32)
+}
+
+@overflow(wrap)
+priv fn grow_table(mut d: Dictionary) {
+    let size: u64 = d.table.len() * 2
+    d.table = Vec.filled(size, 0)
+    for i in 0..d.keys.len() {
+        let at: u64 = mix_key(d.keys[i]) & (size - 1)
+        while d.table[at] != 0 { at = (at + 1) & (size - 1) }
+        d.table[at] = i.to_u32() + 1
+    }
+}
+
+/// Append the entry number of each value to `indices`, adding new entries. Returns false, with some
+/// values left out, once the entries take more than `limit` bytes.
+priv fn intern_values(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u64, mut indices: Vec<u32>) -> bool {
+    match v.phys_type {
+        .Int32 => intern_numbers(mut d, from, to, 4, limit, mut indices) { i => v.i32s[i].to_u32().to_u64() },
+        .Float => intern_numbers(mut d, from, to, 4, limit, mut indices) { i => v.f32s[i].to_bits().to_u64() },
+        .Int64 => intern_numbers(mut d, from, to, 8, limit, mut indices) { i => v.i64s[i].to_u64() },
+        .Double => intern_numbers(mut d, from, to, 8, limit, mut indices) { i => v.f64s[i].to_bits() },
+        .Boolean => false,
+        .ByteArray | .FixedLenByteArray | .Int96 => intern_bytes(mut d, v, from, to, limit, mut indices),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn intern_numbers(
+    mut d: Dictionary,
+    from: u64,
+    to: u64,
+    width: u64,
+    limit: u64,
+    mut indices: Vec<u32>,
+    key_at: u64 -> u64,
+) -> bool {
+    indices.reserve(to - from)
+    for i in from..to {
+        let key: u64 = key_at(i)
+        let mask: u64 = d.table.len() - 1
+        let at: u64 = mix_key(key) & mask
+        let found: u32 = 0
+        loop {
+            found = d.table[at]
+            if found == 0 || d.keys[found.to_u64() - 1] == key { break }
+            at = (at + 1) & mask
+        }
+        if found == 0 {
+            if d.size + width > limit { return false }
+            d.keys.push(key)
+            d.size += width
+            found = d.keys.len().to_u32()
+            d.table[at] = found
+            if d.keys.len() * 2 > mask { grow_table(mut d) }
+        }
+        indices.push(found - 1)
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn intern_bytes(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u64, mut indices: Vec<u32>) -> bool {
+    let prefix: u64 = if v.phys_type == .ByteArray { 4 } else { 0 }
+    indices.reserve(to - from)
+    for i in from..to {
+        let x: [u8] = v.bytes_at(i)
+        let key: u64 = std.hash.xxh64(x, 0)
+        let mask: u64 = d.table.len() - 1
+        let at: u64 = mix_key(key) & mask
+        let found: u32 = 0
+        loop {
+            found = d.table[at]
+            if found == 0 { break }
+            let entry: u64 = found.to_u64() - 1
+            if d.keys[entry] == key && std.bytes.eq(d.values.bytes_at(entry), x) { break }
+            at = (at + 1) & mask
+        }
+        if found == 0 {
+            if d.size + x.len() + prefix > limit { return false }
+            d.keys.push(key)
+            d.size += x.len() + prefix
+            append_values(v, i, i + 1, mut d.values)
+            found = d.keys.len().to_u32()
+            d.table[at] = found
+            if d.keys.len() * 2 > mask { grow_table(mut d) }
+        }
+        indices.push(found - 1)
+    }
+    true
+}
+
+/// Append the entries as PLAIN values.
+priv fn write_dictionary(d: Dictionary, mut out: Vec<u8>) {
+    match d.values.phys_type {
+        .Int32 | .Float => for key in d.keys { out.push_u32_le(key.to_u32()) },
+        .Int64 | .Double => for key in d.keys { out.push_u64_le(key) },
+        _ => encode_plain(d.values, 0, d.keys.len(), mut out),
+    }
+}

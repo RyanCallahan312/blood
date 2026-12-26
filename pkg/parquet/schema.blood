@@ -1,0 +1,75 @@
+/// Building a schema for a new file, as a depth-first list of elements.
+namespace parquet
+
+/// A group with `children` fields, which follow it in the list. The first element of a schema is a
+/// required group, the root.
+pub fn SchemaElement.group(name: str, repetition: RepetitionType, children: u64) -> SchemaElement {
+    SchemaElement {
+        phys_type: .None, type_length: .None, repetition: .Some(repetition), name: name.clone(),
+        num_children: .Some(children.to_i32()), converted_type: .None, scale: .None, precision: .None, field_id: .None,
+        is_unsigned: false, is_non_lex_bytes: false,
+    }
+}
+
+pub fn SchemaElement.column(name: str, repetition: RepetitionType, phys_type: PhysicalType) -> SchemaElement {
+    SchemaElement { phys_type: .Some(phys_type), num_children: .None, ..SchemaElement.group(name, repetition, 0) }
+}
+
+/// Set the byte length of a `FIXED_LEN_BYTE_ARRAY` column.
+pub fn SchemaElement.with_length(move e: SchemaElement, length: i32) -> SchemaElement {
+    e.type_length = .Some(length)
+    e
+}
+
+pub fn SchemaElement.with_field_id(move e: SchemaElement, id: i32) -> SchemaElement {
+    e.field_id = .Some(id)
+    e
+}
+
+/// Annotate an element, adding the older `ConvertedType` when there is an equivalent.
+pub fn SchemaElement.with_logical(move e: SchemaElement, logical: LogicalType) -> SchemaElement {
+    e.converted_type = logical.to_converted()
+    if logical is .Decimal { precision, scale } {
+        e.precision = .Some(precision)
+        e.scale = .Some(scale)
+    }
+    e.is_unsigned = logical is .Integer { signed: false, .. }
+    e.is_non_lex_bytes = logical is .Decimal { .. } | .Uuid | .Float16 | .Geometry(_) | .Geography { .. } | .Unrecognized
+    e.logical_type = if logical is .Interval | .Unrecognized { .None } else { .Some(logical.clone()) }
+    e
+}
+
+/// A struct field named `name`, holding `fields` as returned by these functions or as single columns.
+pub fn schema_struct(name: str, nullable: bool, move fields: Vec<Vec<SchemaElement>>) -> Vec<SchemaElement> {
+    let out: Vec<SchemaElement> = [SchemaElement.group(name, if nullable { .Optional } else { .Required }, fields.len())]
+    for f in move fields { out.append_move(move f) }
+    out
+}
+
+/// A list field in the standard three-level layout. `element` is the item's field, which gets the
+/// name `element` that the format asks for.
+pub fn schema_list(name: str, nullable: bool, move element: Vec<SchemaElement>) -> Vec<SchemaElement> {
+    let out: Vec<SchemaElement> = [
+        SchemaElement.group(name, if nullable { .Optional } else { .Required }, 1).with_logical(.List),
+        SchemaElement.group("list", .Repeated, 1),
+    ]
+    if element.len() > 0 { element[0].name = "element" }
+    out.append_move(move element)
+    out
+}
+
+/// A map field in the standard layout. Keys have to be required.
+pub fn schema_map(name: str, nullable: bool, move key: Vec<SchemaElement>, move value: Vec<SchemaElement>) -> Vec<SchemaElement> {
+    let out: Vec<SchemaElement> = [
+        SchemaElement.group(name, if nullable { .Optional } else { .Required }, 1).with_logical(.Map),
+        SchemaElement.group("key_value", .Repeated, 2),
+    ]
+    if key.len() > 0 {
+        key[0].name = "key"
+        key[0].repetition = .Some(.Required)
+    }
+    if value.len() > 0 { value[0].name = "value" }
+    out.append_move(move key)
+    out.append_move(move value)
+    out
+}

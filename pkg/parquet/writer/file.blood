@@ -1,0 +1,273 @@
+/// Writing a file one row group at a time.
+namespace parquet
+
+/// Writes a Parquet file. It keeps finished bytes until `take_output` hands them over, so a caller
+/// that drains it after each row group holds only one group in memory.
+///
+/// A row group that fails to write leaves nothing behind, and the writer can go on without its rows.
+pub struct FileWriter {
+    priv options: WriteOptions,
+    priv meta: FileMetaData,
+    priv out: Vec<u8>,
+    /// Bytes already taken by the caller.
+    priv flushed: u64 = 0,
+    /// Indexes of every chunk so far, in file order.
+    priv column_indexes: Vec<Option<ColumnIndex>> = [],
+    priv offset_indexes: Vec<OffsetIndex> = [],
+    /// Rows waiting for `write_batch` to fill a row group.
+    priv buffered: Vec<Column> = [],
+    priv scratch: CompressScratch,
+}
+
+/// Start a file. `schema` lists elements depth first, beginning with the root group.
+pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOptions) -> FileWriter fails { Error } {
+    let leaves = build_leaves(schema, [])?
+    let orders: Vec<ColumnOrder> = []
+    for leaf in mut leaves {
+        if schema[leaf.schema_index].annotation().is_some() && leaf.logical_type is .None {
+            fail .InvalidSchema { msg: "${leaf.dotted_path()} has an annotation its type can't carry" }
+        }
+        if leaf.phys_type == .FixedLenByteArray && leaf.type_length <= 0 {
+            fail .InvalidSchema { msg: "${leaf.dotted_path()} needs a type_length" }
+        }
+        leaf.order = match SortOrder.of(leaf.phys_type, leaf.logical_type) {
+            .Int96 => .Int96Timestamp,
+            .Float => if options.float_total_order { .Ieee754Total } else { .TypeDefined },
+            _ => .TypeDefined,
+        }
+        leaf.has_type_defined_order = leaf.order == .TypeDefined
+        orders.push(leaf.order)
+    }
+    for entry in options.columns {
+        if leaves.find_index({ l => l.dotted_path() == entry.0 }) is .None { fail .ColumnNotFound { name: entry.0.clone() } }
+    }
+    for leaf in leaves {
+        let wanted = options.for_column(leaf.dotted_path())
+        if wanted.encoding is .Some(e) && e != .RleDictionary && e != .PlainDictionary && !e.supports(leaf.phys_type) {
+            fail .InvalidArgument { msg: "${leaf.dotted_path()} can't use the encoding ${e}" }
+        }
+    }
+    for s in options.sorting_columns {
+        if s.column_index < 0 || s.column_index.to_u64() >= leaves.len() {
+            fail .InvalidArgument { msg: "a sorting column is outside the schema" }
+        }
+    }
+    let meta = FileMetaData {
+        version: 2,
+        schema: move schema,
+        leaves: move leaves,
+        num_rows: 0,
+        row_groups: [],
+        key_value_metadata: options.key_value_metadata.clone(),
+        created_by: .Some(options.created_by.clone()),
+        column_orders: move orders,
+    }
+    FileWriter { options: move options, meta: move meta, out: std.bytes.of_str("PAR1"), scratch: new_compress_scratch() }
+}
+
+/// Leaf columns of the schema, in the order `write_row_group` takes them.
+pub fn FileWriter.leaves(w: FileWriter) -> [LeafColumn] from { w } {
+    w.meta.leaves.view_of()
+}
+
+/// Fail unless a column's levels, values and rows agree with each other and with the schema.
+priv fn check_column(c: Column, leaf: LeafColumn) fails { Error } {
+    let path: str = leaf.dotted_path()
+    let expected = Values.new(leaf.phys_type, leaf.type_length)
+    if c.values.phys_type != leaf.phys_type || c.values.width != expected.width {
+        fail .InvalidArgument { msg: "${path} has values of another type" }
+    }
+    if c.max_def != leaf.max_def || c.max_rep != leaf.max_rep {
+        fail .InvalidArgument { msg: "${path} has levels for another schema" }
+    }
+    if leaf.max_rep > 0 && (c.rep_levels.len() != c.def_levels.len() || (c.num_slots() > 0 && c.rep_levels[0] != 0)) {
+        fail .InvalidArgument { msg: "${path} has mismatched repetition levels" }
+    }
+    let present: u64 = c.values.len()
+    if leaf.max_def > 0 {
+        present = 0
+        for level in c.def_levels {
+            if level.to_u64() > leaf.max_def { fail .InvalidArgument { msg: "${path} has a definition level above its maximum" } }
+            if level.to_u64() == leaf.max_def { present += 1 }
+        }
+    }
+    let rows: u64 = c.num_slots()
+    if leaf.max_rep > 0 {
+        rows = 0
+        for level in c.rep_levels {
+            if level.to_u64() > leaf.max_rep { fail .InvalidArgument { msg: "${path} has a repetition level above its maximum" } }
+            if level == 0 { rows += 1 }
+        }
+    }
+    if present != c.values.len() { fail .InvalidArgument { msg: "${path} has ${c.values.len()} values for ${present} slots" } }
+    if rows != c.num_rows { fail .InvalidArgument { msg: "${path} has ${rows} rows but num_rows is ${c.num_rows}" } }
+    if c.values.phys_type == .ByteArray {
+        for i in 0..present {
+            if c.values.offsets[i + 1] < c.values.offsets[i] || c.values.offsets[i + 1] > c.values.bytes.len() {
+                fail .InvalidArgument { msg: "${path} has byte offsets out of order" }
+            }
+        }
+    } else if c.values.bytes.len() != c.values.fixed_count * c.values.width {
+        fail .InvalidArgument { msg: "${path} has a partial fixed-length value" }
+    }
+}
+
+priv fn FileWriter.check_batch(w: FileWriter, columns: [Column]) fails { Error } {
+    if columns.len() != w.meta.leaves.len() {
+        fail .InvalidArgument { msg: "expected ${w.meta.leaves.len()} columns but got ${columns.len()}" }
+    }
+    for i in 0..columns.len() {
+        check_column(columns[i], w.meta.leaves[i])?
+        if columns[i].num_rows != columns[0].num_rows { fail .InvalidArgument { msg: "columns have different row counts" } }
+    }
+}
+
+/// Write one row group with exactly these rows, one column for each leaf.
+pub fn FileWriter.write_row_group(mut w: FileWriter, columns: [Column]) fails { Error } {
+    w.check_batch(columns)?
+    w.flush()?
+    w.append_row_group(columns)?
+}
+
+/// Add rows, writing a row group whenever `max_row_group_rows` have collected.
+pub fn FileWriter.write_batch(mut w: FileWriter, columns: [Column]) fails { Error } {
+    w.check_batch(columns)?
+    if columns.is_empty() { return }
+    let limit: u64 = std.num.max(1, w.options.max_row_group_rows)
+    let total: u64 = columns[0].num_rows
+    let at: u64 = 0
+    while at < total {
+        if w.buffered.is_empty() {
+            for leaf in w.meta.leaves { w.buffered.push(Column.for_leaf(leaf)) }
+        }
+        let take: u64 = std.num.min(limit - w.buffered[0].num_rows, total - at)
+        for i in 0..columns.len() {
+            append_rows(columns[i], 0, [RowRange { start: at, end: at + take }], mut w.buffered[i])
+        }
+        at += take
+        if w.buffered[0].num_rows == limit { w.flush()? }
+    }
+}
+
+/// Add rows given as nested arrays, one for each top-level field in schema order. Their `node` numbers
+/// are ignored.
+pub fn FileWriter.write_table(mut w: FileWriter, columns: Vec<Array>, num_rows: u64) fails { Error } {
+    let tree = SchemaTree.from_metadata(w.meta)?
+    let leaves = shred(w.meta, tree, columns, num_rows)?
+    w.write_batch(leaves)?
+}
+
+/// Write the rows `write_batch` still holds as a row group.
+pub fn FileWriter.flush(mut w: FileWriter) fails { Error } {
+    if w.buffered.is_empty() { return }
+    let rows = std.mem.take(mut w.buffered)
+    if rows[0].num_rows > 0 { w.append_row_group(rows)? }
+}
+
+priv fn FileWriter.append_row_group(mut w: FileWriter, columns: [Column]) fails { Error } {
+    let bytes: u64 = w.out.len()
+    let chunks: u64 = w.offset_indexes.len()
+    w.append_chunks(columns) catch {
+        e => {
+            w.out.truncate(bytes)
+            w.column_indexes.truncate(chunks)
+            w.offset_indexes.truncate(chunks)
+            fail e
+        },
+    }
+}
+
+/// Write a row group, leaving `append_row_group` to undo it on failure.
+priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { Error } {
+    let ordinal: u64 = w.meta.row_groups.len()
+    if ordinal > 32767 { fail .InvalidArgument { msg: "a file holds at most 32768 row groups" } }
+    let rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
+    let group_start: u64 = w.position()
+    let chunks: Vec<ColumnChunk> = []
+    let blooms: Vec<Option<BloomFilter>> = []
+    let total_bytes: i64 = 0
+    let total_packed: i64 = 0
+    for i in 0..columns.len() {
+        let leaf = w.meta.leaves[i]
+        let base: i64 = w.position().to_i64()
+        let chunk = write_chunk(columns[i], leaf, w.options, mut w.scratch)?
+        let m = move chunk.meta
+        m.data_page_offset += base
+        if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
+        for loc in mut chunk.offset_index.page_locations { loc.offset += base }
+        total_bytes += m.total_uncompressed_size
+        total_packed += m.total_compressed_size
+        w.out.push_bytes(chunk.bytes)
+        w.column_indexes.push(move chunk.column_index)
+        w.offset_indexes.push(move chunk.offset_index)
+        blooms.push(match w.options.for_column(leaf.dotted_path()).bloom_filter_fpp {
+            .Some(fpp) if leaf.phys_type != .Boolean => .Some(build_bloom(columns[i].values, fpp)),
+            _ => .None,
+        })
+        // file_offset is deprecated, and the format asks writers to store 0.
+        chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move m) })
+    }
+    for i in 0..chunks.len() {
+        let .Some(f) = blooms[i] else { continue }
+        let at: u64 = w.position()
+        f.write_into(mut w.out)
+        let taken = std.mem.take(mut chunks[i].meta_data)
+        if move taken is .Some(m) {
+            m.bloom_filter_offset = .Some(at.to_i64())
+            m.bloom_filter_length = .Some((w.position() - at).to_i32())
+            chunks[i].meta_data = .Some(move m)
+        }
+    }
+    w.meta.num_rows += rows.to_i64()
+    w.meta.row_groups.push(RowGroup {
+        columns: move chunks,
+        total_byte_size: total_bytes,
+        num_rows: rows.to_i64(),
+        file_offset: .Some(group_start.to_i64()),
+        total_compressed_size: .Some(total_packed),
+        sorting_columns: w.options.sorting_columns.clone(),
+        ordinal: .Some(ordinal.to_i16()),
+    })
+}
+
+/// File offset of the next byte.
+priv fn FileWriter.position(w: FileWriter) -> u64 {
+    w.flushed + w.out.len()
+}
+
+/// Take the bytes finished so far. They follow the ones taken before.
+pub fn FileWriter.take_output(mut w: FileWriter) -> Vec<u8> {
+    w.flushed += w.out.len()
+    std.mem.take(mut w.out)
+}
+
+/// Write remaining rows, the page indexes and the footer. Returns the bytes not taken yet, and the
+/// file's metadata.
+pub fn FileWriter.finish(move w: FileWriter) -> (Vec<u8>, FileMetaData) fails { Error } {
+    w.flush()?
+    if w.options.page_index {
+        let columns: u64 = w.meta.leaves.len()
+        for i in 0..w.column_indexes.len() {
+            let .Some(ix) = w.column_indexes[i] else { continue }
+            let at: u64 = w.position()
+            ix.write_into(mut w.out)
+            let length: i32 = (w.position() - at).to_i32()
+            w.meta.row_groups[i / columns].columns[i % columns].column_index_offset = .Some(at.to_i64())
+            w.meta.row_groups[i / columns].columns[i % columns].column_index_length = .Some(length)
+        }
+        for i in 0..w.offset_indexes.len() {
+            let at: u64 = w.position()
+            w.offset_indexes[i].write_into(mut w.out)
+            let length: i32 = (w.position() - at).to_i32()
+            w.meta.row_groups[i / columns].columns[i % columns].offset_index_offset = .Some(at.to_i64())
+            w.meta.row_groups[i / columns].columns[i % columns].offset_index_length = .Some(length)
+        }
+    }
+    let at: u64 = w.out.len()
+    w.meta.write_into(mut w.out)
+    let length: u64 = w.out.len() - at
+    if length > 2147483647 { fail .InvalidArgument { msg: "the footer would exceed 2 GiB" } }
+    w.out.push_u32_le(length.to_u32())
+    w.out.push_bytes(b"PAR1")
+    (move w.out, move w.meta)
+}

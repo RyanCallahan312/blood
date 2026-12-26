@@ -1,0 +1,37 @@
+namespace parquet
+
+test "ALP round-trips decimals, NaN payloads, zeros and infinities bit for bit" {
+    let d = Values.new(.Double, 0)
+    let f = Values.new(.Float, 0)
+    for i in 0..3000u64 {
+        d.f64s.push((i * 37 % 10007).to_f64() / 100.0)
+        f.f32s.push((i * 37 % 10007).to_f32() / 100.0)
+    }
+    for i in 0..50u64 {
+        d.f64s[i * 41] = std.f64.from_bits(0x7ff8000000000000 + i)
+        f.f32s[i * 41] = std.f32.from_bits(0xffc00000 + i.to_u32())
+    }
+    d.f64s[5] = -0.0
+    d.f64s[6] = std.f64.from_bits(0x7ff0000000000000)
+    d.f64s[7] = std.f64.from_bits(1)
+    d.f64s[8] = 1.7976931348623157e308
+    f.f32s[5] = -0.0
+    f.f32s[6] = std.f32.from_bits(0xff800000)
+    for n in [0u64, 1, 9, 1023, 1024, 1025, 3000] {
+        let bytes: Vec<u8> = []
+        encode_alp(d, 0, n, mut bytes)
+        let back = Values.new(.Double, 0)
+        decode_alp(bytes, n, mut back)?
+        assert back.len() == n
+        for i in 0..n { assert back.f64s[i].to_bits() == d.f64s[i].to_bits() }
+        bytes.clear()
+        encode_alp(f, 0, n, mut bytes)
+        let back32 = Values.new(.Float, 0)
+        decode_alp(bytes, n, mut back32)?
+        for i in 0..n { assert back32.f32s[i].to_bits() == f.f32s[i].to_bits() }
+    }
+    // Two decimals of a small range take about 14 bits each instead of 64.
+    let packed: Vec<u8> = []
+    encode_alp(d, 2050, 3000, mut packed)
+    assert packed.len() < 950 * 2 + 100
+}

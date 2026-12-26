@@ -1,0 +1,219 @@
+/// Thrift output of the footer and page headers.
+namespace parquet
+
+priv fn repetition_code(r: RepetitionType) -> i32 {
+    match r {
+        .Required => 0,
+        .Optional => 1,
+        .Repeated => 2,
+    }
+}
+
+priv fn write_schema_element(mut out: Vec<u8>, e: SchemaElement) {
+    let id: i16 = 0
+    if e.phys_type is .Some(pt) { thrift_write_i32(mut out, mut id, 1, physical_type_code(pt)) }
+    if e.type_length is .Some(n) { thrift_write_i32(mut out, mut id, 2, n) }
+    if e.repetition is .Some(r) { thrift_write_i32(mut out, mut id, 3, repetition_code(r)) }
+    thrift_write_bytes(mut out, mut id, 4, e.name)
+    if e.num_children is .Some(n) { thrift_write_i32(mut out, mut id, 5, n) }
+    if e.converted_type is .Some(c) { thrift_write_i32(mut out, mut id, 6, c) }
+    if e.scale is .Some(n) { thrift_write_i32(mut out, mut id, 7, n) }
+    if e.precision is .Some(n) { thrift_write_i32(mut out, mut id, 8, n) }
+    if e.field_id is .Some(n) { thrift_write_i32(mut out, mut id, 9, n) }
+    if e.logical_type is .Some(lt) { write_logical_type(mut out, mut id, 10, lt) }
+    thrift_write_stop(mut out)
+}
+
+priv fn write_statistics(mut out: Vec<u8>, mut last_id: i16, id: i16, st: Statistics) {
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    let f: i16 = 0
+    if st.has_legacy_max { thrift_write_bytes(mut out, mut f, 1, st.legacy_max) }
+    if st.has_legacy_min { thrift_write_bytes(mut out, mut f, 2, st.legacy_min) }
+    if st.null_count is .Some(n) { thrift_write_i64(mut out, mut f, 3, n) }
+    if st.distinct_count is .Some(n) { thrift_write_i64(mut out, mut f, 4, n) }
+    if st.has_max_value { thrift_write_bytes(mut out, mut f, 5, st.max_value) }
+    if st.has_min_value { thrift_write_bytes(mut out, mut f, 6, st.min_value) }
+    if st.is_max_value_exact is .Some(b) { thrift_write_bool(mut out, mut f, 7, b) }
+    if st.is_min_value_exact is .Some(b) { thrift_write_bool(mut out, mut f, 8, b) }
+    if st.nan_count is .Some(n) { thrift_write_i64(mut out, mut f, 9, n) }
+    thrift_write_stop(mut out)
+}
+
+/// Append a page header. `statistics` goes into the data page header when given.
+priv fn write_page_header(mut out: Vec<u8>, h: PageHeader, statistics: Option<Statistics>) {
+    let id: i16 = 0
+    thrift_write_i32(mut out, mut id, 1, page_type_code(h.page_type))
+    thrift_write_i32(mut out, mut id, 2, h.uncompressed_page_size)
+    thrift_write_i32(mut out, mut id, 3, h.compressed_page_size)
+    if h.crc is .Some(crc) { thrift_write_i32(mut out, mut id, 4, crc) }
+    let f: i16 = 0
+    if h.data_v1 is .Some(d) {
+        thrift_write_field(mut out, mut id, 5, CT_STRUCT)
+        thrift_write_i32(mut out, mut f, 1, d.num_values)
+        thrift_write_i32(mut out, mut f, 2, encoding_code(d.encoding))
+        thrift_write_i32(mut out, mut f, 3, encoding_code(d.def_level_encoding))
+        thrift_write_i32(mut out, mut f, 4, encoding_code(d.rep_level_encoding))
+        if statistics is .Some(st) { write_statistics(mut out, mut f, 5, st) }
+        thrift_write_stop(mut out)
+    } else if h.dictionary is .Some(d) {
+        thrift_write_field(mut out, mut id, 7, CT_STRUCT)
+        thrift_write_i32(mut out, mut f, 1, d.num_values)
+        thrift_write_i32(mut out, mut f, 2, encoding_code(d.encoding))
+        if d.is_sorted { thrift_write_bool(mut out, mut f, 3, true) }
+        thrift_write_stop(mut out)
+    } else if h.data_v2 is .Some(d) {
+        thrift_write_field(mut out, mut id, 8, CT_STRUCT)
+        thrift_write_i32(mut out, mut f, 1, d.num_values)
+        thrift_write_i32(mut out, mut f, 2, d.num_nulls)
+        thrift_write_i32(mut out, mut f, 3, d.num_rows)
+        thrift_write_i32(mut out, mut f, 4, encoding_code(d.encoding))
+        thrift_write_i32(mut out, mut f, 5, d.def_levels_byte_length)
+        thrift_write_i32(mut out, mut f, 6, d.rep_levels_byte_length)
+        thrift_write_bool(mut out, mut f, 7, d.is_compressed)
+        if statistics is .Some(st) { write_statistics(mut out, mut f, 8, st) }
+        thrift_write_stop(mut out)
+    }
+    thrift_write_stop(mut out)
+}
+
+priv fn write_key_values(mut out: Vec<u8>, mut last_id: i16, id: i16, kv: Vec<KeyValue>) {
+    if kv.is_empty() { return }
+    thrift_write_list(mut out, mut last_id, id, CT_STRUCT, kv.len())
+    for e in kv {
+        let f: i16 = 0
+        thrift_write_bytes(mut out, mut f, 1, e.key)
+        if e.value is .Some(v) { thrift_write_bytes(mut out, mut f, 2, v) }
+        thrift_write_stop(mut out)
+    }
+}
+
+priv fn write_size_statistics(mut out: Vec<u8>, mut last_id: i16, id: i16, st: SizeStatistics) {
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    let f: i16 = 0
+    if st.unencoded_byte_array_data_bytes is .Some(n) { thrift_write_i64(mut out, mut f, 1, n) }
+    if !st.repetition_level_histogram.is_empty() { thrift_write_i64_list(mut out, mut f, 2, st.repetition_level_histogram) }
+    if !st.definition_level_histogram.is_empty() { thrift_write_i64_list(mut out, mut f, 3, st.definition_level_histogram) }
+    thrift_write_stop(mut out)
+}
+
+priv fn write_geospatial_statistics(mut out: Vec<u8>, mut last_id: i16, id: i16, st: GeospatialStatistics) {
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    let f: i16 = 0
+    if st.bbox is .Some(b) {
+        thrift_write_field(mut out, mut f, 1, CT_STRUCT)
+        let k: i16 = 0
+        thrift_write_f64(mut out, mut k, 1, b.xmin)
+        thrift_write_f64(mut out, mut k, 2, b.xmax)
+        thrift_write_f64(mut out, mut k, 3, b.ymin)
+        thrift_write_f64(mut out, mut k, 4, b.ymax)
+        if b.zmin is .Some(x) { thrift_write_f64(mut out, mut k, 5, x) }
+        if b.zmax is .Some(x) { thrift_write_f64(mut out, mut k, 6, x) }
+        if b.mmin is .Some(x) { thrift_write_f64(mut out, mut k, 7, x) }
+        if b.mmax is .Some(x) { thrift_write_f64(mut out, mut k, 8, x) }
+        thrift_write_stop(mut out)
+    }
+    if !st.geospatial_types.is_empty() {
+        thrift_write_list(mut out, mut f, 2, CT_I32, st.geospatial_types.len())
+        for t in st.geospatial_types { thrift_write_uvarint(mut out, zigzag_from_i64(t.to_i64())) }
+    }
+    thrift_write_stop(mut out)
+}
+
+/// Append a serialized `ColumnMetaData` struct, without a field header.
+priv fn write_column_metadata(mut out: Vec<u8>, m: ColumnMetaData) {
+    let id: i16 = 0
+    thrift_write_i32(mut out, mut id, 1, physical_type_code(m.phys_type))
+    thrift_write_list(mut out, mut id, 2, CT_I32, m.encodings.len())
+    for e in m.encodings { thrift_write_uvarint(mut out, zigzag_from_i64(encoding_code(e).to_i64())) }
+    thrift_write_list(mut out, mut id, 3, CT_BINARY, m.path_in_schema.len())
+    for p in m.path_in_schema { thrift_write_raw_bytes(mut out, p) }
+    thrift_write_i32(mut out, mut id, 4, codec_code(m.codec))
+    thrift_write_i64(mut out, mut id, 5, m.num_values)
+    thrift_write_i64(mut out, mut id, 6, m.total_uncompressed_size)
+    thrift_write_i64(mut out, mut id, 7, m.total_compressed_size)
+    write_key_values(mut out, mut id, 8, m.key_value_metadata)
+    thrift_write_i64(mut out, mut id, 9, m.data_page_offset)
+    if m.index_page_offset is .Some(n) { thrift_write_i64(mut out, mut id, 10, n) }
+    if m.dictionary_page_offset is .Some(n) { thrift_write_i64(mut out, mut id, 11, n) }
+    if m.statistics is .Some(st) { write_statistics(mut out, mut id, 12, st) }
+    if !m.encoding_stats.is_empty() {
+        thrift_write_list(mut out, mut id, 13, CT_STRUCT, m.encoding_stats.len())
+        for e in m.encoding_stats {
+            let f: i16 = 0
+            thrift_write_i32(mut out, mut f, 1, page_type_code(e.page_type))
+            thrift_write_i32(mut out, mut f, 2, encoding_code(e.encoding))
+            thrift_write_i32(mut out, mut f, 3, e.count)
+            thrift_write_stop(mut out)
+        }
+    }
+    if m.bloom_filter_offset is .Some(n) { thrift_write_i64(mut out, mut id, 14, n) }
+    if m.bloom_filter_length is .Some(n) { thrift_write_i32(mut out, mut id, 15, n) }
+    if m.size_statistics is .Some(st) { write_size_statistics(mut out, mut id, 16, st) }
+    if m.geospatial_statistics is .Some(st) { write_geospatial_statistics(mut out, mut id, 17, st) }
+    thrift_write_stop(mut out)
+}
+
+priv fn write_column_chunk(mut out: Vec<u8>, c: ColumnChunk) {
+    let id: i16 = 0
+    if c.file_path is .Some(p) { thrift_write_bytes(mut out, mut id, 1, p) }
+    thrift_write_i64(mut out, mut id, 2, c.file_offset)
+    if c.meta_data is .Some(m) {
+        thrift_write_field(mut out, mut id, 3, CT_STRUCT)
+        write_column_metadata(mut out, m)
+    }
+    if c.offset_index_offset is .Some(n) { thrift_write_i64(mut out, mut id, 4, n) }
+    if c.offset_index_length is .Some(n) { thrift_write_i32(mut out, mut id, 5, n) }
+    if c.column_index_offset is .Some(n) { thrift_write_i64(mut out, mut id, 6, n) }
+    if c.column_index_length is .Some(n) { thrift_write_i32(mut out, mut id, 7, n) }
+    if c.crypto_metadata is .Some(cc) { write_column_crypto(mut out, mut id, 8, cc) }
+    if c.encrypted_column_metadata is .Some(b) { thrift_write_bytes(mut out, mut id, 9, b) }
+    thrift_write_stop(mut out)
+}
+
+priv fn write_row_group(mut out: Vec<u8>, rg: RowGroup) {
+    let id: i16 = 0
+    thrift_write_list(mut out, mut id, 1, CT_STRUCT, rg.columns.len())
+    for c in rg.columns { write_column_chunk(mut out, c) }
+    thrift_write_i64(mut out, mut id, 2, rg.total_byte_size)
+    thrift_write_i64(mut out, mut id, 3, rg.num_rows)
+    if !rg.sorting_columns.is_empty() {
+        thrift_write_list(mut out, mut id, 4, CT_STRUCT, rg.sorting_columns.len())
+        for s in rg.sorting_columns {
+            let f: i16 = 0
+            thrift_write_i32(mut out, mut f, 1, s.column_index)
+            thrift_write_bool(mut out, mut f, 2, s.descending)
+            thrift_write_bool(mut out, mut f, 3, s.nulls_first)
+            thrift_write_stop(mut out)
+        }
+    }
+    if rg.file_offset is .Some(n) { thrift_write_i64(mut out, mut id, 5, n) }
+    if rg.total_compressed_size is .Some(n) { thrift_write_i64(mut out, mut id, 6, n) }
+    if rg.ordinal is .Some(n) { thrift_write_i16(mut out, mut id, 7, n) }
+    thrift_write_stop(mut out)
+}
+
+/// Append a serialized `FileMetaData`, the footer without its length and magic.
+pub fn FileMetaData.write_into(m: FileMetaData, mut out: Vec<u8>) {
+    let id: i16 = 0
+    thrift_write_i32(mut out, mut id, 1, m.version)
+    thrift_write_list(mut out, mut id, 2, CT_STRUCT, m.schema.len())
+    for e in m.schema { write_schema_element(mut out, e) }
+    thrift_write_i64(mut out, mut id, 3, m.num_rows)
+    thrift_write_list(mut out, mut id, 4, CT_STRUCT, m.row_groups.len())
+    for rg in m.row_groups { write_row_group(mut out, rg) }
+    write_key_values(mut out, mut id, 5, m.key_value_metadata)
+    if m.created_by is .Some(s) { thrift_write_bytes(mut out, mut id, 6, s) }
+    if !m.column_orders.is_empty() {
+        thrift_write_list(mut out, mut id, 7, CT_STRUCT, m.column_orders.len())
+        for o in m.column_orders {
+            let member: i16 = 0
+            let which: i16 = match o { .TypeDefined | .Undefined => 1, .Ieee754Total => 2, .Int96Timestamp => 3 }
+            thrift_write_empty_struct(mut out, mut member, which)
+            thrift_write_stop(mut out)
+        }
+    }
+    if m.encryption_algorithm is .Some(a) { write_encryption_algorithm(mut out, mut id, 8, a) }
+    if m.footer_signing_key_metadata is .Some(k) { thrift_write_bytes(mut out, mut id, 9, k) }
+    if m.extension is .Some(b) { thrift_write_bytes(mut out, mut id, 32767, b) }
+    thrift_write_stop(mut out)
+}

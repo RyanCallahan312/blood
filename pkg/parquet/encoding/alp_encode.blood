@@ -1,0 +1,139 @@
+/// ALP encoder: picks a decimal scale for each vector and stores what doesn't fit as exceptions.
+namespace parquet
+
+priv const ALP_LOG_VECTOR: u64 = 10
+
+/// An exponent and factor, with the bits they'd cost on a sample.
+@derive(Copy)
+priv struct AlpScale {
+    priv exponent: u64,
+    priv factor: u64,
+    priv cost: u64,
+}
+
+/// Float bits of value `i`, widened to 64.
+@inline(always)
+priv fn alp_bits(v: Values, i: u64) -> u64 {
+    if v.phys_type == .Float { v.f32s[i].to_bits().to_u64() } else { v.f64s[i].to_bits() }
+}
+
+/// Integer that stands for value `i` at a scale, or `.None` when decoding it wouldn't give back the
+/// same bits.
+@inline
+priv fn alp_integer(v: Values, i: u64, exponent: u64, factor: u64) -> Option<i64> {
+    if v.phys_type == .Float {
+        let x: f32 = v.f32s[i]
+        let scaled: f32 = x * std.f32.from_bits(POW10_F32[exponent]) * std.f32.from_bits(NEG_POW10_F32[factor])
+        if !(scaled > -2147483000.0 && scaled < 2147483000.0) { return .None }
+        let whole: i32 = scaled.round_ties_even().to_i32()
+        let back: f32 = whole.to_f32() * std.f32.from_bits(POW10_F32[factor]) * std.f32.from_bits(NEG_POW10_F32[exponent])
+        return if back.to_bits() == x.to_bits() { .Some(whole.to_i64()) } else { .None }
+    }
+    let x: f64 = v.f64s[i]
+    let scaled: f64 = x * std.f64.from_bits(POW10_F64[exponent]) * std.f64.from_bits(NEG_POW10_F64[factor])
+    if !(scaled > -9223372036854774000.0 && scaled < 9223372036854774000.0) { return .None }
+    let whole: i64 = scaled.round_ties_even().to_i64()
+    let back: f64 = whole.to_f64() * std.f64.from_bits(POW10_F64[factor]) * std.f64.from_bits(NEG_POW10_F64[exponent])
+    if back.to_bits() == x.to_bits() { .Some(whole) } else { .None }
+}
+
+/// Bits needed for up to `limit` evenly spaced values of `from..to` at a scale.
+@overflow(wrap)
+priv fn alp_cost(v: Values, from: u64, to: u64, limit: u64, exponent: u64, factor: u64) -> u64 {
+    let step: u64 = std.num.max(1, (to - from) / limit)
+    let low: i64 = std.i64.MAX
+    let high: i64 = std.i64.MIN
+    let count: u64 = 0
+    let exceptions: u64 = 0
+    let i: u64 = from
+    while i < to {
+        if alp_integer(v, i, exponent, factor) is .Some(x) {
+            if x < low { low = x }
+            if x > high { high = x }
+        } else {
+            exceptions += 1
+        }
+        count += 1
+        i += step
+    }
+    let width: u64 = if exceptions == count { 0 } else { bits_needed((high - low).to_u64()) }
+    count * width + exceptions * (if v.phys_type == .Float { 48u64 } else { 80u64 })
+}
+
+/// The five cheapest scales for `from..to`, judged on a sample.
+priv fn alp_candidates(v: Values, from: u64, to: u64) -> Vec<AlpScale> {
+    let best: Vec<AlpScale> = []
+    let top: u64 = if v.phys_type == .Float { 10 } else { 18 }
+    for exponent in 0..=top {
+        for factor in 0..=exponent {
+            let cost: u64 = alp_cost(v, from, to, 128, exponent, factor)
+            best.insert_top_k(AlpScale { exponent, factor, cost }, 5) { a, b => a.cost < b.cost }
+        }
+    }
+    best
+}
+
+/// Append values `from..to` of a FLOAT or DOUBLE column.
+@overflow(wrap)
+priv fn encode_alp(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    let is_f32: bool = v.phys_type == .Float
+    let count: u64 = to - from
+    let size: u64 = 1u64 << ALP_LOG_VECTOR
+    let vectors: u64 = (count + size - 1) / size
+    out.push_bytes([0u8, 0])
+    out.push_byte(ALP_LOG_VECTOR.to_u8())
+    out.push_u32_le(count.to_u32())
+    let table: u64 = out.len()
+    for _ in 0..vectors { out.push_u32_le(0) }
+    if count == 0 { return }
+    let candidates = alp_candidates(v, from, to)
+    let ints: Vec<i64> = []
+    let exceptions: Vec<u16> = []
+    for k in 0..vectors {
+        out.put_u32_le(table + k * 4, (out.len() - table).to_u32())
+        let start: u64 = from + k * size
+        let end: u64 = std.num.min(start + size, to)
+        let scale: AlpScale = candidates[0]
+        let lowest: u64 = std.u64.MAX
+        for c in candidates {
+            let cost: u64 = alp_cost(v, start, end, 64, c.exponent, c.factor)
+            if cost < lowest {
+                lowest = cost
+                scale = c
+            }
+        }
+        ints.clear()
+        exceptions.clear()
+        let filler: Option<i64> = .None
+        for i in start..end {
+            if alp_integer(v, i, scale.exponent, scale.factor) is .Some(x) {
+                if filler is .None { filler = .Some(x) }
+                ints.push(x)
+            } else {
+                exceptions.push((i - start).to_u16())
+                ints.push(0)
+            }
+        }
+        for e in exceptions { ints[e.to_u64()] = filler ?? 0 }
+        let low: i64 = std.i64.MAX
+        let high: i64 = std.i64.MIN
+        for x in ints {
+            if x < low { low = x }
+            if x > high { high = x }
+        }
+        let width: u64 = bits_needed((high - low).to_u64())
+        out.push_byte(scale.exponent.to_u8())
+        out.push_byte(scale.factor.to_u8())
+        out.push_u16_le(exceptions.len().to_u16())
+        if is_f32 { out.push_u32_le(low.to_u32()) } else { out.push_u64_le(low.to_u64()) }
+        out.push_byte(width.to_u8())
+        let w = BitWriter {}
+        for x in ints { put_bits(mut w, (x - low).to_u64(), width, mut out) }
+        flush_bits(mut w, mut out)
+        for e in exceptions { out.push_u16_le(e) }
+        for e in exceptions {
+            let bits: u64 = alp_bits(v, start + e.to_u64())
+            if is_f32 { out.push_u32_le(bits.to_u32()) } else { out.push_u64_le(bits) }
+        }
+    }
+}

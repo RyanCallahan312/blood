@@ -122,3 +122,27 @@ priv fn write_dictionary(d: Dictionary, mut out: Vec<u8>) {
         _ => encode_plain(d.values, 0, d.keys.len(), mut out),
     }
 }
+
+/// Bytes of entry `i`, laid out as `SortOrder.compare` expects.
+priv fn dictionary_entry(d: Dictionary, i: u64, mut out: Vec<u8>) {
+    out.clear()
+    match d.values.phys_type {
+        .Int32 | .Float => out.push_u32_le((d.keys[i] & 4294967295).to_u32()),
+        .Int64 | .Double => out.push_u64_le(d.keys[i]),
+        .Boolean => {},
+        .ByteArray | .FixedLenByteArray | .Int96 => out.push_bytes(d.values.bytes_at(i)),
+    }
+}
+
+/// Whether the entries happen to be in ascending order, which readers may use to search them.
+priv fn is_sorted_dictionary(d: Dictionary, order: SortOrder) -> bool {
+    if order == .Undefined { return false }
+    let before: Vec<u8> = []
+    let entry: Vec<u8> = []
+    for i in 0..d.keys.len() {
+        dictionary_entry(d, i, mut entry)
+        if i > 0 && order.compare(before, entry) != .Less { return false }
+        std.mem.swap(mut before, mut entry)
+    }
+    true
+}

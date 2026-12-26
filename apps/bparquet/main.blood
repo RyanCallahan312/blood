@@ -29,13 +29,14 @@ priv fn dump_rows(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } 
     }
 }
 
-/// Encoding, codec and page version for `--copy`, as `ENCODING,CODEC,VERSION`.
+/// Encoding, codec and page version for `--copy`, as `ENCODING,CODEC,VERSION`. Version
+/// `1-bit-packed` writes V1 pages with the deprecated level encoding.
 priv fn copy_options(text: str) -> Option<(Option<parquet.Encoding>, parquet.WriteOptions)> {
     let parts = text.split(",")
     if parts.len() != 3 { return .None }
     let encoding: Option<parquet.Encoding> = .None
     if parts[0] != "auto" {
-        for e in [parquet.Encoding.Plain, .Rle, .DeltaBinaryPacked, .DeltaLengthByteArray, .DeltaByteArray, .ByteStreamSplit, .Alp, .RleDictionary] {
+        for e in [parquet.Encoding.Plain, .Rle, .DeltaBinaryPacked, .DeltaLengthByteArray, .DeltaByteArray, .ByteStreamSplit, .Alp, .RleDictionary, .PlainDictionary] {
             if "${e}" == "Encoding.${parts[0]}" { encoding = .Some(e) }
         }
         if encoding is .None { return .None }
@@ -48,6 +49,7 @@ priv fn copy_options(text: str) -> Option<(Option<parquet.Encoding>, parquet.Wri
     let options = parquet.WriteOptions {
         page_version: if parts[2] == "2" { .V2 } else { .V1 },
         page_statistics: true,
+        bit_packed_levels: parts[2] == "1-bit-packed",
         max_page_rows: 1000,
         column: parquet.ColumnOptions { codec: chosen, bloom_filter_fpp: .Some(0.01) },
     }

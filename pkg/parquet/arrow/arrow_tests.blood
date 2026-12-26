@@ -165,3 +165,28 @@ test "logical types without an Arrow type keep their meaning through field metad
     let s = arrow_schema(meta, parquet.SchemaTree.from_metadata(meta)?, ConvertOptions {})?
     assert parquet_schema(s)? == schema
 }
+
+test "96-bit timestamps have the documented values" {
+    provide { std.sys.SystemFs } {
+        let file = fixture("flba12_timestamp.parquet")?
+        let meta = parquet.read_metadata(file, parquet.Limits.default())?
+        let seconds: Vec<i64> = [0, 1, -1, 9223372036, 253402300799, -62135596800]
+        for (name, scale) in [("timestamp_millis", 1000i64), ("timestamp_micros", 1000000)] {
+            let b = read_batch(file, meta, 0, [name.clone()], parquet.ReadOptions {}, ConvertOptions {})?
+            let .Primitive(p) = b.column(0) else { fail parquet.Error.InvalidLevels }
+            assert [p.i64_at(i) for i in 0..6u64] == [s * scale for s in seconds]
+        }
+        // Nanoseconds don't fit in 64 bits for the last two rows, so check the raw 96 bits.
+        let raw = parquet.read_column(file, meta, 0, 2, parquet.ReadOptions {})?.values
+        for i in 0..6u64 {
+            let b = raw.bytes_at(i)
+            // Divide the high 64 bits, then what's left with the low 32.
+            let high: i64 = std.bytes.load_i64_le(b, 4)
+            let whole: i64 = std.i64.div_floor(high, 1000000000)
+            let rest: i64 = (high - whole * 1000000000) * 4294967296 + std.bytes.load_u32_le(b, 0).to_i64()
+            assert rest % 1000000000 == 0 && whole * 4294967296 + rest / 1000000000 == seconds[i]
+        }
+        let refused = try read_batch(file, meta, 0, ["timestamp_nanos"], parquet.ReadOptions {}, ConvertOptions {})
+        assert refused is .Err(.InvalidArgument(_))
+    }
+}

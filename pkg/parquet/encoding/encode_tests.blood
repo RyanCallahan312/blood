@@ -117,3 +117,13 @@ test "shortened bounds still contain the original" {
     assert shorten_max("a\u{e9}b", 3, true) == .Some(std.bytes.of_str("a\u{ea}"))
     assert shorten_min(b"abc", 3, true) is .None
 }
+
+test "bit-packed levels match the example from the format" {
+    let out: Vec<u8> = []
+    encode_levels_bit_packed([0, 1, 2, 3, 4, 5, 6, 7], 3, mut out)
+    assert out == [0b0000_0101u8, 0b0011_1001, 0b0111_0111]
+    // The last byte is padded with zeros.
+    out.clear()
+    encode_levels_bit_packed([7, 0, 5], 3, mut out)
+    assert out == [0b1110_0010u8, 0b1000_0000]
+}

@@ -6,7 +6,8 @@ priv const TESTDATA: str = "pkg/parquet/testdata/"
 /// File name and CRC-32 of its columns' text. PyArrow 27.0.0 gives the same values, except that it
 /// refuses the `file_reference`, `finite_vector`, `flba12_timestamp`, `incorrect_map_schema` and
 /// `null_list` files, skips the rows of `empty_data_pages`, and clamps the last timestamp of
-/// `int96_from_spark`. Those follow parquet-testing's notes or DuckDB 2.0.1 instead.
+/// `int96_from_spark`. DuckDB 2.0.1 gives the values of the `file_reference`, `finite_vector`,
+/// `incorrect_map_schema` and `null_list` files, and the others follow parquet-testing's notes.
 priv const DIGESTS: [(str, u32); 80] = [
     ("alltypes_dictionary.parquet", 1984898833),
     ("alltypes_plain.parquet", 2625298642),

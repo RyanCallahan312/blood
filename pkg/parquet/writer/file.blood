@@ -24,6 +24,7 @@ pub struct FileWriter {
 /// Start a file. `schema` lists elements depth first, beginning with the root group.
 pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOptions) -> FileWriter fails { Error } {
     let leaves = build_leaves(schema, [])?
+    check_special_groups(schema)?
     let orders: Vec<ColumnOrder> = []
     for leaf in mut leaves {
         if schema[leaf.schema_index].annotation().is_some() && leaf.logical_type is .None {
@@ -58,7 +59,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
         }
     }
     let meta = FileMetaData {
-        version: 2,
+        version: options.file_version,
         schema: move schema,
         leaves: move leaves,
         num_rows: 0,
@@ -66,6 +67,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
         key_value_metadata: options.key_value_metadata.clone(),
         created_by: .Some(options.created_by.clone()),
         column_orders: move orders,
+        extension: options.footer_extension.clone(),
     }
     let encryptor: Option<FileEncryptor> = .None
     let seed = Key { bytes: [] }
@@ -132,8 +134,10 @@ priv fn FileWriter.check_batch(w: FileWriter, columns: [Column]) fails { Error }
     if columns.len() != w.meta.leaves.len() {
         fail .InvalidArgument { msg: "expected ${w.meta.leaves.len()} columns but got ${columns.len()}" }
     }
+    let lengths = vector_lengths(w.meta.schema, w.meta.leaves)
     for i in 0..columns.len() {
         check_column(columns[i], w.meta.leaves[i])?
+        if lengths[i] > 0 { check_vectors(columns[i], w.meta.leaves[i], lengths[i])? }
         if columns[i].num_rows != columns[0].num_rows { fail .InvalidArgument { msg: "columns have different row counts" } }
     }
 }

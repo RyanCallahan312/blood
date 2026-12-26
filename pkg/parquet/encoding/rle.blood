@@ -247,13 +247,24 @@ priv fn ensure_u32_len(mut out: Vec<u32>, count: u64) {
 /// Hybrid stream `src` (WITHOUT leading length or bit-width prefix) into `out[0..count]`.
 ///
 /// Clears `out` on failure.
-@overflow(wrap)
 priv fn decode_rle_u32(src: [u8], bit_width: u64, count: u64, mut out: Vec<u32>) -> u64 fails { Error } {
+    decode_rle_limited(src, bit_width, count, MAX_PAGE_VALUES, mut out)?
+}
+
+/// `decode_rle_u32` with a caller-chosen value limit.
+@overflow(wrap)
+priv fn decode_rle_limited(
+    src: [u8],
+    bit_width: u64,
+    count: u64,
+    max_values: u64,
+    mut out: Vec<u32>,
+) -> u64 fails { Error } {
     errdefer out.clear()
     if bit_width > 32 {
         fail .InvalidBitWidth { width: bit_width }
     }
-    if count > MAX_PAGE_VALUES {
+    if count > max_values {
         fail .SizeLimit
     }
     if bit_width > 0 && count > RLE_UNCHECKED_GROW {

@@ -1,0 +1,56 @@
+/// `bparquet [--rows] FILE`: print every leaf column of a Parquet file, one line for each row group,
+/// or with `--rows` every row.
+/// `parquet.Column.push_text` describes the value format.
+namespace bparquet
+
+priv fn dump(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    for rg in 0..meta.row_groups.len() {
+        for col in 0..meta.leaves.len() {
+            let leaf = meta.leaves[col]
+            out.push_str("${rg} ${leaf.dotted_path()} ${leaf.phys_type.label()} ${leaf.max_def} ${leaf.max_rep}")
+            match try parquet.read_column(file, meta, rg, col, parquet.ReadOptions {}) {
+                .Ok(c) => {
+                    out.push_str(" rows=${c.num_rows}")
+                    c.push_text(mut out)
+                },
+                .Err(e) => out.push_str(" error=${e}"),
+            }
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Print whole rows, with lists, maps and structs put back together.
+priv fn dump_rows(file: [u8], mut out: std.bytes.Bytes) fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    for rg in 0..meta.row_groups.len() {
+        parquet.read_table(file, meta, rg, [], parquet.ReadOptions {})?.push_text(mut out)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let rows: bool = args.len() == 2 && args[0] == "--rows"
+    if args.len() != 1 && !rows {
+        std.sys.Stdio.eprintln("usage: bparquet [--rows] FILE")
+        return 2
+    }
+    let path = args[args.len() - 1].clone()
+    let file = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bparquet: can't read ${path}")
+            return 1
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    let failed = if rows { try dump_rows(file, mut out) } else { try dump(file, mut out) }
+    std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    if failed is .Err(e) {
+        std.sys.Stdio.eprintln("bparquet: ${e}")
+        return 1
+    }
+    0
+}

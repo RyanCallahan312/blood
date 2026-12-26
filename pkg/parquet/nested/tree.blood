@@ -1,0 +1,184 @@
+/// Logical shape of a schema: structs, lists and maps instead of raw groups and repetitions.
+namespace parquet
+
+/// What a schema node holds.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    /// A column. `leaf` indexes `FileMetaData.leaves`.
+    Leaf { leaf: u64 },
+    Struct,
+    /// One child: the element.
+    List,
+    /// Two children, the key and the value, or only the key when the file leaves values out.
+    Map,
+}
+
+/// A node of a `SchemaTree`.
+@derive(Eq, Show)
+pub struct Node {
+    pub name: str,
+    pub kind: NodeKind,
+    pub nullable: bool,
+    /// Indexes into `SchemaTree.nodes`.
+    pub children: Vec<u64> = [],
+    /// Annotation, such as `Variant` on a struct or `FiniteVector` on a list.
+    pub logical_type: Option<LogicalType> = .None,
+    pub field_id: Option<i32> = .None,
+    /// Definition level from which the node itself is present.
+    pub def_level: u64 = 0,
+    /// Definition and repetition levels of the closest list or map entry around the node.
+    pub entry_def: u64 = 0,
+    pub entry_rep: u64 = 0,
+    /// For a list or map, the levels of its own entries.
+    pub item_def: u64 = 0,
+    pub item_rep: u64 = 0,
+}
+
+/// A schema's logical fields, as readers present them.
+@derive(Eq, Show)
+pub struct SchemaTree {
+    pub nodes: Vec<Node> = [],
+    /// Top-level fields, as indexes into `nodes`.
+    pub roots: Vec<u64> = [],
+}
+
+/// Levels around the schema element being built.
+@derive(Copy)
+priv struct Around {
+    priv def: u64,
+    priv rep: u64,
+    priv entry_def: u64,
+    priv entry_rep: u64,
+}
+
+priv struct TreeBuilder {
+    priv tree: SchemaTree = SchemaTree {},
+    /// Children of each schema element.
+    priv children: Vec<Vec<u64>> = [],
+    /// Leaf number of each schema element that is a column.
+    priv leaf_of: Vec<u64> = [],
+}
+
+/// Interpret a schema, following the format's rules for older list and map layouts.
+pub fn SchemaTree.from_metadata(meta: FileMetaData) -> SchemaTree fails { Error } {
+    let schema = meta.schema
+    let b = TreeBuilder {}
+    for _ in schema {
+        b.children.push([])
+        b.leaf_of.push(std.u64.MAX)
+    }
+    for i in 0..meta.leaves.len() { b.leaf_of[meta.leaves[i].schema_index] = i }
+    // Elements are stored depth first, so a stack of open groups gives each one's parent.
+    let open: Vec<(u64, u64)> = [(0, schema[0].num_children.unwrap_or(0).to_u64())]
+    for i in 1..schema.len() {
+        while open.len() > 0 && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+        if open.is_empty() { fail .InvalidSchema { msg: "schema has elements outside the root" } }
+        let top: u64 = open.len() - 1
+        open[top].1 -= 1
+        b.children[open[top].0].push(i)
+        if schema[i].phys_type is .None { open.push((i, schema[i].num_children.unwrap_or(0).to_u64())) }
+    }
+    let top_level = b.children[0].clone()
+    for i in top_level {
+        let node: u64 = b.add_field(schema, i, Around { def: 0, rep: 0, entry_def: 0, entry_rep: 0 })
+        b.tree.roots.push(node)
+    }
+    b.tree
+}
+
+/// Add a field in a struct. A repeated field without a list or map around it is a required list of
+/// required elements.
+priv fn TreeBuilder.add_field(mut b: TreeBuilder, schema: Vec<SchemaElement>, i: u64, at: Around) -> u64 {
+    if schema[i].repetition is .Some(.Repeated) {
+        let element: u64 = b.add_element(schema, i, at)
+        return b.push(Node {
+            name: schema[i].name.clone(),
+            kind: .List,
+            nullable: false,
+            children: [element],
+            def_level: at.def,
+            entry_def: at.entry_def,
+            entry_rep: at.entry_rep,
+            item_def: at.def + 1,
+            item_rep: at.rep + 1,
+        })
+    }
+    let optional: bool = schema[i].repetition is .Some(.Optional)
+    b.add_type(schema, i, optional, Around { def: at.def + (if optional { 1u64 } else { 0u64 }), ..at })
+}
+
+/// Add a repeated field as the element of its list, which makes it required.
+priv fn TreeBuilder.add_element(mut b: TreeBuilder, schema: Vec<SchemaElement>, i: u64, at: Around) -> u64 {
+    b.add_type(schema, i, false, entry_of(at))
+}
+
+priv fn entry_of(at: Around) -> Around {
+    Around { def: at.def + 1, rep: at.rep + 1, entry_def: at.def + 1, entry_rep: at.rep + 1 }
+}
+
+priv fn TreeBuilder.push(mut b: TreeBuilder, move node: Node) -> u64 {
+    b.tree.nodes.push(move node)
+    b.tree.nodes.len() - 1
+}
+
+/// Add element `i`, ignoring its repetition. `at.def` already counts it.
+priv fn TreeBuilder.add_type(mut b: TreeBuilder, schema: Vec<SchemaElement>, i: u64, nullable: bool, at: Around) -> u64 {
+    let annotation = schema[i].annotation()
+    let node = Node {
+        name: schema[i].name.clone(),
+        kind: .Struct,
+        nullable,
+        logical_type: annotation.clone(),
+        field_id: schema[i].field_id,
+        def_level: at.def,
+        entry_def: at.entry_def,
+        entry_rep: at.entry_rep,
+    }
+    if schema[i].phys_type is .Some(_) {
+        node.kind = .Leaf { leaf: b.leaf_of[i] }
+        return b.push(move node)
+    }
+    let kids = b.children[i].clone()
+    if kids.len() == 1 && schema[kids[0]].repetition is .Some(.Repeated) {
+        let r: u64 = kids[0]
+        let inner = entry_of(at)
+        if annotation is .Some(.List) | .Some(.FiniteVector(_)) {
+            let element: u64 = if is_list_element(schema, b.children[r], r, schema[i].name) {
+                b.add_element(schema, r, at)
+            } else {
+                b.add_field(schema, b.children[r][0], inner)
+            }
+            node.kind = .List
+            node.children = [element]
+            node.item_def = inner.def
+            node.item_rep = inner.rep
+            return b.push(move node)
+        }
+        let entries = b.children[r].clone()
+        if annotation is .Some(.Map) && (entries.len() == 1 || entries.len() == 2) {
+            for e in entries { node.children.push(b.add_field(schema, e, inner)) }
+            node.kind = .Map
+            node.item_def = inner.def
+            node.item_rep = inner.rep
+            return b.push(move node)
+        }
+    }
+    for k in kids { node.children.push(b.add_field(schema, k, at)) }
+    b.push(move node)
+}
+
+/// Whether the repeated field `r` of a list is itself the element, rather than a wrapper around it.
+priv fn is_list_element(schema: Vec<SchemaElement>, fields: Vec<u64>, r: u64, list_name: str) -> bool {
+    if schema[r].phys_type is .Some(_) || fields.len() != 1 { return true }
+    if schema[fields[0]].repetition is .Some(.Repeated) { return true }
+    schema[r].name == "array" || schema[r].name == "${list_name}_tuple"
+}
+
+/// First column under a node.
+pub fn SchemaTree.first_leaf(t: SchemaTree, node: u64) -> Option<u64> {
+    if t.nodes[node].kind is .Leaf(leaf) { return .Some(leaf) }
+    for c in t.nodes[node].children {
+        if t.first_leaf(c) is .Some(leaf) { return .Some(leaf) }
+    }
+    .None
+}

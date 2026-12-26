@@ -1,0 +1,397 @@
+/// Reading a column chunk page by page into values and levels.
+namespace parquet
+
+/// How to read a column chunk.
+@derive(Eq, Show)
+pub struct ReadOptions {
+    pub limits: Limits = Limits.default(),
+    /// Check the CRC-32 of each page that has one.
+    pub verify_crc: bool = true,
+    /// Rows of the row group to return, or `.None` for all of them.
+    pub rows: Option<Vec<RowRange>> = .None,
+}
+
+/// What `ColumnReader.read_page` did.
+@derive(Copy, Eq, Show)
+pub enum ReadStep {
+    /// It consumed one page. The page adds no rows if it held a dictionary or no selected rows.
+    Page,
+    /// The window lacks file bytes `at..at + len`. Call again with a window that holds them.
+    NeedBytes { at: u64, len: u64 },
+    Done,
+}
+
+/// Buffers reused from page to page.
+priv struct PageScratch {
+    priv zstd: std.compress.zstd.DecompressScratch,
+    priv levels: Vec<u32> = [],
+    priv ints: Vec<i64> = [],
+    priv more_ints: Vec<i64> = [],
+}
+
+/// Reads one column chunk. The caller supplies file bytes, so the chunk never has to be in memory all
+/// at once.
+pub struct ColumnReader {
+    priv leaf: LeafColumn,
+    priv codec: CompressionCodec,
+    priv options: ReadOptions,
+    priv pos: u64,
+    priv end: u64,
+    priv num_rows: u64,
+    priv slots_left: u64,
+    priv rows_done: u64 = 0,
+    priv dictionary: Values,
+    priv has_dictionary: bool = false,
+    priv scratch: PageScratch,
+    priv page: Vec<u8> = [],
+    /// Holds a page while its selected rows are copied out.
+    priv pending: Column,
+}
+
+/// Start reading leaf `column` of a row group. `file_len` bounds the offsets in the footer.
+pub fn ColumnReader.new(
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    file_len: u64,
+    move options: ReadOptions,
+) -> ColumnReader fails { Error } {
+    if row_group >= meta.row_groups.len() { fail .InvalidArgument { msg: "no such row group" } }
+    if column >= meta.leaves.len() { fail .InvalidArgument { msg: "no such column" } }
+    if options.rows is .Some(rows) { check_row_ranges(rows)? }
+    let rg = meta.row_groups[row_group]
+    let leaf = meta.leaves[column]
+    let .Some(cm) = rg.columns[column].meta_data else { fail .MissingKey { column: leaf.dotted_path() } }
+    if cm.phys_type != leaf.phys_type { fail .InvalidSchema { msg: "column chunk type differs from the schema" } }
+    if rg.num_rows < 0 || cm.num_values < 0 { fail .InvalidThrift }
+    let num_rows: u64 = rg.num_rows.to_u64()
+    let num_slots: u64 = cm.num_values.to_u64()
+    if num_rows > options.limits.max_row_group_rows || num_slots > options.limits.max_chunk_values { fail .SizeLimit }
+    if num_slots < num_rows || (leaf.max_rep == 0 && num_slots != num_rows) { fail .InvalidPage }
+    let (start, len) = column_chunk_span(cm, file_len)?
+    let end: u64 = start + len
+    if omits_dictionary_header(meta.created_by) { end = std.num.min(end + 100, file_len) }
+    ColumnReader {
+        leaf: leaf.clone(),
+        codec: cm.codec,
+        options: move options,
+        pos: start,
+        end,
+        num_rows,
+        slots_left: num_slots,
+        dictionary: Values.new(leaf.phys_type, leaf.type_length),
+        scratch: PageScratch { zstd: std.compress.zstd.DecompressScratch.new() },
+        pending: Column.for_leaf(leaf),
+    }
+}
+
+/// Whether the file comes from parquet-mr before 1.2.9, which left the dictionary page header out of
+/// a chunk's compressed size (PARQUET-816). Such a header takes at most 100 bytes.
+priv fn omits_dictionary_header(created_by: Option<str>) -> bool {
+    let .Some(text) = created_by else { return false }
+    if !text.starts_with("parquet-mr") { return false }
+    let b: [u8] = text
+    let numbers: [u64; 3] = [0, 0, 0]
+    let k: u64 = 0
+    let started: bool = false
+    for c in b[10..b.len()] {
+        if c >= '0' && c <= '9' {
+            started = true
+            numbers[k] = std.num.min(numbers[k] * 10 + (c - '0').to_u64(), 100000)
+        } else if started {
+            if c != '.' || k == 2 { break }
+            k += 1
+        }
+    }
+    numbers[0] < 1 || (numbers[0] == 1 && (numbers[1] < 2 || (numbers[1] == 2 && numbers[2] < 9)))
+}
+
+/// Process the next page, appending its rows to `out`. `window` holds the file bytes from offset
+/// `window_start` on. After an error, the contents of `out` are unspecified.
+pub fn ColumnReader.read_page(
+    mut r: ColumnReader,
+    window: [u8],
+    window_start: u64,
+    mut out: Column,
+) -> ReadStep fails { Error } {
+    if r.slots_left == 0 {
+        if r.rows_done != r.num_rows { fail .InvalidPage }
+        return .Done
+    }
+    if r.pos >= r.end { fail .Truncated }
+    let window_end: u64 = window_start + window.len()
+    if r.pos < window_start || r.pos >= window_end {
+        return .NeedBytes { at: r.pos, len: std.num.min(r.end - r.pos, 65536) }
+    }
+    let visible: [u8] = window[0..std.num.min(window_end, r.end) - window_start]
+    let offset: u64 = r.pos - window_start
+    let no_stats: Option<Statistics> = .None
+    let (hdr, body_at) = read_page_header(visible, offset, r.options.limits, false, mut no_stats) catch {
+        Error.Truncated if window_end < r.end => {
+            // The header is cut off, so ask for twice as much.
+            let have: u64 = window_end - r.pos
+            if have > r.options.limits.max_page_bytes { fail .SizeLimit }
+            return .NeedBytes { at: r.pos, len: std.num.min(r.end - r.pos, std.num.max(have * 2, 65536)) }
+        },
+        e => fail e,
+    }
+    let size: u64 = hdr.compressed_page_size.to_u64()
+    if size > visible.len() - body_at {
+        let need: u64 = body_at - offset + size
+        if need > r.end - r.pos { fail .Truncated }
+        return .NeedBytes { at: r.pos, len: need }
+    }
+    let body: [u8] = visible[body_at..body_at + size]
+    r.pos += body_at - offset + size
+    match hdr.page_type {
+        .IndexPage => {},
+        .DictionaryPage => {
+            r.check_crc(hdr, body)?
+            r.load_dictionary(hdr, body)?
+        },
+        .DataPage | .DataPageV2 => r.data_page(hdr, body, mut out)?,
+    }
+    .Page
+}
+
+priv fn ColumnReader.check_crc(r: ColumnReader, hdr: PageHeader, body: [u8]) fails { Error } {
+    if r.options.verify_crc && hdr.crc is .Some(crc) && std.hash.crc32(body) != crc.to_u32() {
+        fail .CrcMismatch
+    }
+}
+
+priv fn ColumnReader.load_dictionary(mut r: ColumnReader, hdr: PageHeader, body: [u8]) fails { Error } {
+    let .Some(dh) = hdr.dictionary else { fail .InvalidDictionary }
+    if r.has_dictionary { fail .InvalidDictionary }
+    if dh.encoding != .Plain && dh.encoding != .PlainDictionary {
+        fail .UnsupportedEncoding { code: encoding_code(dh.encoding) }
+    }
+    let count: u64 = dh.num_values.to_u64()
+    let size: u64 = hdr.uncompressed_page_size.to_u64()
+    let limit: u64 = r.options.limits.max_page_bytes
+    if r.codec == .Uncompressed {
+        if body.len() != size { fail .InvalidDictionary }
+        decode_plain(body, count, limit, mut r.dictionary)?
+    } else {
+        decompress_page(r.codec, body, size, limit, mut r.scratch.zstd, mut r.page)?
+        decode_plain(r.page, count, limit, mut r.dictionary)?
+    }
+    r.has_dictionary = true
+}
+
+/// Slots in a data page, and its rows when the header alone tells.
+priv fn data_page_shape(hdr: PageHeader, max_rep: u64) -> (u64, Option<u64>) fails { Error } {
+    if hdr.page_type == .DataPageV2 {
+        let .Some(h) = hdr.data_v2 else { fail .InvalidPage }
+        return (h.num_values.to_u64(), .Some(h.num_rows.to_u64()))
+    }
+    let .Some(h) = hdr.data_v1 else { fail .InvalidPage }
+    let slots: u64 = h.num_values.to_u64()
+    (slots, if max_rep == 0 { .Some(slots) } else { .None })
+}
+
+priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, body: [u8], mut out: Column) fails { Error } {
+    let (slots, known_rows) = data_page_shape(hdr, r.leaf.max_rep)?
+    if slots > r.slots_left { fail .InvalidPage }
+    r.slots_left -= slots
+    let whole: bool = r.options.rows is .None
+    if !whole && known_rows is .Some(n) {
+        let last: u64 = r.rows_done + n
+        let wanted: bool = match r.options.rows {
+            .Some(rows) => ranges_overlap(rows, r.rows_done, last),
+            .None => true,
+        }
+        if !wanted {
+            r.rows_done = last
+            return
+        }
+    }
+    r.check_crc(hdr, body)?
+    if slots == 0 { return }
+    if whole {
+        let rows: u64 = decode_data_page(
+            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0,
+            r.dictionary, r.has_dictionary, mut r.scratch, mut r.page, mut out,
+        )?
+        out.num_rows += rows
+        r.rows_done += rows
+    } else {
+        r.pending.clear()
+        let rows: u64 = decode_data_page(
+            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0,
+            r.dictionary, r.has_dictionary, mut r.scratch, mut r.page, mut r.pending,
+        )?
+        // A V1 page can start in the middle of a row.
+        let first_row: u64 = if r.leaf.max_rep > 0 && r.pending.rep_levels[0] != 0 { r.rows_done - 1 } else { r.rows_done }
+        if r.options.rows is .Some(rows_wanted) {
+            append_rows(r.pending, first_row, rows_wanted, mut out)
+        }
+        r.rows_done += rows
+    }
+    if r.rows_done > r.num_rows { fail .InvalidPage }
+}
+
+/// Decode a data page's levels and values onto the end of `out`, returning the rows that start in it.
+priv fn decode_data_page(
+    hdr: PageHeader,
+    body: [u8],
+    slots: u64,
+    codec: CompressionCodec,
+    limits: Limits,
+    is_first: bool,
+    dictionary: Values,
+    has_dictionary: bool,
+    mut scratch: PageScratch,
+    mut page: Vec<u8>,
+    mut out: Column,
+) -> u64 fails { Error } {
+    let size: u64 = hdr.uncompressed_page_size.to_u64()
+    let first_level: u64 = out.rep_levels.len()
+    let present: u64 = slots
+    if hdr.data_v1 is .Some(h) && hdr.page_type == .DataPage {
+        let packed: bool = codec != .Uncompressed
+        if packed {
+            decompress_page(codec, body, size, limits.max_page_bytes, mut scratch.zstd, mut page)?
+        } else if body.len() != size {
+            fail .InvalidPage
+        }
+        let raw: [u8] = if packed { page.view_of() } else { body }
+        let pos: u64 = 0
+        if out.max_rep > 0 {
+            let (used, _) = decode_v1_levels(h.rep_level_encoding, raw, out.max_rep, slots, mut scratch.levels, mut out.rep_levels)?
+            pos += used
+        }
+        if out.max_def > 0 {
+            let (used, at_max) = decode_v1_levels(h.def_level_encoding, raw[pos..raw.len()], out.max_def, slots, mut scratch.levels, mut out.def_levels)?
+            pos += used
+            present = at_max
+        }
+        decode_values(h.encoding, raw[pos..raw.len()], present, limits, dictionary, has_dictionary, mut scratch, mut out.values)?
+        return count_rows(out, first_level, slots, is_first)?
+    }
+    let .Some(h) = hdr.data_v2 else { fail .InvalidPage }
+    let rep_len: u64 = h.rep_levels_byte_length.to_u64()
+    let def_len: u64 = h.def_levels_byte_length.to_u64()
+    if rep_len > body.len() || def_len > body.len() - rep_len || rep_len + def_len > size { fail .InvalidPage }
+    if out.max_rep > 0 {
+        let _ = decode_levels_rle(body[0..rep_len], out.max_rep, slots, mut scratch.levels, mut out.rep_levels)?
+    }
+    if out.max_def > 0 {
+        if def_len == 0 && h.num_nulls == 0 {
+            for _ in 0..slots { out.def_levels.push(out.max_def.to_u16()) }
+        } else {
+            present = decode_levels_rle(body[rep_len..rep_len + def_len], out.max_def, slots, mut scratch.levels, mut out.def_levels)?
+        }
+    }
+    if h.num_nulls.to_u64() != slots - present { fail .InvalidLevels }
+    let values: [u8] = body[rep_len + def_len..body.len()]
+    let values_size: u64 = size - rep_len - def_len
+    if h.is_compressed && codec != .Uncompressed {
+        decompress_page(codec, values, values_size, limits.max_page_bytes, mut scratch.zstd, mut page)?
+        decode_values(h.encoding, page, present, limits, dictionary, has_dictionary, mut scratch, mut out.values)?
+    } else {
+        if values.len() != values_size { fail .InvalidPage }
+        decode_values(h.encoding, values, present, limits, dictionary, has_dictionary, mut scratch, mut out.values)?
+    }
+    let rows: u64 = count_rows(out, first_level, slots, is_first)?
+    if rows != h.num_rows.to_u64() { fail .InvalidLevels }
+    rows
+}
+
+/// Rows that start in the last `slots` slots. The first slot of a chunk has to start one.
+priv fn count_rows(c: Column, first_level: u64, slots: u64, is_first: bool) -> u64 fails { Error } {
+    if c.max_rep == 0 { return slots }
+    let added: [u16] = c.rep_levels.view_of()[first_level..c.rep_levels.len()]
+    if is_first && added[0] != 0 { fail .InvalidLevels }
+    let rows: u64 = 0
+    for level in added {
+        if level == 0 { rows += 1 }
+    }
+    rows
+}
+
+/// Decode one V1 level stream, returning the bytes it used and how many levels are at the maximum.
+priv fn decode_v1_levels(
+    encoding: Encoding,
+    src: [u8],
+    max_level: u64,
+    count: u64,
+    mut scratch: Vec<u32>,
+    mut out: Vec<u16>,
+) -> (u64, u64) fails { Error } {
+    match encoding {
+        .Rle => {
+            if src.len() < 4 { fail .Truncated }
+            let n: u64 = std.bytes.load_u32_le(src, 0).to_u64()
+            if n > src.len() - 4 { fail .Truncated }
+            (n + 4, decode_levels_rle(src[4..4 + n], max_level, count, mut scratch, mut out)?)
+        },
+        .BitPacked => {
+            let n: u64 = (count * level_bit_width(max_level) + 7) / 8
+            (n, decode_levels_bit_packed(src, max_level, count, mut scratch, mut out)?)
+        },
+        other => fail .UnsupportedEncoding { code: encoding_code(other) },
+    }
+}
+
+/// Append `count` present values in any encoding.
+priv fn decode_values(
+    encoding: Encoding,
+    src: [u8],
+    count: u64,
+    limits: Limits,
+    dictionary: Values,
+    has_dictionary: bool,
+    mut scratch: PageScratch,
+    mut out: Values,
+) fails { Error } {
+    if count == 0 { return }
+    let max_bytes: u64 = limits.max_column_bytes
+    match encoding {
+        .Plain => decode_plain(src, count, max_bytes, mut out)?,
+        .PlainDictionary | .RleDictionary => {
+            if !has_dictionary { fail .InvalidDictionary }
+            if src.is_empty() { fail .Truncated }
+            let _ = decode_rle_limited(src[1..src.len()], src[0].to_u64(), count, count, mut scratch.levels)?
+            decode_dictionary(dictionary, scratch.levels, max_bytes, mut out)?
+        },
+        .Rle => decode_rle_bools(src, count, mut scratch.levels, mut out)?,
+        .DeltaBinaryPacked => decode_delta_ints(src, count, mut scratch.ints, mut out)?,
+        .DeltaLengthByteArray => decode_delta_length(src, count, max_bytes, mut scratch.ints, mut out)?,
+        .DeltaByteArray => decode_delta_byte_array(src, count, max_bytes, mut scratch.ints, mut scratch.more_ints, mut out)?,
+        .ByteStreamSplit => decode_byte_stream_split(src, count, max_bytes, mut out)?,
+        .Alp => decode_alp(src, count, mut out)?,
+        .BitPacked => fail .UnsupportedEncoding { code: 4 },
+    }
+}
+
+/// Read a footer, with nested schemas allowed, from a file held in memory.
+pub fn read_metadata(file: [u8], limits: Limits) -> FileMetaData fails { Error } {
+    let n: u64 = file.len()
+    if n < 12 { fail .Truncated }
+    if !has_parquet_magic(file, 0) || !has_parquet_magic(file, n - 4) { fail .InvalidMagic }
+    let len: u64 = std.bytes.load_u32_le(file, n - 8).to_u64()
+    if len == 0 || len > n - 12 { fail .InvalidFooterLength }
+    if len > limits.max_footer_bytes { fail .SizeLimit }
+    decode_file_metadata(file[n - 8 - len..n - 8], false)?
+}
+
+/// Read a leaf column of one row group from a file held in memory.
+pub fn read_column(
+    file: [u8],
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+) -> Column fails { Error } {
+    let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
+    let out = Column.for_leaf(meta.leaves[column])
+    loop {
+        match r.read_page(file, 0, mut out)? {
+            .Page => {},
+            .NeedBytes { .. } => fail .Truncated,
+            .Done => break,
+        }
+    }
+    out
+}

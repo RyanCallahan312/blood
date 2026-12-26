@@ -12,7 +12,7 @@ priv fn unpack8_fast(src: [u8], sp: u64, bw: u64, mut dst: [u32], dp: u64) {
 }
 
 /// Walk every block and miniblock header after the first value, checking bit widths and payload
-/// bounds without unpacking. A miniblock of width 0 has no payload, so a few corrupt bytes can
+/// bounds without unpacking, and return where the stream ends. A miniblock of width 0 has no payload, so a few corrupt bytes can
 /// claim millions of values; checking the whole page first keeps `out` from growing for them.
 @overflow(wrap)
 priv fn check_delta_blocks(
@@ -21,7 +21,7 @@ priv fn check_delta_blocks(
     delta_count: u64,
     miniblocks_per_block: u64,
     vals_per_mini: u64,
-) fails { Error } {
+) -> u64 fails { Error } {
     let slen: u64 = src.len()
     let pos: u64 = start
     let left: u64 = delta_count
@@ -46,6 +46,7 @@ priv fn check_delta_blocks(
             m += 1
         }
     }
+    pos
 }
 
 /// A sum of deltas at the width of its column.
@@ -60,26 +61,37 @@ priv fn wrap_delta(x: i64, is_i32: bool) -> i64 {
 /// Works for both `INT32` (values fit in signed 32-bit, wrapped in `i64`) and `INT64`. The format limits
 /// `INT32` deltas to 32 bits, but DuckDB writes up to 64, which come to the same values modulo 2^32.
 /// Clears `out` before decoding and on failure.
-@overflow(wrap)
 priv fn decode_delta_binary_packed_i64(
     src: [u8],
     expected_count: u64,
     is_i32: bool,
     mut out: Vec<i64>,
 ) fails { Error } {
+    let _ = decode_delta_limited(src, expected_count, is_i32, MAX_PAGE_VALUES, mut out)?
+}
+
+/// `decode_delta_binary_packed_i64` with a caller-chosen value limit. Returns where the stream ends.
+@overflow(wrap)
+priv fn decode_delta_limited(
+    src: [u8],
+    expected_count: u64,
+    is_i32: bool,
+    max_values: u64,
+    mut out: Vec<i64>,
+) -> u64 fails { Error } {
     out.clear()
     errdefer out.clear()
-    if expected_count > MAX_PAGE_VALUES {
+    if expected_count > max_values {
         fail .SizeLimit
     }
     if expected_count == 0 {
-        return
+        return 0
     }
     let (block_size, p1) = read_uleb128(src, 0)?
     let (miniblocks_per_block, p2) = read_uleb128(src, p1)?
     let (total_count, p3) = read_uleb128(src, p2)?
     let (first_zz, p4) = read_uleb128(src, p3)?
-    if total_count > MAX_PAGE_VALUES {
+    if total_count > max_values {
         fail .SizeLimit
     }
     if block_size == 0 || block_size > MAX_PAGE_VALUES || (block_size % 128) != 0 {
@@ -95,7 +107,7 @@ priv fn decode_delta_binary_packed_i64(
     if total_count != expected_count {
         fail .InvalidDelta
     }
-    check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini)?
+    let end: u64 = check_delta_blocks(src, p4, total_count - 1, miniblocks_per_block, vals_per_mini)?
     out.reserve(total_count)
     let cur_val: i64 = if is_i32 {
         zigzag_to_i64(first_zz).to_i32().to_i64()
@@ -226,4 +238,5 @@ priv fn decode_delta_binary_packed_i64(
             m += 1
         }
     }
+    end
 }

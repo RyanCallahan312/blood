@@ -1,0 +1,432 @@
+/// Size and geospatial statistics, sorting columns, page indexes and bloom filter headers, with
+/// their Thrift forms.
+namespace parquet
+
+/// Order in which a column's minimum and maximum were computed (`parquet.thrift` `ColumnOrder`).
+@derive(Copy, Eq, Show)
+pub enum ColumnOrder {
+    TypeDefined,
+    Ieee754Total,
+    Int96Timestamp,
+    /// The file states no order, or one this package doesn't know, so bounds can't be trusted.
+    Undefined,
+}
+
+/// Estimates of a column's decoded size.
+@derive(Eq, Show)
+pub struct SizeStatistics {
+    /// Bytes in the `BYTE_ARRAY` values, without their length prefixes.
+    pub unencoded_byte_array_data_bytes: Option<i64> = .None,
+    /// Count of each repetition level, or empty when the file leaves it out.
+    pub repetition_level_histogram: Vec<i64> = [],
+    pub definition_level_histogram: Vec<i64> = [],
+}
+
+/// Coordinate range of a geospatial column. `xmin > xmax` means the box crosses the antimeridian.
+@derive(Eq, Show)
+pub struct BoundingBox {
+    pub xmin: f64,
+    pub xmax: f64,
+    pub ymin: f64,
+    pub ymax: f64,
+    pub zmin: Option<f64> = .None,
+    pub zmax: Option<f64> = .None,
+    pub mmin: Option<f64> = .None,
+    pub mmax: Option<f64> = .None,
+}
+
+@derive(Eq, Show)
+pub struct GeospatialStatistics {
+    pub bbox: Option<BoundingBox> = .None,
+    /// Distinct ISO WKB type codes, or empty when they aren't known.
+    pub geospatial_types: Vec<i32> = [],
+}
+
+/// One key of a row group's sort order.
+@derive(Copy, Eq, Show)
+pub struct SortingColumn {
+    pub column_index: i32,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// Number of pages of one type and encoding in a column chunk.
+@derive(Copy, Eq, Show)
+pub struct PageEncodingStats {
+    pub page_type: PageType,
+    pub encoding: Encoding,
+    pub count: i32,
+}
+
+/// Position of one data page.
+@derive(Copy, Eq, Show)
+pub struct PageLocation {
+    pub offset: i64,
+    /// Bytes in the page, including its header.
+    pub compressed_page_size: i32,
+    /// First row of the page, counted from the start of the row group.
+    pub first_row_index: i64,
+}
+
+/// Positions of a column chunk's data pages.
+@derive(Eq, Show)
+pub struct OffsetIndex {
+    pub page_locations: Vec<PageLocation> = [],
+    /// Unencoded `BYTE_ARRAY` bytes for each page, or empty.
+    pub unencoded_byte_array_data_bytes: Vec<i64> = [],
+}
+
+/// Whether page bounds are sorted, so that a reader can binary search them.
+@derive(Copy, Eq, Show)
+pub enum BoundaryOrder {
+    Unordered,
+    Ascending,
+    Descending,
+}
+
+/// Bounds and null counts for each data page of a column chunk.
+@derive(Eq, Show)
+pub struct ColumnIndex {
+    pub null_pages: Vec<bool> = [],
+    pub min_values: Vec<Vec<u8>> = [],
+    pub max_values: Vec<Vec<u8>> = [],
+    pub boundary_order: BoundaryOrder = .Unordered,
+    /// Empty when the file leaves them out, which doesn't mean the counts are zero.
+    pub null_counts: Vec<i64> = [],
+    /// Histograms of every page, one after another.
+    pub repetition_level_histograms: Vec<i64> = [],
+    pub definition_level_histograms: Vec<i64> = [],
+    pub nan_counts: Vec<i64> = [],
+}
+
+priv fn page_type_code(pt: PageType) -> i32 {
+    match pt {
+        .DataPage => 0,
+        .IndexPage => 1,
+        .DictionaryPage => 2,
+        .DataPageV2 => 3,
+    }
+}
+
+priv fn decode_key_values(data: [u8], mut cur: ThriftCursor, depth: u64) -> Vec<KeyValue> fails { Error } {
+    let (et, cnt) = thrift_read_list_header(data, mut cur)?
+    if cnt > 0 && et != CT_STRUCT { fail .InvalidThrift }
+    if cnt > MAX_KV_METADATA { fail .SizeLimit }
+    let out: Vec<KeyValue> = Vec.with_capacity(capped_reserve(cnt))
+    for _ in 0..cnt {
+        out.push(decode_key_value(data, mut cur, depth + 1)?)
+    }
+    out
+}
+
+priv fn decode_encoding_stats(data: [u8], mut cur: ThriftCursor, depth: u64) -> Vec<PageEncodingStats> fails { Error } {
+    let (et, cnt) = thrift_read_list_header(data, mut cur)?
+    if cnt > 0 && et != CT_STRUCT { fail .InvalidThrift }
+    if cnt > MAX_ENCODINGS { fail .SizeLimit }
+    let out: Vec<PageEncodingStats> = Vec.with_capacity(capped_reserve(cnt))
+    for _ in 0..cnt {
+        let page_type: PageType = .DataPage
+        let encoding: Encoding = .Plain
+        let count: i32 = 0
+        let last_id: i16 = 0
+        loop {
+            let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+            if fh.wire_type == CT_STOP { break }
+            if fh.field_id == 1 && fh.wire_type == CT_I32 {
+                page_type = page_type_from_i32(thrift_read_i32(data, mut cur)?)?
+            } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+                encoding = encoding_from_i32(thrift_read_i32(data, mut cur)?)?
+            } else if fh.field_id == 3 && fh.wire_type == CT_I32 {
+                count = thrift_read_i32(data, mut cur)?
+            } else {
+                thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            }
+        }
+        out.push(PageEncodingStats { page_type, encoding, count })
+    }
+    out
+}
+
+priv fn decode_size_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) -> SizeStatistics fails { Error } {
+    let st = SizeStatistics {}
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return st }
+        if fh.field_id == 1 && fh.wire_type == CT_I64 {
+            st.unencoded_byte_array_data_bytes = .Some(thrift_read_i64(data, mut cur)?)
+        } else if fh.field_id == 2 && fh.wire_type == CT_LIST {
+            st.repetition_level_histogram = thrift_read_i64_list(data, mut cur)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_LIST {
+            st.definition_level_histogram = thrift_read_i64_list(data, mut cur)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+priv fn decode_bounding_box(data: [u8], mut cur: ThriftCursor, depth: u64) -> Option<BoundingBox> fails { Error } {
+    let v: [f64; 8] = [0.0; 8]
+    let seen: u32 = 0
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.wire_type == CT_DOUBLE && fh.field_id >= 1 && fh.field_id <= 8 {
+            let k: u64 = fh.field_id.to_u64() - 1
+            v[k] = thrift_read_f64(data, mut cur)?
+            seen |= 1u32 << k.to_u32()
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+    if seen & 0x0f != 0x0f { return .None }
+    .Some(BoundingBox {
+        xmin: v[0], xmax: v[1], ymin: v[2], ymax: v[3],
+        zmin: if seen & 0x10 != 0 { .Some(v[4]) } else { .None },
+        zmax: if seen & 0x20 != 0 { .Some(v[5]) } else { .None },
+        mmin: if seen & 0x40 != 0 { .Some(v[6]) } else { .None },
+        mmax: if seen & 0x80 != 0 { .Some(v[7]) } else { .None },
+    })
+}
+
+priv fn decode_geospatial_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) -> GeospatialStatistics fails { Error } {
+    let st = GeospatialStatistics {}
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return st }
+        if fh.field_id == 1 && fh.wire_type == CT_STRUCT {
+            st.bbox = decode_bounding_box(data, mut cur, depth + 1)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_LIST {
+            let (et, cnt) = thrift_read_list_header(data, mut cur)?
+            if cnt > 0 && et != CT_I32 { fail .InvalidThrift }
+            for _ in 0..cnt {
+                st.geospatial_types.push(thrift_read_i32(data, mut cur)?)
+            }
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+priv fn decode_sorting_columns(data: [u8], mut cur: ThriftCursor, depth: u64) -> Vec<SortingColumn> fails { Error } {
+    let (et, cnt) = thrift_read_list_header(data, mut cur)?
+    if cnt > 0 && et != CT_STRUCT { fail .InvalidThrift }
+    if cnt > MAX_SCHEMA_ELEMENTS { fail .SizeLimit }
+    let out: Vec<SortingColumn> = Vec.with_capacity(capped_reserve(cnt))
+    for _ in 0..cnt {
+        let sc = SortingColumn { column_index: 0, descending: false, nulls_first: false }
+        let last_id: i16 = 0
+        loop {
+            let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+            if fh.wire_type == CT_STOP { break }
+            let is_bool: bool = fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE
+            if fh.field_id == 1 && fh.wire_type == CT_I32 {
+                sc.column_index = thrift_read_i32(data, mut cur)?
+            } else if fh.field_id == 2 && is_bool {
+                sc.descending = fh.wire_type == CT_BOOL_TRUE
+            } else if fh.field_id == 3 && is_bool {
+                sc.nulls_first = fh.wire_type == CT_BOOL_TRUE
+            } else {
+                thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            }
+        }
+        out.push(sc)
+    }
+    out
+}
+
+priv fn decode_page_location(data: [u8], mut cur: ThriftCursor) -> PageLocation fails { Error } {
+    let loc = PageLocation { offset: -1, compressed_page_size: -1, first_row_index: -1 }
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_I64 {
+            loc.offset = thrift_read_i64(data, mut cur)?
+        } else if fh.field_id == 2 && fh.wire_type == CT_I32 {
+            loc.compressed_page_size = thrift_read_i32(data, mut cur)?
+        } else if fh.field_id == 3 && fh.wire_type == CT_I64 {
+            loc.first_row_index = thrift_read_i64(data, mut cur)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, 2)?
+        }
+    }
+    if loc.offset < 0 || loc.compressed_page_size < 0 || loc.first_row_index < 0 {
+        fail .InvalidIndex
+    }
+    loc
+}
+
+/// Decode a serialized `OffsetIndex`. Page rows must increase, as the format requires.
+pub fn OffsetIndex.parse(data: [u8]) -> OffsetIndex fails { Error } {
+    let cur = ThriftCursor.new(0, data.len())
+    let ix = OffsetIndex {}
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_LIST {
+            let (et, cnt) = thrift_read_list_header(data, mut cur)?
+            if cnt > 0 && et != CT_STRUCT { fail .InvalidThrift }
+            ix.page_locations.clear()
+            for _ in 0..cnt {
+                ix.page_locations.push(decode_page_location(data, mut cur)?)
+            }
+        } else if fh.field_id == 2 && fh.wire_type == CT_LIST {
+            ix.unencoded_byte_array_data_bytes = thrift_read_i64_list(data, mut cur)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+        }
+    }
+    let n: u64 = ix.page_locations.len()
+    for i in 1..n {
+        if ix.page_locations[i].first_row_index <= ix.page_locations[i - 1].first_row_index {
+            fail .InvalidIndex
+        }
+    }
+    let nb: u64 = ix.unencoded_byte_array_data_bytes.len()
+    if nb != 0 && nb != n { fail .InvalidIndex }
+    ix
+}
+
+/// Decode a serialized `ColumnIndex` and check that its lists agree on the number of pages.
+pub fn ColumnIndex.parse(data: [u8]) -> ColumnIndex fails { Error } {
+    let cur = ThriftCursor.new(0, data.len())
+    let ix = ColumnIndex {}
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_LIST {
+            let (et, cnt) = thrift_read_list_header(data, mut cur)?
+            if cnt > 0 && et != CT_BOOL_TRUE && et != CT_BOOL_FALSE { fail .InvalidThrift }
+            ix.null_pages.clear()
+            for _ in 0..cnt {
+                ix.null_pages.push(thrift_read_u8(data, mut cur)? == CT_BOOL_TRUE)
+            }
+        } else if (fh.field_id == 2 || fh.field_id == 3) && fh.wire_type == CT_LIST {
+            let (et, cnt) = thrift_read_list_header(data, mut cur)?
+            if cnt > 0 && et != CT_BINARY { fail .InvalidThrift }
+            let vals: Vec<Vec<u8>> = Vec.with_capacity(capped_reserve(cnt))
+            for _ in 0..cnt {
+                vals.push(thrift_read_bytes(data, mut cur)?)
+            }
+            if fh.field_id == 2 { ix.min_values = move vals } else { ix.max_values = move vals }
+        } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
+            let code: i32 = thrift_read_i32(data, mut cur)?
+            ix.boundary_order = if code == 1 { .Ascending } else if code == 2 { .Descending } else { .Unordered }
+        } else if fh.field_id == 5 && fh.wire_type == CT_LIST {
+            ix.null_counts = thrift_read_i64_list(data, mut cur)?
+        } else if fh.field_id == 6 && fh.wire_type == CT_LIST {
+            ix.repetition_level_histograms = thrift_read_i64_list(data, mut cur)?
+        } else if fh.field_id == 7 && fh.wire_type == CT_LIST {
+            ix.definition_level_histograms = thrift_read_i64_list(data, mut cur)?
+        } else if fh.field_id == 8 && fh.wire_type == CT_LIST {
+            ix.nan_counts = thrift_read_i64_list(data, mut cur)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+        }
+    }
+    let n: u64 = ix.null_pages.len()
+    if ix.min_values.len() != n || ix.max_values.len() != n { fail .InvalidIndex }
+    if ix.null_counts.len() != 0 && ix.null_counts.len() != n { fail .InvalidIndex }
+    if ix.nan_counts.len() != 0 && ix.nan_counts.len() != n { fail .InvalidIndex }
+    if n > 0 && (ix.repetition_level_histograms.len() % n != 0 || ix.definition_level_histograms.len() % n != 0) {
+        fail .InvalidIndex
+    }
+    ix
+}
+
+/// Append the Thrift form of an `OffsetIndex`.
+pub fn OffsetIndex.write_into(ix: OffsetIndex, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    thrift_write_list(mut out, mut last_id, 1, CT_STRUCT, ix.page_locations.len())
+    for loc in ix.page_locations {
+        let f: i16 = 0
+        thrift_write_i64(mut out, mut f, 1, loc.offset)
+        thrift_write_i32(mut out, mut f, 2, loc.compressed_page_size)
+        thrift_write_i64(mut out, mut f, 3, loc.first_row_index)
+        thrift_write_stop(mut out)
+    }
+    if !ix.unencoded_byte_array_data_bytes.is_empty() {
+        thrift_write_i64_list(mut out, mut last_id, 2, ix.unencoded_byte_array_data_bytes)
+    }
+    thrift_write_stop(mut out)
+}
+
+/// Append the Thrift form of a `ColumnIndex`.
+pub fn ColumnIndex.write_into(ix: ColumnIndex, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    thrift_write_list(mut out, mut last_id, 1, CT_BOOL_TRUE, ix.null_pages.len())
+    for np in ix.null_pages {
+        out.push_byte(if np { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+    }
+    thrift_write_list(mut out, mut last_id, 2, CT_BINARY, ix.min_values.len())
+    for v in ix.min_values { thrift_write_raw_bytes(mut out, v) }
+    thrift_write_list(mut out, mut last_id, 3, CT_BINARY, ix.max_values.len())
+    for v in ix.max_values { thrift_write_raw_bytes(mut out, v) }
+    thrift_write_i32(mut out, mut last_id, 4, match ix.boundary_order { .Unordered => 0, .Ascending => 1, .Descending => 2 })
+    if !ix.null_counts.is_empty() {
+        thrift_write_i64_list(mut out, mut last_id, 5, ix.null_counts)
+    }
+    if !ix.repetition_level_histograms.is_empty() {
+        thrift_write_i64_list(mut out, mut last_id, 6, ix.repetition_level_histograms)
+    }
+    if !ix.definition_level_histograms.is_empty() {
+        thrift_write_i64_list(mut out, mut last_id, 7, ix.definition_level_histograms)
+    }
+    if !ix.nan_counts.is_empty() {
+        thrift_write_i64_list(mut out, mut last_id, 8, ix.nan_counts)
+    }
+    thrift_write_stop(mut out)
+}
+
+/// Whether a one-member union holds member 1, the only choice each bloom filter union has.
+priv fn read_union_is_first(data: [u8], mut cur: ThriftCursor) -> bool fails { Error } {
+    let first: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { return first }
+        first = fh.field_id == 1 && fh.wire_type == CT_STRUCT
+        thrift_skip_field(data, mut cur, fh.wire_type, 2)?
+    }
+}
+
+/// Decode a `BloomFilterHeader`, returning the bitset length and the header length.
+priv fn read_bloom_header(data: [u8]) -> (u64, u64) fails { Error } {
+    let cur = ThriftCursor.new(0, data.len())
+    let num_bytes: i32 = -1
+    let known: u8 = 0
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP { break }
+        if fh.field_id == 1 && fh.wire_type == CT_I32 {
+            num_bytes = thrift_read_i32(data, mut cur)?
+        } else if fh.field_id >= 2 && fh.field_id <= 4 && fh.wire_type == CT_STRUCT {
+            if read_union_is_first(data, mut cur)? { known |= 1u8 << fh.field_id.to_u8() }
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, 1)?
+        }
+    }
+    // Bits 2, 3 and 4: the split-block algorithm, XXH64 and no compression.
+    if known != 0x1c || num_bytes < 32 || num_bytes % 32 != 0 {
+        fail .InvalidIndex
+    }
+    (num_bytes.to_u64(), cur.pos)
+}
+
+priv fn write_bloom_header(mut out: Vec<u8>, num_bytes: u64) {
+    let last_id: i16 = 0
+    thrift_write_i32(mut out, mut last_id, 1, num_bytes.to_i32())
+    for id in 2..5u64 {
+        thrift_write_field(mut out, mut last_id, id.to_i16(), CT_STRUCT)
+        let member: i16 = 0
+        thrift_write_empty_struct(mut out, mut member, 1)
+        thrift_write_stop(mut out)
+    }
+    thrift_write_stop(mut out)
+}

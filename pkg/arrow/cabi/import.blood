@@ -1,0 +1,184 @@
+/// Batches from C, copied into `arrow`'s own arrays.
+namespace arrow.cabi
+
+/// Releases the `ArrowSchema` at `at`, as whoever is given one must. Does nothing if it already is.
+pub fn release_schema(at: u64) needs { Callbacks, std.Unsafe } { release_at(at, SCHEMA_RELEASE_AT) }
+
+/// Releases the `ArrowArray` at `at`.
+pub fn release_array(at: u64) needs { Callbacks, std.Unsafe } { release_at(at, ARRAY_RELEASE_AT) }
+
+/// Releases the `ArrowArrayStream` at `at`.
+pub fn release_stream(at: u64) needs { Callbacks, std.Unsafe } { release_at(at, STREAM_RELEASE_AT) }
+
+priv fn release_at(object: u64, callback_at: u64) needs { Callbacks, std.Unsafe } {
+    if object == 0 { return }
+    let callback: u64 = get<u64>(object + callback_at)
+    if callback != 0 { Callbacks.release(callback, object) }
+}
+
+/// Copies the struct array at `array`, whose schema is at `schema`, into a batch. Both stay C's:
+/// release them with `release_array` and `release_schema`. A string or binary view becomes a plain
+/// string or binary. Fails with `Error.Arrow(.UnsupportedType)` for types `arrow` doesn't have.
+pub fn import_batch(array: u64, schema: u64) -> arrow.RecordBatch needs { Memory, std.Unsafe } fails { Error } {
+    let shape: arrow.Schema = import_schema(schema)?
+    let s: ArrowSchema = schema_at(schema)?
+    let a: ArrowArray = array_at(array, s)?
+    if a.null_count != 0 && buffer_at(a, 0)? != 0 {
+        // A batch has no nulls of its own, only its columns do.
+        let nulls: arrow.NullBuffer = import_nulls(a, a.offset.to_u64(), a.length.to_u64())?
+        if nulls.null_count() > 0 { fail .Arrow(.NullabilityViolation) }
+    }
+    let columns: Vec<arrow.Array> = []
+    for i in 0..shape.num_fields() {
+        columns.push(import_child(a, s, i, shape.fields[i].data_type, a.offset.to_u64(), a.length.to_u64())?)
+    }
+    known(try arrow.RecordBatch.with_row_count(move shape, move columns, a.length.to_u64()))?
+}
+
+priv fn known<T>(move r: Result<T, arrow.Error>) -> T fails { Error } {
+    match move r { .Ok(v) => v, .Err(e) => fail .Arrow(e) }
+}
+
+/// A live array struct that has the shape `s` describes.
+priv fn array_at(at: u64, s: ArrowSchema) -> ArrowArray needs { Memory, std.Unsafe } fails { Error } {
+    if at == 0 { fail .Released }
+    let a: ArrowArray = get<ArrowArray>(at)
+    if a.release == 0 { fail .Released }
+    if a.length < 0 || a.offset < 0 || a.n_buffers < 0 || a.n_children != s.n_children || (a.n_children > 0 && a.children == 0) || (a.n_buffers > 0 && a.buffers == 0) {
+        fail .Malformed
+    }
+    a
+}
+
+/// Buffer `i`, or 0 where C left it NULL.
+priv fn buffer_at(a: ArrowArray, i: u64) -> u64 needs { Memory, std.Unsafe } fails { Error } {
+    if i >= a.n_buffers.to_u64() { fail .Malformed }
+    get<u64>(a.buffers + i * 8)
+}
+
+/// `n` bytes of buffer `i` from byte `from`.
+priv fn copy_buffer(a: ArrowArray, i: u64, from: u64, n: u64) -> std.bytes.Bytes needs { Memory, std.Unsafe } fails { Error } {
+    let at: u64 = buffer_at(a, i)?
+    if n == 0 { return std.bytes.Bytes.new() }
+    if at == 0 { fail .Malformed }
+    copy_in(at + from, n)
+}
+
+priv fn import_nulls(a: ArrowArray, from: u64, len: u64) -> arrow.NullBuffer needs { Memory, std.Unsafe } fails { Error } {
+    if a.null_count == 0 || buffer_at(a, 0)? == 0 { return arrow.NullBuffer.none(len) }
+    let bits = arrow.Buffer.from_bytes(copy_buffer(a, 0, from / 8, (from % 8 + len + 7) / 8)?)
+    known(try arrow.NullBuffer.from_buffer(move bits, from % 8, len))?
+}
+
+/// Rows `from` to `from + len` of child `i`, counted before the child's own offset.
+priv fn import_child(a: ArrowArray, s: ArrowSchema, i: u64, t: arrow.DataType, from: u64, len: u64) -> arrow.Array needs { Memory, std.Unsafe } fails { Error } {
+    let shape: ArrowSchema = schema_at(get<u64>(s.children + i * 8))?
+    let child: ArrowArray = array_at(get<u64>(a.children + i * 8), shape)?
+    if from + len > child.length.to_u64() { fail .Malformed }
+    import_array(child, shape, t, child.offset.to_u64() + from, len)?
+}
+
+priv fn import_array(a: ArrowArray, s: ArrowSchema, t: arrow.DataType, from: u64, len: u64) -> arrow.Array needs { Memory, std.Unsafe } fails { Error } {
+    if t is .Null { return .Null(arrow.NullArray.new(len)) }
+    let nulls: arrow.NullBuffer = import_nulls(a, from, len)?
+    match t {
+        .Boolean => {
+            let bits = arrow.Buffer.from_bytes(copy_buffer(a, 1, from / 8, (from % 8 + len + 7) / 8)?)
+            .Boolean(known(try arrow.BooleanArray.from_parts(move bits, move nulls, from % 8, len))?)
+        }
+        .Utf8 | .Binary => {
+            let kind: arrow.BinaryKind = if t is .Utf8 { .Utf8 } else { .Binary }
+            let (offsets, data) = if (text_in(s.format) ?? "").starts_with("v") { import_views(a, nulls, from, len)? } else { import_spans(a, false, from, len)? }
+            .Binary(known(try arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_bytes(offsets), arrow.Buffer.from_bytes(data), move nulls, 0, len))?)
+        }
+        .LargeUtf8 | .LargeBinary => {
+            let kind: arrow.BinaryKind = if t is .LargeUtf8 { .LargeUtf8 } else { .LargeBinary }
+            let (offsets, data) = import_spans(a, true, from, len)?
+            .Binary(known(try arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_bytes(offsets), arrow.Buffer.from_bytes(data), move nulls, 0, len))?)
+        }
+        .FixedSizeBinary { byte_width } => {
+            let width: u64 = byte_width.to_u64()
+            .FixedSizeBinary(known(try arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.from_bytes(copy_buffer(a, 1, from * width, len * width)?), move nulls, 0, len))?)
+        }
+        .List { item } | .LargeList { item } => {
+            let large: bool = t is .LargeList { .. }
+            let (offsets, first, end) = import_offsets(a, large, from, len)?
+            let values: arrow.Array = import_child(a, s, 0, item.view().data_type, first, end - first)?
+            .List(known(try arrow.ListArray.from_parts(item.view().to_owned(), large, arrow.Buffer.from_bytes(offsets), move values, move nulls, 0, len))?)
+        }
+        .FixedSizeList { item, list_size } => {
+            let size: u64 = list_size.to_u64()
+            let values: arrow.Array = import_child(a, s, 0, item.view().data_type, from * size, len * size)?
+            .FixedSizeList(known(try arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move values, move nulls, 0, len))?)
+        }
+        .Struct { fields } => {
+            let columns: Vec<arrow.Array> = []
+            for i in 0..fields.len() { columns.push(import_child(a, s, i, fields[i].data_type, from, len)?) }
+            .Struct(known(try arrow.StructArray.from_parts(fields.clone(), move columns, move nulls, len))?)
+        }
+        .Dictionary { key_type, value_type, ordered } => {
+            let keys = import_fixed(a, key_type.to_data_type(), move nulls, from, len)?
+            let shape: ArrowSchema = schema_at(s.dictionary)?
+            let values: ArrowArray = array_at(a.dictionary, shape)?
+            let dictionary: arrow.Array = import_array(values, shape, value_type.view(), values.offset.to_u64(), values.length.to_u64())?
+            .Dictionary(known(try arrow.DictionaryArray.from_parts(key_type, ordered, move keys, move dictionary))?)
+        }
+        _ => .Primitive(import_fixed(a, t.clone(), move nulls, from, len)?)
+    }
+}
+
+priv fn import_fixed(a: ArrowArray, move t: arrow.DataType, move nulls: arrow.NullBuffer, from: u64, len: u64) -> arrow.PrimitiveArray needs { Memory, std.Unsafe } fails { Error } {
+    let .Some(width) = t.primitive_byte_width() else { fail .Arrow(.UnsupportedType) }
+    let values = arrow.Buffer.from_bytes(copy_buffer(a, 1, from * width, len * width)?)
+    known(try arrow.PrimitiveArray.from_parts(move t, move values, move nulls, 0, len))?
+}
+
+/// The `len + 1` offsets from row `from`, moved to start at 0, with the first and last as they were.
+priv fn import_offsets(a: ArrowArray, large: bool, from: u64, len: u64) -> (std.bytes.Bytes, u64, u64) needs { Memory, std.Unsafe } fails { Error } {
+    let width: u64 = if large { 8 } else { 4 }
+    // An array without rows may leave its offsets out.
+    if len == 0 { return (std.bytes.Bytes.zeroed(width), 0, 0) }
+    let raw = copy_buffer(a, 1, from * width, (len + 1) * width)?
+    let first: i64 = offset_in(raw.view_of(), large, 0)
+    let last: i64 = first
+    if first < 0 { fail .Arrow(.InvalidOffset) }
+    for i in 0..=len {
+        let at: i64 = offset_in(raw.view_of(), large, i)
+        if at < last { fail .Arrow(.InvalidOffset) }
+        last = at
+        if large { raw.put_u64_le(i * 8, (at - first).to_u64()) } else { raw.put_u32_le(i * 4, (at - first).to_u32()) }
+    }
+    (raw, first.to_u64(), last.to_u64())
+}
+
+priv fn offset_in(raw: [u8], large: bool, i: u64) -> i64 {
+    if large { std.bytes.load_u64_le(raw, i * 8).to_i64() } else { std.bytes.load_u32_le(raw, i * 4).to_i32().to_i64() }
+}
+
+priv fn import_spans(a: ArrowArray, large: bool, from: u64, len: u64) -> (std.bytes.Bytes, std.bytes.Bytes) needs { Memory, std.Unsafe } fails { Error } {
+    let (offsets, first, end) = import_offsets(a, large, from, len)?
+    (offsets, copy_buffer(a, 2, first, end - first)?)
+}
+
+/// View arrays keep each value's length and first bytes in 16 bytes: up to 12 bytes lie there
+/// themselves, and more are in a numbered buffer.
+priv fn import_views(a: ArrowArray, nulls: arrow.NullBuffer, from: u64, len: u64) -> (std.bytes.Bytes, std.bytes.Bytes) needs { Memory, std.Unsafe } fails { Error } {
+    let views: u64 = buffer_at(a, 1)?
+    if len > 0 && views == 0 { fail .Malformed }
+    let offsets = std.bytes.Bytes.with_capacity((len + 1) * 4)
+    let data = std.bytes.Bytes.new()
+    offsets.push_u32_le(0)
+    for i in 0..len {
+        if nulls.is_valid(i) {
+            let view: u64 = views + (from + i) * 16
+            let n: u64 = count(get<i32>(view).to_i64())?
+            let bytes: std.bytes.Bytes = if n <= 12 { copy_in(view + 4, n) } else {
+                copy_buffer(a, 2 + count(get<i32>(view + 8).to_i64())?, count(get<i32>(view + 12).to_i64())?, n)?
+            }
+            if data.len() + n > 0x7fff_ffff { fail .Arrow(.SizeLimit) }
+            data.push_bytes(bytes.view_of())
+        }
+        offsets.push_u32_le(data.len().to_u32())
+    }
+    (offsets, data)
+}

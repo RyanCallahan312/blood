@@ -1,0 +1,255 @@
+/// Batches to C. Buffers are lent, never copied, except a bitmap that starts partway into a byte
+/// other than its values do.
+namespace arrow.cabi
+
+/// Lends batches to C, and keeps each one until C has released all of its structs, on any thread.
+/// One serves a whole stream, and may be closed while C still holds batches.
+@derive(Copy)
+pub struct Lender { priv handle: u64 }
+
+priv struct Loans {
+    priv held: Vec<Option<arrow.RecordBatch>>
+    /// Structs still holding each batch.
+    priv holders: Vec<u64>
+    priv free: Vec<u64>
+    priv live: u64
+    priv open: bool
+}
+
+pub fn Lender.new() -> Lender fails { Error } {
+    let loans = Loans { held: [], holders: [], free: [], live: 0, open: true }
+    match std.hot.try_box_new_shared<Loans>(move loans) {
+        .Ok(handle) => Lender { handle }
+        .Err(_) => fail .Capacity
+    }
+}
+
+/// Lends nothing more. Batches C still holds stay readable.
+pub fn Lender.close(l: Lender) needs { std.sys.Clock } fails { Error } {
+    let k: Loans = claim<Loans>(l.handle)?
+    k.open = false
+    settle(l.handle, move k)
+}
+
+/// How long to wait for state that is only ever held for a moment.
+priv const PATIENCE_MS: u64 = 2000
+
+/// Takes what a handle stands for. A stale or foreign handle fails instead of touching memory.
+priv fn claim<T: std.Storable + ?Discard>(handle: u64) -> T needs { std.sys.Clock } fails { Error } {
+    let waited: u64 = 0
+    loop {
+        match std.hot.try_box_claim<T>(handle) {
+            .Claimed { value } => return value
+            .Invalid => fail .Closed
+            .Busy => {}
+        }
+        if waited >= PATIENCE_MS * 20 { fail .Closed }
+        std.time.sleep(std.time.nanos(50_000))
+        waited += 1
+    }
+}
+
+/// Puts `k` back, or ends it when nothing needs it any more.
+priv fn settle(handle: u64, move k: Loans) {
+    let over: bool = k.live == 0 && !k.open
+    std.hot.box_put<Loans>(handle, move k)
+    if over { let _ = std.hot.try_box_drop<Loans>(handle) }
+}
+
+priv fn give_back(handle: u64, slot: u64, holders: u64) needs { std.sys.Clock } fails { Error } {
+    let k: Loans = claim<Loans>(handle)?
+    k.holders[slot] -= holders
+    let _gone: Option<arrow.RecordBatch> = if k.holders[slot] == 0 {
+        k.live -= 1
+        k.free.push(slot)
+        std.mem.replace<Option<arrow.RecordBatch>>(mut k.held[slot], .None)
+    } else { .None }
+    settle(handle, move k)
+}
+
+/// One buffer: lent from the batch, or a copy its struct's block will hold.
+priv enum Piece { Absent, Lent(u64), Copied(std.bytes.Bytes) }
+
+/// Each array struct owns one block: the lender's handle, its slot, 8 zero bytes, its buffer
+/// pointers, its children's pointers and structs, its dictionary's struct, then copied buffers.
+priv const LENT_HEAD: u64 = 24
+
+priv fn lent(bytes: [u8]) -> Piece needs { Memory } { .Lent(if bytes.len() == 0 { 0 } else { address_of(bytes) }) }
+
+/// A bitmap that has to line up with values starting at bit `offset`.
+priv fn bitmap(bytes: [u8], bit_offset: u64, len: u64, offset: u64) -> Piece needs { Memory } {
+    if bit_offset == offset { return lent(bytes) }
+    let out = std.bytes.Bytes.zeroed((offset + len + 7) / 8)
+    for i in 0..len { if arrow.get_bit(bytes, bit_offset + i) { arrow.set_bit(mut out.slice_mut(0, out.len()), offset + i, true) } }
+    .Copied(out)
+}
+
+priv fn validity(v: arrow.NullView, offset: u64) -> Piece needs { Memory } {
+    if v.has_bitmap() { bitmap(v.raw_bytes(), v.bit_offset(), v.len(), offset) } else { .Absent }
+}
+
+/// Builds the struct for `a` and everything under it, and adds each one's block to `blocks`.
+priv fn array_struct(a: arrow.Array, mut blocks: Vec<u64>) -> ArrowArray needs { Heap, Symbols, Memory, std.Unsafe } {
+    let pieces: Vec<Piece> = []
+    let children: Vec<ArrowArray> = []
+    let dictionary: Vec<ArrowArray> = []
+    let offset: u64 = 0
+    match a {
+        .Null(_) => {}
+        .Boolean(x) => {
+            pieces.push(validity(x.nulls_view(), 0))
+            pieces.push(bitmap(x.values_bytes(), x.offset(), x.len(), 0))
+        }
+        .Primitive(x) => {
+            pieces.push(validity(x.nulls_view(), 0))
+            pieces.push(lent(x.raw_values()))
+        }
+        .Binary(x) => {
+            offset = x.offset()
+            pieces.push(validity(x.nulls_view(), offset))
+            pieces.push(lent(x.offsets_bytes()))
+            pieces.push(lent(x.data_bytes()))
+        }
+        .FixedSizeBinary(x) => {
+            pieces.push(validity(x.nulls_view(), 0))
+            pieces.push(lent(x.raw_data()))
+        }
+        .List(x) => {
+            offset = x.offset()
+            pieces.push(validity(x.nulls_view(), offset))
+            pieces.push(lent(x.offsets_bytes()))
+            children.push(array_struct(x.values(), mut blocks))
+        }
+        .FixedSizeList(x) => {
+            offset = x.offset()
+            pieces.push(validity(x.nulls_view(), offset))
+            children.push(array_struct(x.values(), mut blocks))
+        }
+        .Struct(x) => {
+            pieces.push(validity(x.nulls_view(), 0))
+            for i in 0..x.num_fields() { children.push(array_struct(x.column(i), mut blocks)) }
+        }
+        .Dictionary(x) => {
+            let keys: view arrow.PrimitiveArray = x.keys()
+            pieces.push(validity(keys.nulls_view(), 0))
+            pieces.push(lent(keys.raw_values()))
+            dictionary.push(array_struct(x.values(), mut blocks))
+        }
+    }
+    let nulls: u64 = if a is .Null(_) { a.len() } else { a.null_count() }
+    array_node(a.len(), nulls, offset, pieces, children, dictionary, mut blocks)
+}
+
+priv fn array_node(length: u64, nulls: u64, offset: u64, pieces: [Piece], children: [ArrowArray], dictionary: [ArrowArray], mut blocks: Vec<u64>) -> ArrowArray needs { Heap, Symbols, std.Unsafe } {
+    let n: u64 = children.len()
+    let children_at: u64 = LENT_HEAD + pieces.len() * 8
+    let dictionary_at: u64 = children_at + n * (8 + ARRAY_BYTES)
+    let copies_at: u64 = dictionary_at + dictionary.len() * ARRAY_BYTES
+    let size: u64 = copies_at
+    for p in pieces { if p is .Copied(b) { size += b.len() + 8 } }
+    let block: u64 = alloc(size + 8)
+    put<u64>(block + 16, 0)
+    let at: u64 = block + copies_at
+    for i in 0..pieces.len() {
+        let buffer: u64 = match pieces[i] {
+            .Absent => 0
+            // An empty buffer still gets a pointer: some readers refuse NULL.
+            .Lent(from) => if from == 0 { block + 16 } else { from }
+            .Copied(b) => { let from: u64 = at; at = (put_text(at, b.view_of()) + 7) / 8 * 8; from }
+        }
+        put<u64>(block + LENT_HEAD + i * 8, buffer)
+    }
+    for i in 0..n {
+        put<u64>(block + children_at + i * 8, block + children_at + n * 8 + i * ARRAY_BYTES)
+        put<ArrowArray>(block + children_at + n * 8 + i * ARRAY_BYTES, children[i])
+    }
+    if dictionary.len() > 0 { put<ArrowArray>(block + dictionary_at, dictionary[0]) }
+    blocks.push(block)
+    ArrowArray {
+        length: length.to_i64(), null_count: nulls.to_i64(), offset: offset.to_i64(), n_buffers: pieces.len().to_i64(), n_children: n.to_i64(),
+        buffers: if pieces.len() > 0 { block + LENT_HEAD } else { 0 }, children: if n > 0 { block + children_at } else { 0 },
+        dictionary: if dictionary.len() > 0 { block + dictionary_at } else { 0 }, release: Symbols.array_release().raw(), private_data: block,
+    }
+}
+
+/// Fills the `ArrowArray` at `out` with `batch`, as a struct array. The batch lives until C has
+/// released the struct and every child it moved out of it.
+pub fn Lender.lend(l: Lender, move batch: arrow.RecordBatch, out: u64) needs { Heap, Symbols, Memory, std.sys.Clock, std.Unsafe } fails { Error } {
+    let blocks: Vec<u64> = []
+    let k: Loans = claim<Loans>(l.handle)?
+    if !k.open { settle(l.handle, move k); fail .Closed }
+    let children: Vec<ArrowArray> = Vec.with_capacity(batch.num_columns())
+    for i in 0..batch.num_columns() { children.push(array_struct(batch.column(i), mut blocks)) }
+    let top: ArrowArray = array_node(batch.num_rows(), 0, 0, [.Absent], children, [], mut blocks)
+    if k.free.len() == 0 {
+        k.free.push(k.held.len())
+        k.held.push(.None)
+        k.holders.push(0)
+    }
+    let slot: u64 = k.free[k.free.len() - 1]
+    k.free.truncate(k.free.len() - 1)
+    k.held[slot] = .Some(batch)
+    k.holders[slot] = blocks.len()
+    k.live += 1
+    settle(l.handle, move k)
+    for block in blocks {
+        put<u64>(block, l.handle)
+        put<u64>(block + 8, slot)
+    }
+    put<ArrowArray>(out, top)
+}
+
+@c_fn("arrow_c_array_release")
+pub fn array_release(p: u64) {
+    provide { Heap, std.sys.Clock.Live, std.Unsafe } {
+        if p == 0 { return }
+        let a: ArrowArray = get<ArrowArray>(p)
+        if a.release == 0 { return }
+        let (handle, slot): (u64, u64) = (get<u64>(a.private_data), get<u64>(a.private_data + 8))
+        // Everything still under it goes with it, in one claim.
+        let holders: u64 = free_structs(p)
+        give_back(handle, slot, holders) ?? ()
+    }
+}
+
+/// Frees the struct at `p` and those under it, and answers how many there were.
+priv fn free_structs(p: u64) -> u64 needs { Heap, std.Unsafe } {
+    if p == 0 { return 0 }
+    let a: ArrowArray = get<ArrowArray>(p)
+    if a.release == 0 { return 0 }
+    let freed: u64 = 1 + free_structs(a.dictionary)
+    for i in 0..a.n_children.to_u64() { freed += free_structs(get<u64>(a.children + i * 8)) }
+    release_memory(a.private_data)
+    put<ArrowArray>(p, ArrowArray { release: 0, private_data: 0, ..a })
+    freed
+}
+
+/// An array struct that holds copies of its own buffers, for layouts `arrow` doesn't have, such as
+/// unions. `nullable` arrays get a NULL validity buffer first. It takes over `children`.
+pub fn owned_array(length: u64, nullable: bool, buffers: [std.bytes.Bytes], children: [ArrowArray]) -> ArrowArray needs { Heap, Symbols, std.Unsafe } {
+    let lead: u64 = if nullable { 1 } else { 0 }
+    let n: u64 = children.len()
+    let kids: u64 = (lead + buffers.len()) * 8
+    let size: u64 = kids + n * (8 + ARRAY_BYTES)
+    for b in buffers { size += b.len() + 16 }
+    let block: u64 = alloc(size + 8)
+    if nullable { put<u64>(block, 0) }
+    for i in 0..n {
+        put<u64>(block + kids + i * 8, block + kids + n * 8 + i * ARRAY_BYTES)
+        put<ArrowArray>(block + kids + n * 8 + i * ARRAY_BYTES, children[i])
+    }
+    let at: u64 = block + kids + n * (8 + ARRAY_BYTES)
+    for i in 0..buffers.len() {
+        put<u64>(block + (lead + i) * 8, at)
+        at = (put_text(at, buffers[i].view_of()) + 7) / 8 * 8
+    }
+    ArrowArray {
+        length: length.to_i64(), null_count: 0, offset: 0, n_buffers: (lead + buffers.len()).to_i64(), n_children: n.to_i64(), buffers: block,
+        children: if n > 0 { block + kids } else { 0 }, dictionary: 0, release: Symbols.owned_release().raw(), private_data: block,
+    }
+}
+
+@c_fn("arrow_c_owned_release")
+pub fn owned_release(p: u64) {
+    provide { Heap, std.Unsafe } { let _ = free_structs(p) }
+}

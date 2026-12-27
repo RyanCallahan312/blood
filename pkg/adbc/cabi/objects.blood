@@ -282,7 +282,7 @@ priv fn statement_bind(object: u64, move rows: Vec<Vec<mysql_adbc.Param>>) needs
 priv fn statement_bind_stream(object: u64, stream: u64) needs { arrow.cabi.Host, std.sys.Clock, std.Unsafe } fails { adbc.Error } {
     let (_, batches) = try { arrow.cabi.import_batches(stream)? } catch { e => fail of_arrow(e, "a parameter") }
     let rows: Vec<Vec<mysql_adbc.Param>> = []
-    for b in batches { for row in adbc.mysql.params_of(b)? { rows.push(row.clone()) } }
+    for b in batches { rows.append_move(adbc.mysql.params_of(b)?) }
     statement_bind(object, move rows)?
 }
 
@@ -399,7 +399,13 @@ priv fn stream_next(object: u64, out: u64) needs { mysql_adbc.Host, arrow.cabi.H
         .Ok(batch) => {
             if over && !done { stream_done(handle)? }
             match move batch {
-                .Some(b) => try { lender.lend(move b, out)? } catch { e => fail of_arrow(e, "the result") }
+                .Some(b) => try { lender.lend(move b, out)? } catch {
+                    e => {
+                        let failure = of_arrow(e, "the result")
+                        stream_fail(handle, failure)
+                        fail failure
+                    }
+                }
                 .None => arrow.cabi.put<arrow.cabi.ArrowArray>(out, arrow.cabi.NO_ARRAY)
             }
         }
@@ -441,12 +447,13 @@ priv fn stream_fail(handle: u64, e: adbc.Error) needs { arrow.cabi.Host, std.sys
 /// Remembers a failure where `get_last_error` and `ErrorFromArrayStream` can lend it out.
 priv fn fail_stream(mut s: Stream, e: adbc.Error) needs { arrow.cabi.Host, std.Unsafe } {
     arrow.cabi.release_memory(s.failure)
+    s.status = e.status.code()
     s.failure = arrow.cabi.alloc(48 + e.message.len() + 1)
+    if s.failure == 0 { return }
     let _ = arrow.cabi.put_text(s.failure + 48, e.message)
     arrow.cabi.put<AdbcError>(s.failure, AdbcError { message: s.failure + 48, vendor_code: e.vendor_code, sqlstate: sqlstate_of(e), release: 0 })
     arrow.cabi.put<u64>(s.failure + ERROR_PRIVATE_DATA, 0)
     arrow.cabi.put<u64>(s.failure + 40, 0)
-    s.status = e.status.code()
 }
 
 /// The stream's last failure and its status, or zeros.

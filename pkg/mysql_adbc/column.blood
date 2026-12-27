@@ -214,7 +214,7 @@ priv fn Column.set_null(mut c: Column, row: u64) {
 }
 
 /// Appends the value `b` starts with as `row`, and answers how many bytes it took.
-@inline
+@inline(always)
 priv fn Column.decode(mut c: Column, row: u64, b: [u8], dates: InvalidDates) -> u64 fails { Error } {
     match c.op {
         .I64 | .Double => { need(b, 8)?; c.fixed.push_u64_le(std.bytes.load_u64_le(b, 0)); 8 }

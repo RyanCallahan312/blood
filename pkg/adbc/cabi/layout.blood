@@ -41,7 +41,7 @@ priv fn of_arrow(e: arrow.cabi.Error, what: str) -> adbc.Error {
         .Arrow(_) | .Malformed => adbc.Error.new(.InvalidArgument, "$what is not valid Arrow data")
         .Released => adbc.Error.new(.InvalidArgument, "$what is missing or already released")
         .Stream(_) => adbc.Error.new(.Io, "$what could not be read from its stream")
-        .Capacity => adbc.Error.new(.Internal, "too many open handles")
+        .Capacity => adbc.Error.new(.Internal, "could not allocate storage for $what")
         .Closed => adbc.Error.new(.InvalidState, "$what is no longer open")
     }
 }

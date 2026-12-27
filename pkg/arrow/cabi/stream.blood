@@ -6,6 +6,7 @@ priv struct Batches {
     priv schema: arrow.Schema
     priv batches: Vec<arrow.RecordBatch>
     priv lender: Lender
+    priv failure: i32 = 0
 }
 
 /// Fills the `ArrowArrayStream` at `out` with a stream of batches that are all here already. For one
@@ -25,8 +26,10 @@ pub fn export_batches(move schema: arrow.Schema, move batches: Vec<arrow.RecordB
     })
 }
 
-/// A stream callback's answer. The only way these fail is a stream that isn't open.
-priv fn errno_of(done: Result<(), Error>) -> i32 { if done is .Ok(_) { 0 } else { std.os.EINVAL } }
+/// A stream callback's answer.
+priv fn errno_of(done: Result<(), Error>) -> i32 {
+    match done { .Ok(_) => 0, .Err(.Capacity) => std.os.ENOMEM, .Err(_) => std.os.EINVAL }
+}
 
 @c_fn("arrow_c_stream_get_schema")
 pub fn stream_get_schema(stream: u64, out: u64) -> i32 {
@@ -44,18 +47,19 @@ pub fn stream_get_schema(stream: u64, out: u64) -> i32 {
 @c_fn("arrow_c_stream_get_next")
 pub fn stream_get_next(stream: u64, out: u64) -> i32 {
     provide { Heap, Symbols, Memory, std.sys.Clock.Live, std.Unsafe } {
-        let done: Result<(), Error> = try {
-            let handle: u64 = get<u64>(stream + STREAM_PRIVATE_AT)
-            let s: Batches = claim<Batches>(handle)?
-            let next: Option<arrow.RecordBatch> = if s.batches.is_empty() { .None } else { (try s.batches.pop()).ok() }
-            let lender: Lender = s.lender
-            std.hot.box_put(handle, move s)
-            match move next {
-                .Some(batch) => lender.lend(move batch, out)?
-                .None => put<ArrowArray>(out, NO_ARRAY)
-            }
+        let handle: u64 = get<u64>(stream + STREAM_PRIVATE_AT)
+        let got: Result<Batches, Error> = try claim<Batches>(handle)
+        let .Ok(s) = move got else { return std.os.EINVAL }
+        // Once a batch has been consumed, a failed loan must never look like EOF.
+        if s.failure == 0 {
+            if (try s.batches.pop()) is .Ok(batch) {
+                let done: Result<(), Error> = try s.lender.lend(move batch, out)
+                s.failure = errno_of(done)
+            } else { put<ArrowArray>(out, NO_ARRAY) }
         }
-        errno_of(done)
+        let code: i32 = s.failure
+        std.hot.box_put(handle, move s)
+        code
     }
 }
 

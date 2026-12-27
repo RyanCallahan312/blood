@@ -319,6 +319,22 @@ test "threads release the children of one batch in any order" {
     } }
 }
 
+test "a failed loan cannot turn into a successful end of stream" {
+    provide { std.Unsafe } { provide { Everything } {
+        let schema = arrow.Schema.new([nested_field("v", .Int64)])
+        let batch = arrow.RecordBatch.new(schema.clone(), [arrow.Array.from_i64s([1])])?
+        let at: u64 = alloc(STREAM_BYTES + ARRAY_BYTES)
+        defer release_memory(at)
+        export_batches(move schema, [batch], at)?
+        defer release_stream(at)
+        let stream = get<ArrowArrayStream>(at)
+        let s: Batches = claim<Batches>(stream.private_data)?
+        s.lender.close()?
+        std.hot.box_put(stream.private_data, move s)
+        for _ in 0..2 { assert Callbacks.get(stream.get_next, at, at + STREAM_BYTES) == std.os.EINVAL }
+    } }
+}
+
 test "a stream gives its batches in order, then ends" {
     provide { std.Unsafe } { provide { Everything } {
         let schema = arrow.Schema.new([nested_field("n", .Int64)])

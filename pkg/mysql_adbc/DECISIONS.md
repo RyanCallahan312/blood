@@ -89,7 +89,70 @@ general client that returns rows of values and serves `sql.Db`.
 
 ## Speed
 
-### ADBC Driver Foundry MySQL go/v0.9.0
+### Timings and allocation counts after the dev sync
+
+The [in-tree library](https://github.com/RyanCallahan312/blood/tree/635f410d0a83be413c8fff59b95ffe31d75195e0), [standalone library](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/6fc650927887731dded816aee3d1d0e5be738d9d) and
+[Go v0.9.0](https://github.com/adbc-drivers/mysql/tree/daa1ac20d1708b24d892051a032671e3d379fb39/go)
+read two million synthetic rows from MySQL 8.4.10 over plain TCP. ADBC driver manager 1.13.0
+and PyArrow 27.0.0 checked the types, values and nulls of all 13 columns before the trials.
+Both Blood builds used exact decimal128. The fixture, host and SQL are the same as below.
+
+**In-tree / standalone / Go** in each cell. Medians of 12 fresh-process trials, rotating
+through all six client orders twice. Each scan used 10,000-row batches. Throughput is rows
+divided by median wall time. Peak RSS and CPU cover the client process. First batch is the
+first worker to return rows, including setup. Each lookup trial used 20 warmups and 200
+parameterized lookups; the table reports medians of the per-process percentiles.
+
+| Workload | M rows/s | Wall s | CPU s | Peak MiB | First batch ms | Faster scans / 12 (in-tree, standalone) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| stream ×1 | 1.94 / 2.02 / 1.07 | 1.032 / 0.991 / 1.872 | 0.297 / 0.299 / 2.264 | 77 / 77 / 105 | 7.4 / 8.0 / 18.5 | 12, 12 |
+| stream ×8 | 2.31 / 2.29 / 1.94 | 0.866 / 0.875 / 1.033 | 0.303 / 0.306 / 2.643 | 104 / 104 / 165 | 35.9 / 35.0 / 48.6 | 12, 12 |
+| stream ×32 | 2.34 / 2.36 / 1.93 | 0.854 / 0.849 / 1.037 | 0.340 / 0.339 / 2.945 | 190 / 188 / 349 | 82.7 / 88.9 / 142.8 | 12, 12 |
+| table ×1 | 1.88 / 1.92 / 1.09 | 1.066 / 1.042 / 1.835 | 0.321 / 0.319 / 1.936 | 354 / 354 / 770 | 7.2 / 7.1 / 18.7 | 12, 12 |
+| table ×8 | 2.30 / 2.31 / 1.94 | 0.871 / 0.864 / 1.029 | 0.319 / 0.319 / 2.675 | 356 / 356 / 777 | 34.9 / 36.4 / 46.1 | 12, 12 |
+| table ×32 | 2.30 / 2.34 / 1.93 | 0.868 / 0.855 / 1.035 | 0.349 / 0.350 / 3.253 | 371 / 370 / 742 | 104.1 / 95.1 / 133.5 | 12, 12 |
+
+| Single connection | In-tree / standalone / Go |
+| --- | ---: |
+| First open, ms | 2.57 / 2.45 / 6.93 |
+| Lookup p50, µs | 285 / 276 / 644 |
+| Lookup p95, µs | 340 / 337 / 728 |
+| Lookup p99, µs | 372 / 365 / 797 |
+| CPU for 200 lookups, s | 0.015 / 0.015 / 0.204 |
+| Peak MiB | 72 / 72 / 91 |
+| Library bytes | 1,879,367 / 1,895,895 / 32,719,106 |
+
+Both Blood builds finished all 72 paired scans faster than Go. Median throughput was
+1.18–1.81× Go's in-tree and 1.18–1.89× standalone. Go returned the first batch sooner
+in 4 pairs against the in-tree driver and 2 against standalone, and won one p99 lookup
+comparison against each. These are reads on a shared host and server. They don't predict
+results for arbitrary queries, writes or TLS.
+
+**Driver allocations**, same column order, six separate probe trials. Totals include each
+runtime's heap counters plus direct C allocations. These are cumulative, not peak memory.
+The counters exclude loading the library, the driver manager and Python. Blood counts on
+the calling threads; Go counts its entire runtime. Accounting for reuse and rounding differs.
+Counts and bytes are rounded to the nearest whole number. Each build made zero direct C
+heap requests while opening; the totals there come from runtime counters alone.
+
+| Workload | Allocation count | Cumulative bytes |
+| --- | ---: | ---: |
+| Open | 35 / 35 / 154 | 16,814 / 16,782 / 21,328 |
+| 200 lookups | 17,620 / 17,620 / 147,358 | 5,474,240 / 5,167,040 / 11,826,420 |
+| stream ×1 | 9,502 / 9,502 / 67,783,818 | 285,631,486 / 285,527,518 / 2,408,727,888 |
+| stream ×8 | 10,223 / 10,223 / 67,788,889 | 295,853,730 / 295,738,786 / 2,409,227,380 |
+| stream ×32 | 13,824 / 13,824 / 67,813,397 | 365,325,748 / 365,160,884 / 2,413,722,608 |
+| table ×1 | 9,514 / 9,514 / 67,783,947 | 285,692,958 / 285,588,990 / 2,408,753,492 |
+| table ×8 | 10,271 / 10,271 / 67,789,129 | 295,915,042 / 295,800,098 / 2,409,272,008 |
+| table ×32 | 13,856 / 13,856 / 67,813,733 | 365,358,772 / 365,193,908 / 2,413,782,396 |
+
+Before adjusting the read size, opening the in-tree driver requested 274,894 bytes
+versus 21,336 for Go. It now requests 16,814, compared with 21,328 for Go. The original
+post-sync timing run, the allocation baseline and both final runs are preserved with their
+[builds and reproduction commands](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65e36eb202080296b2312e4287d5706e37c2c5f5/bench/README.md#measured-revisions).
+[Timings](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65e36eb202080296b2312e4287d5706e37c2c5f5/bench/read-timings.jsonl) · [Allocation observations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65e36eb202080296b2312e4287d5706e37c2c5f5/bench/read-allocations.jsonl)
+
+### Earlier standalone benchmark: ADBC Driver Foundry MySQL go/v0.9.0
 
 The standalone driver on Blood 0.0.24 and the [Go driver](https://github.com/adbc-drivers/mysql/tree/daa1ac20d1708b24d892051a032671e3d379fb39/go)
 on Go 1.27.5, both loaded by ADBC driver manager 1.13.0 and PyArrow 27.0.0 on an 18-core arm64 Mac.

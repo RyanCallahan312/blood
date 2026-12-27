@@ -368,3 +368,64 @@ test "brotli encoder 520 deterministic seeded fuzz roundtrips" {
         roundtrip(raw, quality, window_log)?
     }
 }
+
+test "brotli length codes match the RFC tables" {
+    for len in 0u64..=30_000u64 {
+        let code: u64 = 23u64
+        while INSERT_OFF[code].to_u64() > len { code -= 1u64 }
+        assert insert_code(len) == code
+        if len < 2u64 { continue }
+        code = 23u64
+        while COPY_OFF[code].to_u64() > len { code -= 1u64 }
+        assert copy_code(len) == code
+    }
+    assert insert_code(CHUNK) == 23u64 && copy_code(CHUNK) == 23u64
+}
+
+test "brotli command cells match the RFC table" {
+    for ic in 0u64..24u64 {
+        for cc in 0u64..24u64 {
+            let cell: u64 = command(ic, cc, .Explicit) >> 6u64
+            assert cell >= 2u64
+            assert CMD_INSERT_BASE[cell].to_u64() == (ic & 24u64) && CMD_COPY_BASE[cell].to_u64() == (cc & 24u64)
+            if ic < 8u64 && cc < 16u64 {
+                cell = command(ic, cc, .Implicit) >> 6u64
+                assert cell < 2u64 && CMD_COPY_BASE[cell].to_u64() == (cc & 24u64)
+            }
+        }
+    }
+}
+
+test "brotli distance codes name the distance they stand for" {
+    let ring: [u64; 4] = [100u64, 2u64, 50u64, 9_000u64]
+    let values: Vec<u64> = [v for v in 1u64..=10_000u64]
+    for shift in 14u64..24u64 {
+        for near in 0u64..8u64 { values.push((1u64 << shift) - 4u64 + near) }
+    }
+    for value in values {
+        let d = distance_code(value, ring)
+        let code: u64 = d.code.to_u64()
+        if code < 16u64 {
+            assert ring[DIST_ROFF[code].to_u64()].to_i64() + DIST_DELTA[code].to_i64() == value.to_i64()
+            assert d.nbits == 0u8 && d.extra == 0u32
+            continue
+        }
+        // Only a distance that no shorter form names takes extra bits.
+        for k in 0u64..16u64 { assert ring[DIST_ROFF[k].to_u64()].to_i64() + DIST_DELTA[k].to_i64() != value.to_i64() }
+        let entry: u64 = DIST0_LUT[code - 16u64].to_u64()
+        assert d.nbits.to_u64() == entry & 31u64
+        assert (entry >> 5u64) + d.extra.to_u64() == value && d.extra.to_u64() <= bits_mask(d.nbits.to_u64())
+    }
+}
+
+test "brotli finds a copy of data that matches nothing else" {
+    let raw: Vec<u8> = Vec.filled(600_000u64, 0u8)
+    let rng = std.rand.seeded(0x5eed_0001u64)
+    for i in 0u64..300_000u64 {
+        raw[i] = rng.next().to_u8()
+        raw[300_000u64 + i] = raw[i]
+    }
+    let encoded = compress(raw)
+    assert encoded.len() < 301_000u64
+    assert std.bytes.eq(decompress(encoded, raw.len())?, raw)
+}

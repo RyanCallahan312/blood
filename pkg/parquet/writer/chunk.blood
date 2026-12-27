@@ -305,14 +305,19 @@ priv struct PageEncoder {
     priv first_page: bool = true,
     priv indices: Vec<u32> = [],
     priv used: Vec<bool> = [],
+    /// Most entries the dictionary has had.
+    priv entries: u64 = 0,
     priv index_bytes: u64 = 0,
     priv dictionary_pages: i32 = 0,
     priv other_pages: i32 = 0,
 }
 
-priv fn new_encoder(c: Column, leaf: LeafColumn, plan: ChunkPlan, allow_dictionary: bool) -> PageEncoder {
+/// `expected` guesses how many entries the dictionary will have.
+priv fn new_encoder(c: Column, leaf: LeafColumn, plan: ChunkPlan, allow_dictionary: bool, expected: u64) -> PageEncoder {
     let allowed: bool = allow_dictionary && (plan.column.dictionary || plan.asks_dictionary) && leaf.phys_type != .Boolean && c.values.len() > 0
-    PageEncoder { plan, dictionary: new_dictionary(leaf.phys_type, c.values.width), allows_dictionary: allowed, try_dictionary: allowed }
+    let dictionary = new_dictionary(leaf.phys_type, c.values.width)
+    if allowed { reserve_entries(mut dictionary, expected) }
+    PageEncoder { plan, dictionary: move dictionary, allows_dictionary: allowed, try_dictionary: allowed }
 }
 
 /// What's known of a page before compression, besides its bytes.
@@ -362,6 +367,7 @@ priv fn encode_page(
         e.indices.clear()
         let limit: u64 = std.num.max(1, options.max_dictionary_bytes)
         is_coded = intern_values(mut e.dictionary, c.values, span.values.start, span.values.end, limit, mut e.indices)
+        e.entries = e.dictionary.keys.len()
         if is_coded {
             let width: u64 = std.num.max(1, bits_needed(std.num.max(1, e.dictionary.keys.len()) - 1))
             page.push_byte(width.to_u8())
@@ -439,7 +445,9 @@ priv struct ChunkPages {
     priv index: ColumnIndex,
     priv indexable: bool,
     priv offsets: OffsetIndex,
-    /// Length of the last page's header, which the next one probably shares.
+    /// Length of the last page's header, and of the longer of the last two. The next one is probably as long
+    /// as that, since a checksum now and then takes a byte less.
+    priv last_header: u64 = 0,
     priv header_len: u64 = 0,
 }
 
@@ -552,7 +560,8 @@ priv fn place_page(
         out.push_bytes(header)
         out.push_bytes(body)
     }
-    s.header_len = header.len()
+    s.header_len = std.num.max(s.last_header, header.len())
+    s.last_header = header.len()
     s.offsets.page_locations.push(PageLocation {
         offset: start.to_i64(), compressed_page_size: page_size_i32(header.len() + body_len)?, first_row_index: p.span.rows.start.to_i64(),
     })
@@ -581,15 +590,13 @@ priv fn place_page(
 
 /// Put a header in the `room` bytes at `at`, moving what follows if it doesn't fit exactly.
 priv fn put_header(header: [u8], at: u64, room: u64, mut out: Vec<u8>) {
-    if header.len() == room {
-        let _ = std.slice.copy_bytes(mut out.slice_mut(at, at + room), header)
-        return
+    if header.len() != room {
+        let body: u64 = out.len() - at - room
+        if header.len() > room { out.resize_u8(at + header.len() + body, 0) }
+        out.copy_within(at + header.len(), at + room, body)
+        out.truncate(at + header.len() + body)
     }
-    let body: Vec<u8> = []
-    body.push_bytes(out.view_of()[at + room..out.len()])
-    out.truncate(at)
-    out.push_bytes(header)
-    out.push_bytes(body)
+    let _ = std.slice.copy_bytes(mut out.slice_mut(at, at + header.len()), header)
 }
 
 /// Whether the dictionary made the chunk larger, so that it should start again without one.
@@ -651,7 +658,8 @@ priv fn finish_chunk(move s: ChunkPages, e: PageEncoder, c: Column, leaf: LeafCo
     }
 }
 
-/// Append a whole column chunk to `out`.
+/// Append a whole column chunk to `out`. `entries` is how many the dictionary of the column's last chunk had, or
+/// 0, and this updates it.
 priv fn write_chunk(
     c: Column,
     leaf: LeafColumn,
@@ -660,10 +668,11 @@ priv fn write_chunk(
     mut nonces: Nonces,
     mut scratch: CompressScratch,
     allow_dictionary: bool,
+    mut entries: u64,
     mut out: Vec<u8>,
 ) -> ChunkOutput fails { Error } {
     let plan = plan_chunk(leaf, options)
-    let e = new_encoder(c, leaf, plan, allow_dictionary)
+    let e = new_encoder(c, leaf, plan, allow_dictionary, entries)
     let s = new_pages(e, leaf, options, out.len())
     let raw: Vec<u8> = []
     let packed: Vec<u8> = []
@@ -687,7 +696,8 @@ priv fn write_chunk(
         let body: [u8] = if packing.is_packed { packed } else { raw }
         place_page(mut s, e, p, packing, body, .None, c, leaf, options, cipher, mut nonces, mut scratch, mut out)?
     }
-    if is_dictionary_waste(e, c) { return write_chunk(c, leaf, options, cipher, mut nonces, mut scratch, false, mut out)? }
+    if allow_dictionary { entries = e.entries }
+    if is_dictionary_waste(e, c) { return write_chunk(c, leaf, options, cipher, mut nonces, mut scratch, false, mut entries, mut out)? }
     if s.is_waiting { release_pages(mut s, e, options, cipher, mut nonces, mut scratch, mut out)? }
     finish_chunk(move s, e, c, leaf, options, out.len())
 }
@@ -725,12 +735,13 @@ priv fn write_chunk_parallel(c: Column, leaf: LeafColumn, options: WriteOptions,
     let scratch = new_compress_scratch()
     let size: u64 = plain_size(c.values, RowRange { start: 0, end: c.values.len() })
     if plan.column.codec == .Uncompressed || size < PACK_TILE * 2 {
-        return write_chunk(c, leaf, options, .None, mut nonces, mut scratch, true, mut out)?
+        let entries: u64 = 0
+        return write_chunk(c, leaf, options, .None, mut nonces, mut scratch, true, mut entries, mut out)?
     }
-    let e = new_encoder(c, leaf, plan, true)
+    let e = new_encoder(c, leaf, plan, true, 0)
     let pages = encode_pages(mut e, c, leaf, options)?
     if is_dictionary_waste(e, c) {
-        e = new_encoder(c, leaf, plan, false)
+        e = new_encoder(c, leaf, plan, false, 0)
         pages = encode_pages(mut e, c, leaf, options)?
     }
     let tiles: Vec<RowRange> = []

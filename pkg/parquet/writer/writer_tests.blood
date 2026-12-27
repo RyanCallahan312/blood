@@ -234,6 +234,39 @@ priv fn number_and_text(n: u64) -> Vec<Column> {
     [Column { values: sample_values(.Int32, 0, n), num_rows: n }, Column { values: move text, num_rows: n }]
 }
 
+test "a row group has the same bytes whatever came before it" {
+    let schema: Vec<SchemaElement> = [
+        SchemaElement.group("schema", .Required, 3), SchemaElement.column("a", .Required, .Int64),
+        SchemaElement.column("b", .Required, .ByteArray), SchemaElement.column("c", .Required, .Double),
+    ]
+    let groups: Vec<Vec<Column>> = []
+    for distinct in [90000u64, 7, 90000, 40000, 1] {
+        let a = Column { values: Values.new(.Int64, 0), num_rows: 100000 }
+        let b = Column { values: Values.new(.ByteArray, 0), num_rows: 100000 }
+        let c = Column { values: Values.new(.Double, 0), num_rows: 100000 }
+        for i in 0..100000u64 {
+            let x: u64 = i * 2654435761 % distinct
+            a.values.i64s.push(x.to_i64() * 1000003)
+            b.values.bytes.push_bytes("text ${x}")
+            b.values.offsets.push(b.values.bytes.len())
+            c.values.f64s.push(x.to_f64() / 8.0)
+        }
+        groups.push([move a, move b, move c])
+    }
+    for codec in [CompressionCodec.Uncompressed, .Snappy] {
+        let options = WriteOptions { column: ColumnOptions { codec } }
+        let all = FileWriter.new(schema.clone(), options.clone())?
+        let _ = all.take_output()
+        for g in groups {
+            all.write_row_group(g)?
+            let one = FileWriter.new(schema.clone(), options.clone())?
+            let _ = one.take_output()
+            one.write_row_group(g)?
+            assert all.take_output() == one.take_output()
+        }
+    }
+}
+
 test "uncompressed pages follow each other whatever the length of their headers" {
     for version in [PageVersion.V1, .V2] {
         for nullable in [false, true] {

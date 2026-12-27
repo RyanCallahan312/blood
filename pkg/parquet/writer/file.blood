@@ -17,6 +17,8 @@ pub struct FileWriter {
     /// Rows waiting for `write_batch` to fill a row group.
     priv buffered: Vec<Column> = [],
     priv scratch: CompressScratch,
+    /// How many entries the last dictionary of each column had.
+    priv entries: Vec<u64>,
     priv encryptor: Option<FileEncryptor> = .None,
     priv nonces: Nonces,
 }
@@ -58,6 +60,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
             fail .InvalidArgument { msg: "a sorting column is outside the schema" }
         }
     }
+    let leaf_count: u64 = leaves.len()
     let meta = FileMetaData {
         version: options.file_version,
         schema: move schema,
@@ -79,7 +82,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
     }
     FileWriter {
         options: move options, meta: move meta, out: std.bytes.of_str(magic), scratch: new_compress_scratch(),
-        encryptor: move encryptor, nonces: Nonces { seed: move seed },
+        entries: Vec.filled(leaf_count, 0u64), encryptor: move encryptor, nonces: Nonces { seed: move seed },
     }
 }
 
@@ -226,13 +229,14 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
     let size: u64 = 0
     for c in columns { size += plain_size(c.values, RowRange { start: 0, end: c.values.len() }) }
     // Growing a large buffer copies it, and room that stays unused costs next to nothing.
-    grow_for(mut w.out, std.num.min(size + size / 64, MAX_EARLY_ROOM))
+    let room: u64 = std.num.min(size + size / 64, MAX_EARLY_ROOM)
+    if w.out.cap() - w.out.len() < room { w.out.reserve(std.num.max(room, std.num.max(w.out.len(), std.num.min(w.out.len() * 4, MAX_EARLY_ROOM)))) }
     let made: Vec<PlacedChunk> = []
     for i in 0..columns.len() {
         let leaf = w.meta.leaves[i]
         let base: u64 = w.position()
         let cipher = writer_cipher(w, ordinal, i)?
-        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true, mut w.out)?
+        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true, mut w.entries[i], mut w.out)?
         made.push(PlacedChunk { chunk: move chunk, base })
     }
     for i in 0..columns.len() {

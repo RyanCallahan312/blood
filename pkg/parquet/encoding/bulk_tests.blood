@@ -364,6 +364,89 @@ test "text bounds look past equal beginnings and short strings" {
     assert byte_bounds(v, 0, 200) == (150, 120)
 }
 
+test "integers near each other or far apart get the same entry numbers" {
+    let seed: u64 = 10
+    let high: i64 = std.i64.MAX
+    let low: i64 = std.i64.MIN
+    // Where each run of integers starts, and how far it reaches.
+    let shapes: Vec<Vec<(i64, u64)>> = [
+        [(0, 10)], [(0, 1), (512, 1), (1536, 1), (-512, 1), (-513, 1)], [(-300, 600)], [(5, 900), (2000, 3000)], [(70000, 100), (60000, 9000), (69000, 100)],
+        [(0, 40000), (40000, 30000)], [(0, 1000), (-33000, 2000)], [(0, 1000), (-70000, 5), (0, 1000)],
+        [(1, 5), (1000000, 5), (1, 9)], [(0, 65000), (64000, 3000)], [(-2147483648, 700), (2147483000, 600)],
+        [(high - 2000, 2000), (low, 2000), (high - 3000, 900)], [(low, 1), (high, 1), (0, 1), (low, 1)],
+    ]
+    for shape in shapes {
+        let v = Values.new(.Int64, 0)
+        let w = Values.new(.Int32, 0)
+        for run in shape {
+            for _ in 0..3000u64 {
+                let x: i64 = add_wrapped(run.0, next_random(mut seed) % run.1)
+                v.i64s.push(x)
+                w.i32s.push(x.to_i32())
+            }
+        }
+        let n: u64 = v.len()
+        for x in [move v, move w] {
+            let d = new_dictionary(x.phys_type, 0)
+            let codes: Vec<u32> = []
+            let all: Vec<u32> = []
+            for page in 0..5u64 {
+                assert intern_values(mut d, x, n * page / 5, n * (page + 1) / 5, std.u64.MAX, mut codes)
+                all.append_copy(codes)
+            }
+            assert all.len() == n
+            let numbers: std.Map<u64, u64> = std.Map.new()
+            for i in 0..n {
+                let key: u64 = if x.phys_type == .Int64 { x.i64s[i].to_u64() } else { x.i32s[i].to_u32().to_u64() }
+                let known: u64 = numbers.get(key) ?? numbers.len()
+                assert all[i].to_u64() == known && d.keys[known] == key
+                numbers.insert(key, known)
+            }
+            assert numbers.len() == d.keys.len()
+            let small = new_dictionary(x.phys_type, 0)
+            assert !intern_values(mut small, x, 0, n, d.size - 1, mut codes)
+            assert intern_values(mut new_dictionary(x.phys_type, 0), x, 0, n, d.size, mut codes)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add_wrapped(a: i64, b: u64) -> i64 { a + b.to_i64() }
+
+test "page bounds from a dictionary see entries that come late" {
+    for late in ["a", "l", "z"] {
+        let v = Values.new(.ByteArray, 0)
+        for i in 0..3000u64 {
+            v.bytes.push_bytes(if i == 2990 { late } else if i % 2 == 0 { "k" } else { "m" })
+            v.offsets.push(v.bytes.len())
+        }
+        let d = new_dictionary(.ByteArray, 0)
+        let codes: Vec<u32> = []
+        assert intern_values(mut d, v, 0, 3000, 1000000, mut codes)
+        let used: Vec<bool> = []
+        for to in [100u64, 2990, 2991, 3000] {
+            assert dictionary_bounds(d, codes.view_of()[0..to], .Bytes, mut used) == v.bounds(0, to, .Bytes, false)
+        }
+    }
+}
+
+test "strings that differ only in zeros at the end are different entries" {
+    for round in 0..20u64 {
+        let v = Values.new(.ByteArray, 0)
+        for i in 0..2500u64 {
+            v.bytes.push_bytes("${i / 5 + round * 1000}")
+            for _ in 0..i % 5 { v.bytes.push_byte(0) }
+            v.offsets.push(v.bytes.len())
+        }
+        let d = new_dictionary(.ByteArray, 0)
+        let codes: Vec<u32> = []
+        for _ in 0..2u64 {
+            assert intern_values(mut d, v, 0, 2500, 1000000, mut codes)
+            for i in 0..2500u64 { assert codes[i].to_u64() == i }
+        }
+    }
+}
+
 test "a large dictionary numbers its entries in the order they come" {
     let seed: u64 = 9
     let n: u64 = 300000

@@ -563,6 +563,19 @@ pub fn validate_offsets_i32(offsets: [u8], start_elem: u64, len: u64, max_data_l
     }
     let byte_pos: u64 = (start_elem + 1u64) * 4u64
     let end_byte: u64 = end_slot * 4u64
+    // Compare 256 pairs at a time and look at the outcome afterwards, which compiles to SIMD.
+    while end_byte - byte_pos >= 1024u64 {
+        let some: [u8] = offsets[byte_pos - 4u64..byte_pos + 1024u64]
+        let falls: u32 = 0u32
+        for k in 0..256u64 {
+            let a: i32 = std.bytes.load_i32_le(some, k * 4u64)
+            let b: i32 = std.bytes.load_i32_le(some, k * 4u64 + 4u64)
+            falls |= if b < a { 1u32 } else { 0u32 }
+        }
+        if falls != 0u32 { fail Error.InvalidOffset }
+        byte_pos += 1024u64
+    }
+    prev = std.bytes.load_i32_le(offsets, byte_pos - 4u64)
     while byte_pos < end_byte {
         let cur: i32 = std.bytes.load_i32_le(offsets, byte_pos)
         if cur < prev {

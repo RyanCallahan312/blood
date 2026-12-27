@@ -67,29 +67,58 @@ priv fn keep_present(src: [u8], valid: [bool], width: u64) -> Vec<u8> {
     out
 }
 
-/// Give each absent entry zeros among values of 4 or 8 bytes. `src` has room for one more value at its end.
+/// Give each absent entry zeros among values of 4 or 8 bytes. `src` holds a value for every flag that's set, and
+/// zeros for 64 more.
 @overflow(wrap)
-priv fn spread_present(src: [u8], valid: [bool], width: u64) -> std.bytes.Bytes {
+priv fn spread_present(src: [u8], valid: [bool], width: u64) -> std.bytes.Bytes fails { parquet.Error } {
     let n: u64 = valid.len()
-    let out = std.bytes.Bytes.zeroed(n * width)
+    let out: Vec<u8> = Vec.with_capacity(n * width)
     let at: u64 = 0
-    {
-        let to: [u8] = out.slice_mut(0, n * width)
-        if width == 8 {
-            for i in 0..n {
-                let x: u64 = std.bytes.load_u64_le(src, at)
-                std.bytes.store_u64_le_slice(mut to, i * 8, if valid[i] { x } else { 0 })
-                at += if valid[i] { 8 } else { 0 }
+    let whole: u64 = n / 64
+    let block: [u8; 512] = [0; 512]
+    for g in 0..whole {
+        let flags: [bool] = valid[g * 64..g * 64 + 64]
+        let present: u64 = 0
+        for k in 0..64u64 { present += if flags[k] { 1 } else { 0 } }
+        let next: u64 = 0
+        if at + 64 * width > src.len() { fail .InvalidLevels }
+        if present == 64 {
+            out.push_bytes(src[at..at + 64 * width])
+        } else if width == 8 {
+            let some: [u8] = src[at..at + 512]
+            let values: [u64; 64] = [0; 64]
+            for k in 0..64u64 { values[k] = std.bytes.load_u64_le(some, k * 8) }
+            // A mask instead of a branch, which would often be mispredicted.
+            for k in 0..64u64 {
+                let on: u64 = if flags[k] { 1 } else { 0 }
+                std.bytes.store_u64_le_slice(mut block, k * 8, values[next & 63] & 0 - on)
+                next += on
             }
+            out.push_bytes(block)
         } else {
-            for i in 0..n {
-                let x: u32 = std.bytes.load_u32_le(src, at)
-                std.bytes.store_u32_le_slice(mut to, i * 4, if valid[i] { x } else { 0 })
-                at += if valid[i] { 4 } else { 0 }
+            let some: [u8] = src[at..at + 256]
+            let values: [u32; 64] = [0; 64]
+            for k in 0..64u64 { values[k] = std.bytes.load_u32_le(some, k * 4) }
+            for k in 0..64u64 {
+                let on: u32 = if flags[k] { 1 } else { 0 }
+                std.bytes.store_u32_le_slice(mut block, k * 4, values[next & 63] & 0 - on)
+                next += on.to_u64()
             }
+            out.push_bytes(block[0..256])
+        }
+        at += present * width
+    }
+    for i in whole * 64..n {
+        if at + width > src.len() { fail .InvalidLevels }
+        if valid[i] {
+            out.push_bytes(src[at..at + width])
+            at += width
+        } else {
+            for _ in 0..width { out.push(0) }
         }
     }
-    out
+    if at + 64 * width != src.len() { fail .InvalidLevels }
+    std.bytes.Bytes.from_vec(move out)
 }
 
 /// Numbers of 8 bytes as Arrow stores them, with zeros for absent entries. `bits_of` gives those of a value.
@@ -150,6 +179,28 @@ priv fn spread_offsets(offsets: [u64], valid: [bool]) -> Vec<u64> {
     for i in 0..valid.len() {
         at += if valid[i] { 1 } else { 0 }
         to[i + 1] = offsets[at]
+    }
+    out
+}
+
+/// `spread_offsets` for offsets that are little-endian numbers of 4 bytes.
+@overflow(wrap)
+priv fn spread_narrow_offsets(offsets: [u8], valid: [bool]) -> Vec<u8> {
+    let n: u64 = valid.len()
+    let out: Vec<u8> = Vec.with_capacity((n + 1) * 4)
+    out.push_bytes(offsets[0..4])
+    let block: [u8; 1024] = [0; 1024]
+    let at: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        let count: u64 = std.num.min(n - from, 256)
+        let flags: [bool] = valid[from..from + count]
+        for k in 0..count {
+            at += if flags[k] { 4 } else { 0 }
+            std.bytes.store_u32_le_slice(mut block, k * 4, std.bytes.load_u32_le(offsets, at))
+        }
+        out.push_bytes(block[0..count * 4])
+        from += count
     }
     out
 }

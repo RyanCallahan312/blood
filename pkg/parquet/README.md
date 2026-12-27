@@ -69,6 +69,7 @@ fn prices_in(path: str, name: str) -> Vec<f64> needs { std.sys.Fs } fails { std.
 |---|---|
 | The footer | `read_metadata`, or `read_encrypted_metadata` with keys |
 | A column's values and levels | `read_column` |
+| The same with values in Arrow's layout, for your own conversion | `read_arrow_column` |
 | A column's distinct values, and a code for each value | `read_column_codes` |
 | Structs, lists and maps, for some or all fields | `read_table` |
 | Some rows at a time | `BatchReader`, or `parquet.io.FileReader.batches` |
@@ -115,6 +116,7 @@ These do the same work on every thread that `std.tasks.Tasks` offers:
 | Instead of | Call |
 |---|---|
 | `read_column` for each chunk | `read_columns` with a list of `ChunkRef` |
+| `read_arrow_column` for each chunk | `read_arrow_columns` with a list of `ChunkRef` |
 | `read_table` for each row group | `read_tables` |
 | `write_row_group` for each group | `FileWriter.write_row_groups` |
 | `parquet.arrow.read_batch` for each row group | `parquet.arrow.read_batches` |

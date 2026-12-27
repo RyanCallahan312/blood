@@ -4726,3 +4726,26 @@ test "newer types are validated" {
     let list = ListArray.from_parts(Field.new("item", .Int32, true), false, Buffer.zeroed(4), Array.from_i32s([]), NullBuffer.none(0), 0, 0)?
     assert (try ListArray.into_map(move list, false)) is .Err(.TypeMismatch)
 }
+
+test "offsets that fall are refused wherever they do" {
+    for n in [1u64, 255, 256, 257, 700] {
+        let ends: Vec<u64> = [i * 3 + 5 for i in 0..n + 1]
+        let last: u64 = n * 3 + 5
+        validate_offsets_i32(make_le_bytes(ends, .I32), 0, n, last)?
+        assert (try validate_offsets_i32(make_le_bytes(ends, .I32), 0, n, last - 1)) is .Err(.InvalidOffset)
+        // The first one can be negative or past the end while the rest are fine.
+        for bad in [0xffff_ffffu64, last + 1] {
+            let wrong: Vec<u64> = ends.clone()
+            wrong[0] = bad
+            assert (try validate_offsets_i32(make_le_bytes(wrong, .I32), 0, n, last)) is .Err(.InvalidOffset)
+        }
+        for i in 1..n + 1 {
+            let kept: u64 = ends[i]
+            ends[i] = ends[i - 1] - 1
+            assert (try validate_offsets_i32(make_le_bytes(ends, .I32), 0, n, last)) is .Err(.InvalidOffset)
+            // Offsets before the first one that counts don't matter.
+            if i < n { validate_offsets_i32(make_le_bytes(ends, .I32), i, n - i, last)? }
+            ends[i] = kept
+        }
+    }
+}

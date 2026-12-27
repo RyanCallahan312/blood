@@ -107,6 +107,28 @@ pub fn ColumnReader.new(
     }
 }
 
+/// Return values the way Arrow stores them, and make the column to read them into. Numbers come as little-endian
+/// bytes, and byte arrays have `Values.narrow_offsets`.
+priv fn ColumnReader.use_arrow_layout(mut r: ColumnReader) -> Column {
+    let out = Column.for_leaf(r.leaf)
+    let size: u64 = number_size(r.leaf.phys_type)
+    if size > 0 {
+        out.values = Values { phys_type: .FixedLenByteArray, width: size }
+        r.pending.values = Values { phys_type: .FixedLenByteArray, width: size }
+    }
+    if r.leaf.phys_type == .ByteArray { out.values.narrow_offsets = [0, 0, 0, 0] }
+    out
+}
+
+/// Bytes in a number of this type, or 0 for other types.
+priv fn number_size(pt: PhysicalType) -> u64 {
+    match pt {
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .Boolean | .ByteArray | .Int96 | .FixedLenByteArray => 0,
+    }
+}
+
 priv fn promised_text(cm: ColumnMetaData) -> u64 {
     let .Some(sizes) = cm.size_statistics else { return 0 }
     let .Some(n) = sizes.unencoded_byte_array_data_bytes else { return 0 }
@@ -115,6 +137,9 @@ priv fn promised_text(cm: ColumnMetaData) -> u64 {
 
 /// Most memory to set aside on the footer's word alone, since a damaged file can promise anything.
 priv const MAX_EARLY_ROOM: u64 = 268435456
+
+/// Room at the end of fixed-length values, so that adding some padding doesn't move them.
+priv const SPREAD_SLACK: u64 = 512
 
 /// Make room for the whole chunk, so that adding pages doesn't move what's already there.
 priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
@@ -134,12 +159,12 @@ priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
         .Int64 => grow_for(mut out.values.i64s, slots),
         .Double => grow_for(mut out.values.f64s, slots),
         .ByteArray => {
-            grow_for(mut out.values.offsets, slots)
+            if out.values.narrow_offsets.is_empty() { grow_for(mut out.values.offsets, slots) } else { grow_for(mut out.values.narrow_offsets, slots * 4) }
             grow_for(mut out.values.bytes, std.num.min(r.text_bytes, MAX_EARLY_ROOM) + TEXT_SLACK)
         },
         .Int96 | .FixedLenByteArray => {
             let size: u64 = std.u64.saturating_mul(slots, out.values.width)
-            grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM) + WIDE)
+            grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM) + SPREAD_SLACK)
         },
     }
 }
@@ -503,6 +528,7 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8
         }
         r.rows_done += rows
     }
+    if !out.values.narrow_offsets.is_empty() { narrow_all_offsets(mut out.values) }
     if r.rows_done > r.num_rows { fail .InvalidPage }
 }
 
@@ -652,13 +678,16 @@ priv fn decode_values(
     if count == 0 { return }
     let max_bytes: u64 = limits.max_column_bytes
     // The decoders bound byte columns themselves, where the size depends on the data.
-    let native: u64 = match out.phys_type {
-        .Boolean => 1,
-        .Int32 | .Float => 4,
-        .Int64 | .Double => 8,
-        .ByteArray | .Int96 | .FixedLenByteArray => 0,
-    }
+    let native: u64 = if dictionary.phys_type == .Boolean { 1 } else { number_size(dictionary.phys_type) }
     if native > 0 && count > max_bytes / native - std.num.min(max_bytes / native, out.len()) { fail .SizeLimit }
+    if out.phys_type != dictionary.phys_type && encoding != .Plain && encoding != .PlainDictionary && encoding != .RleDictionary {
+        // Few files have these for numbers, so they take a detour.
+        let numbers = Values.new(dictionary.phys_type, 0)
+        decode_values(encoding, src, count, limits, dictionary, has_dictionary, mut scratch, mut numbers)?
+        numbers.push_plain(0, count, mut out.bytes)
+        out.fixed_count += count
+        return
+    }
     match encoding {
         .Plain => decode_plain(src, count, max_bytes, mut out)?,
         .PlainDictionary | .RleDictionary => {
@@ -763,17 +792,36 @@ pub fn read_column(
     out
 }
 
-/// Do what `read_column` does, decompressing pages on every thread that has nothing else to do.
+/// Do what `read_column` does, but return the values the way Arrow stores them, which saves converting them. Numbers
+/// come as little-endian bytes in a column of `FixedLenByteArray` with their width. Byte arrays come with
+/// `Values.narrow_offsets`. Nothing else in this package takes such a column.
+pub fn read_arrow_column(
+    file: [u8],
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+) -> Column fails { Error } {
+    require_local_chunk(meta, row_group, column)?
+    let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
+    let out = r.use_arrow_layout()
+    read_pages(mut r, file, 0, mut out)?
+    out
+}
+
+/// Do what `read_column` does, or `read_arrow_column` when `for_arrow` is set, decompressing pages on every thread
+/// that has nothing else to do.
 priv fn read_column_parallel(
     file: [u8],
     meta: FileMetaData,
     row_group: u64,
     column: u64,
     move options: ReadOptions,
+    for_arrow: bool,
 ) -> Column needs { std.tasks.Tasks } fails { Error } {
     require_local_chunk(meta, row_group, column)?
     let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
-    let out = Column.for_leaf(meta.leaves[column])
+    let out = if for_arrow { r.use_arrow_layout() } else { Column.for_leaf(meta.leaves[column]) }
     r.unpack_ahead(file, 0)
     read_pages(mut r, file, 0, mut out)?
     out

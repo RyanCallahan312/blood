@@ -298,9 +298,56 @@ priv fn push_dictionary_values<T: std.Copy>(dict: [T], src: [u8], width: u64, co
     }
 }
 
+/// `push_dictionary_values` for numbers of `size` bytes that are wanted as bytes.
+@inline(always)
+@overflow(wrap)
+priv fn push_dictionary_numbers<T: Fixed + std.Copy>(dict: [T], src: [u8], width: u64, count: u64, size: u64, mut out: Vec<u8>) fails { Error } {
+    let r = HybridReader { width, left: count }
+    let codes: [u32; 512] = [0; 512]
+    let block: [u8; 4096] = [0; 4096]
+    let small: bool = is_small_dictionary(dict.len(), width, count)
+    let table: [T; 1024] = [Fixed.zero<T>(); 1024]
+    if small { let _ = std.slice.copy_from(mut table[0..dict.len()], dict) }
+    loop {
+        let n: u64 = match read_batch(mut r, src, BLOCK, mut codes)? {
+            .Run { value, n } => {
+                for i in 0..n { codes[i] = value }
+                n
+            },
+            .Block { n } => n,
+            .Done => return,
+        }
+        if highest_of(codes, n).to_u64() >= dict.len() { fail .InvalidDictionary }
+        if small {
+            // Codes past `n` are stale, but the mask keeps them in bounds.
+            for i in 0..BLOCK { Fixed.store(table[(codes[i] & 1023).to_u64()], mut block, i * size) }
+        } else {
+            for g in 0..n / 8 {
+                let some: [u32] = codes[g * 8..g * 8 + 8]
+                for k in 0..8 { Fixed.store(dict[some[k].to_u64()], mut block, (g * 8 + k) * size) }
+            }
+            for i in n / 8 * 8..n { Fixed.store(dict[codes[i].to_u64()], mut block, i * size) }
+        }
+        grow_for(mut out, n * size)
+        push_block(block, n * size, mut out)
+    }
+}
+
 /// Append `count` dictionary entries, given the page's indices of `width` bits.
 priv fn decode_dictionary_page(dict: Values, src: [u8], width: u64, count: u64, max_bytes: u64, mut out: Values) fails { Error } {
     if width > 32 { fail .InvalidBitWidth { width } }
+    if out.phys_type == .FixedLenByteArray && dict.phys_type != .FixedLenByteArray {
+        // Numbers wanted as bytes.
+        match dict.phys_type {
+            .Int32 => push_dictionary_numbers(dict.i32s.view_of(), src, width, count, 4, mut out.bytes)?,
+            .Int64 => push_dictionary_numbers(dict.i64s.view_of(), src, width, count, 8, mut out.bytes)?,
+            .Float => push_dictionary_numbers(dict.f32s.view_of(), src, width, count, 4, mut out.bytes)?,
+            .Double => push_dictionary_numbers(dict.f64s.view_of(), src, width, count, 8, mut out.bytes)?,
+            _ => fail .InvalidDictionary,
+        }
+        out.fixed_count += count
+        return
+    }
     if dict.phys_type != out.phys_type || dict.width != out.width { fail .InvalidDictionary }
     match out.phys_type {
         .Boolean => push_dictionary_values(dict.bools.view_of(), src, width, count, false, mut out.bools)?,
@@ -339,6 +386,7 @@ priv fn push_small_texts(dict: Values, src: [u8], width: u64, count: u64, max_by
     let entries: u64 = dict.len()
     let lengths: [u64; 1024] = [0; 1024]
     let texts: [u8; 16384] = [0; 16384]
+    let block: [u8; 8208] = [0; 8208]
     for e in 0..entries {
         let text: [u8] = dict.bytes_at(e)
         lengths[e] = text.len()
@@ -356,20 +404,15 @@ priv fn push_small_texts(dict: Values, src: [u8], width: u64, count: u64, max_by
         }
         if highest_of(codes, n).to_u64() >= entries { fail .InvalidDictionary }
         let base: u64 = out.bytes.len()
-        let room: u64 = (n + 1) * WIDE
-        grow_for(mut out.bytes, room)
-        out.bytes.resize_u8(base + room, 0)
         let at: u64 = 0
-        {
-            let to: [u8] = out.bytes.slice_mut(base, base + room)
-            for i in 0..n {
-                let c: u64 = (codes[i] & 1023).to_u64()
-                std.simd.u8x16.store(std.simd.u8x16.load(texts, c * WIDE), mut to, at)
-                at += lengths[c]
-                ends[i & 511] = base + at
-            }
+        for i in 0..n {
+            let c: u64 = (codes[i] & 1023).to_u64()
+            std.simd.u8x16.store(std.simd.u8x16.load(texts, c * WIDE), mut block, at)
+            at += lengths[c]
+            ends[i & 511] = base + at
         }
-        out.bytes.truncate(base + at)
+        grow_for(mut out.bytes, at)
+        push_block(block, at, mut out.bytes)
         if base + at > max_bytes { fail .SizeLimit }
         push_block(ends, n, mut out.offsets)
     }

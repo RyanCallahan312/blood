@@ -372,6 +372,132 @@ test "offsets are narrowed whether there's an even number of them or not" {
     }
 }
 
+/// What `read_batch` gives, by way of Parquet's own values.
+priv fn converted_batch(file: [u8], meta: parquet.FileMetaData, row_group: u64, read: parquet.ReadOptions) -> arrow.RecordBatch fails { parquet.Error } {
+    to_batch(meta, parquet.read_table(file, meta, row_group, [], read)?, ConvertOptions {})?
+}
+
+/// Whether both batches are the same in an Arrow stream, byte for byte.
+priv fn same_columns(a: arrow.RecordBatch, b: arrow.RecordBatch) -> bool fails { arrow.Error } {
+    if a.schema() != b.schema() || a.num_rows() != b.num_rows() { return false }
+    if a.num_columns() == 0 { return true }
+    arrow.write_stream(a.schema(), [a.clone()])?.view_of() == arrow.write_stream(b.schema(), [b.clone()])?.view_of()
+}
+
+test "columns read for Arrow equal those that are converted" {
+    let n: u64 = 3000
+    let shapes: Vec<(parquet.PhysicalType, parquet.Encoding)> = [
+        (.Int32, .Plain), (.Int32, .RleDictionary), (.Int32, .DeltaBinaryPacked), (.Int32, .ByteStreamSplit),
+        (.Int64, .Plain), (.Int64, .RleDictionary), (.Int64, .DeltaBinaryPacked), (.Int64, .ByteStreamSplit),
+        (.Float, .Plain), (.Float, .RleDictionary), (.Float, .ByteStreamSplit),
+        (.Double, .Plain), (.Double, .RleDictionary), (.Double, .ByteStreamSplit),
+        (.ByteArray, .Plain), (.ByteArray, .RleDictionary), (.ByteArray, .DeltaLengthByteArray), (.ByteArray, .DeltaByteArray),
+    ]
+    for (pt, encoding) in shapes {
+        // The share of nulls: none, some, blocks of 64 without any, and all.
+        for nulls in 0..5u64 {
+            // Few distinct values, runs of equal ones, and more than 1,024.
+            for distinct in [7u64, 100000] {
+                let c = parquet.Column { values: parquet.Values.new(pt, 0), num_rows: n }
+                if nulls > 0 { c.max_def = 1 }
+                for i in 0..n {
+                    let valid: bool = nulls == 0 || nulls == 1 || (nulls == 2 && i * 7919 % 11 != 3) || (nulls == 3 && (i / 100 % 3 != 1 || i % 2 == 0))
+                    if nulls > 0 { c.def_levels.push(if valid { 1 } else { 0 }) }
+                    if !valid { continue }
+                    let x: u64 = if i < 500 { 3 } else { i * 2654435761 % 1000003 % distinct }
+                    match pt {
+                        .Int32 => c.values.i32s.push(x.to_i32() * 7 - 1000),
+                        .Int64 => c.values.i64s.push(x.to_i64() * 100000007 - 1000),
+                        .Float => c.values.f32s.push(x.to_f32() / 8.0),
+                        .Double => c.values.f64s.push(x.to_f64() / 8.0),
+                        _ => {
+                            c.values.bytes.push_bytes(if x % 5 == 0 { "" } else if x % 5 == 1 { "a text of more than 16 bytes ${x}" } else { "t${x}" })
+                            c.values.offsets.push(c.values.bytes.len())
+                        },
+                    }
+                }
+                let schema: Vec<parquet.SchemaElement> = [
+                    parquet.SchemaElement.group("schema", .Required, 1), parquet.SchemaElement.column("x", if nulls > 0 { .Optional } else { .Required }, pt),
+                ]
+                let column = parquet.ColumnOptions { encoding: .Some(encoding), codec: if nulls % 2 == 0 { .Uncompressed } else { .Snappy } }
+                let w = parquet.FileWriter.new(move schema, parquet.WriteOptions { max_page_rows: 700, page_version: if distinct == 7 { .V1 } else { .V2 }, column })?
+                w.write_row_group([move c])?
+                let (file, meta) = parquet.FileWriter.finish(move w)?
+                let some: Vec<parquet.RowRange> = [parquet.RowRange { start: 3, end: 5 }, parquet.RowRange { start: 690, end: 1411 }, parquet.RowRange { start: 2999, end: 3000 }]
+                let choices: [Option<Vec<parquet.RowRange>>; 2] = [.None, .Some(move some)]
+                for rows in choices {
+                    let read = parquet.ReadOptions { rows: rows.clone() }
+                    let got = read_batch(file, meta, 0, [], read, ConvertOptions {})?
+                    assert got.num_rows() == (if rows.is_some() { 724 } else { n })
+                    assert same_columns(got, converted_batch(file, meta, 0, read)?)?
+                }
+            }
+        }
+    }
+}
+
+test "numbers and offsets of any length leave room for nulls" {
+    for n in [0u64, 1, 63, 64, 65, 200, 256, 257, 600] {
+        for pattern in 0..4u64 {
+            let valid: Vec<bool> = [pattern == 0 || (pattern == 1 && i % 3 != 1) || (pattern == 2 && i / 64 % 2 == 0) for i in 0..n]
+            for width in [4u64, 8] {
+                let src: Vec<u8> = []
+                let want: Vec<u8> = []
+                let ends: Vec<u8> = [9, 0, 0, 0]
+                let want_ends: Vec<u8> = [9, 0, 0, 0]
+                let end: u32 = 9
+                for i in 0..n {
+                    for k in 0..width { want.push(if valid[i] { (i * 5 + k + 1).to_u8() } else { 0 }) }
+                    if valid[i] {
+                        for k in 0..width { src.push((i * 5 + k + 1).to_u8()) }
+                        end += (i % 7).to_u32()
+                        ends.push_u32_le(end)
+                    }
+                    want_ends.push_u32_le(end)
+                }
+                assert spread_narrow_offsets(ends, valid) == want_ends
+                let short: Vec<u8> = src.clone()
+                src.resize_u8(src.len() + 64 * width, 0)
+                assert spread_present(src, valid, width)?.view_of() == want.view_of()
+                // One value too many or too few.
+                src.resize_u8(src.len() + width, 0)
+                assert (try spread_present(src, valid, width)) is .Err(.InvalidLevels)
+                if short.len() > 0 {
+                    short.resize_u8(short.len() + 63 * width, 0)
+                    assert (try spread_present(short, valid, width)) is .Err(.InvalidLevels)
+                }
+            }
+        }
+    }
+}
+
+test "reading for Arrow keeps the limits" {
+    let n: u64 = 3000
+    for encoding in [parquet.Encoding.Plain, .RleDictionary, .DeltaBinaryPacked] {
+        let c = parquet.Column { values: parquet.Values { phys_type: .Int64, i64s: [(i % 50).to_i64() for i in 0..n] }, num_rows: n }
+        let schema: Vec<parquet.SchemaElement> = [parquet.SchemaElement.group("schema", .Required, 1), parquet.SchemaElement.column("x", .Required, .Int64)]
+        let w = parquet.FileWriter.new(move schema, parquet.WriteOptions { max_page_rows: 700, column: parquet.ColumnOptions { encoding: .Some(encoding) } })?
+        w.write_row_group([move c])?
+        let (file, meta) = parquet.FileWriter.finish(move w)?
+        for (size, fits) in [(n * 8, true), (n * 8 - 1, false)] {
+            let read = parquet.ReadOptions { limits: parquet.Limits { max_column_bytes: size } }
+            let got = try parquet.read_arrow_column(file, meta, 0, 0, read.clone())
+            assert if fits { got.is_ok() } else { got is .Err(.SizeLimit) }
+            assert (try parquet.read_column(file, meta, 0, 0, move read)).is_ok() == fits
+        }
+    }
+}
+
+test "text past what 32-bit offsets reach is refused" {
+    for (last, fits) in [(2147483647u64, true), (2147483648, false)] {
+        assert (try check_offset(last, "x")).is_ok() == fits
+    }
+    // No row, but offsets that start at the end of a huge column.
+    let v = parquet.Values { phys_type: .ByteArray, offsets: [2147483648], narrow_offsets: [0, 0, 0, 0] }
+    let got = try text_array(parquet.Array { node: 1 }, mut v, arrow.Buffer.empty(), .Utf8, false)
+    assert got is .Err(.InvalidArgument(_))
+}
+
 test "every file reads the same on many threads" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let files: u64 = 0
@@ -385,6 +511,9 @@ test "every file reads the same on many threads" {
             for g in 0..meta.row_groups.len() {
                 let want = try read_batch(file, meta, g, [], parquet.ReadOptions {}, ConvertOptions {})
                 let got = try read_batches(file, meta, [g], [], parquet.ReadOptions {}, ConvertOptions {})
+                let converted = try converted_batch(file, meta, g, parquet.ReadOptions {})
+                assert converted.is_ok() == want.is_ok()
+                if move converted is .Ok(c) && want is .Ok(a) { assert same_columns(c, a)? }
                 match want {
                     .Ok(a) => {
                         let b = got?

@@ -536,3 +536,26 @@ test "pages of text stop at the size target" {
         assert next == 1000
     }
 }
+
+test "dictionary entries wanted as bytes match the typed ones, and codes past the end are refused" {
+    for entries in [5u64, 1024, 3000] {
+        let dict = Values { phys_type: .Int32, i32s: [i.to_i32() * 3 - 7 for i in 0..entries] }
+        // A block of codes of 16 bits, for more than one batch.
+        let count: u64 = 1600
+        let src: Vec<u8> = [0x91, 0x03]
+        for i in 0..count { src.push_u16_le((i * 7 % entries).to_u16()) }
+        let typed = Values.new(.Int32, 0)
+        decode_dictionary_page(dict, src, 16, count, std.u64.MAX, mut typed)?
+        let raw = Values { phys_type: .FixedLenByteArray, width: 4 }
+        decode_dictionary_page(dict, src, 16, count, std.u64.MAX, mut raw)?
+        let want: Vec<u8> = []
+        typed.push_plain(0, count, mut want)
+        assert raw.bytes == want && raw.len() == count
+        for at in [0u64, 511, 512, count - 1] {
+            let bad: Vec<u8> = src.clone()
+            bad[2 + at * 2] = (entries & 255).to_u8()
+            bad[3 + at * 2] = (entries >> 8).to_u8()
+            assert (try decode_dictionary_page(dict, bad, 16, count, std.u64.MAX, mut raw)) is .Err(.InvalidDictionary)
+        }
+    }
+}

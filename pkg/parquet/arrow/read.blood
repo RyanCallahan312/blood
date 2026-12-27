@@ -13,11 +13,38 @@ pub fn read_batch(
     read: parquet.ReadOptions,
     options: ConvertOptions,
 ) -> arrow.RecordBatch fails { parquet.Error } {
-    let t = parquet.read_table(file, meta, row_group, fields, read)?
-    let schema = arrow_schema(meta, t.tree, options)?
+    let (tree, leaves) = wanted_fields(meta, fields)?
+    let schema = arrow_schema(meta, tree, options)?
     let columns: Vec<arrow.Array> = []
-    for column in move t.columns { columns.push(into_array(move column, schema.fields[columns.len()])?) }
-    built(try arrow.RecordBatch.with_row_count(move schema, move columns, t.num_rows))?
+    let rows: u64 = 0
+    for k in 0..leaves.len() {
+        let direct: bool = fits_arrow(meta, leaves[k], schema.fields[k])
+        let parts: Vec<parquet.Column> = []
+        for leaf in leaves[k] {
+            parts.push(if direct { parquet.read_arrow_column(file, meta, row_group, leaf, read.clone())? } else { parquet.read_column(file, meta, row_group, leaf, read.clone())? })
+        }
+        let (array, n) = assembled(meta, leaves[k], move parts, schema.fields[k])?
+        rows = n
+        columns.push(move array)
+    }
+    built(try arrow.RecordBatch.with_row_count(move schema, move columns, rows))?
+}
+
+/// The fields to read, and the leaf columns of each.
+priv fn wanted_fields(meta: parquet.FileMetaData, fields: [str]) -> (parquet.SchemaTree, Vec<Vec<u64>>) fails { parquet.Error } {
+    let wanted = parquet.leaves_of(meta, fields)?
+    let tree = parquet.SchemaTree.from_metadata(meta)?
+    let roots: Vec<u64> = []
+    let leaves: Vec<Vec<u64>> = []
+    for root in tree.roots {
+        let under: Vec<u64> = []
+        // As in `parquet.read_table`, a field with a group that has no columns is left out.
+        if !leaves_under(tree, root, mut under) || !wanted.contains(under[0]) { continue }
+        roots.push(root)
+        leaves.push(move under)
+    }
+    tree.roots = move roots
+    (move tree, move leaves)
 }
 
 /// Top-level field `field` of table `table`.
@@ -37,23 +64,12 @@ pub fn read_batches(
     read: parquet.ReadOptions,
     options: ConvertOptions,
 ) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { parquet.Error } {
-    let wanted = parquet.leaves_of(meta, fields)?
-    let tree = parquet.SchemaTree.from_metadata(meta)?
-    let roots: Vec<u64> = []
-    let leaves: Vec<Vec<u64>> = []
-    for root in tree.roots {
-        let under: Vec<u64> = []
-        // As in `read_table`, a field with a group that has no columns is left out.
-        if !leaves_under(tree, root, mut under) || !wanted.contains(under[0]) { continue }
-        roots.push(root)
-        leaves.push(move under)
-    }
-    if roots.is_empty() {
+    let (tree, leaves) = wanted_fields(meta, fields)?
+    if leaves.is_empty() {
         let out: Vec<arrow.RecordBatch> = []
         for g in row_groups { out.push(read_batch(file, meta, g, fields, read, options)?) }
         return out
     }
-    tree.roots = move roots
     let schema = arrow_schema(meta, tree, options)?
     let jobs: Vec<FieldJob> = []
     for row_group in row_groups {
@@ -121,12 +137,48 @@ priv fn read_field(
     field: arrow.Field,
 ) -> (arrow.Array, u64) needs { std.tasks.Tasks } fails { parquet.Error } {
     let groups: Vec<u64> = [row_group]
-    let columns = parquet.read_columns(file, meta, parquet.chunks_of(groups, leaves), read)?
+    let chunks = parquet.chunks_of(groups, leaves)
+    let columns = if fits_arrow(meta, leaves, field) { parquet.read_arrow_columns(file, meta, chunks, read)? } else { parquet.read_columns(file, meta, chunks, read)? }
+    assembled(meta, leaves, move columns, field)?
+}
+
+/// Build one top-level field from its leaf columns, and return its rows as well.
+priv fn assembled(
+    meta: parquet.FileMetaData,
+    leaves: [u64],
+    move columns: Vec<parquet.Column>,
+    field: arrow.Field,
+) -> (arrow.Array, u64) fails { parquet.Error } {
     let t = parquet.assemble_leaves(meta, leaves, move columns)?
     if t.columns.len() != 1 { fail .InvalidLevels }
     let rows: u64 = t.num_rows
     let column = t.columns.pop() catch { std.NotFound { .. } => fail .InvalidLevels, }
     (into_array(move column, field)?, rows)
+}
+
+/// Whether `parquet.read_arrow_column` gives every column of a field what Arrow needs, so that none has to be converted.
+priv fn fits_arrow(meta: parquet.FileMetaData, leaves: [u64], field: arrow.Field) -> bool {
+    let types: Vec<arrow.DataType> = []
+    push_leaf_types(field.data_type, mut types)
+    let fits: bool = types.len() == leaves.len()
+    for k in 0..leaves.len() {
+        if !fits { break }
+        match meta.leaves[leaves[k]].phys_type {
+            .Int32 | .Int64 | .Float | .Double => fits = types[k].primitive_byte_width() is .Some(width) && is_plain(meta.leaves[leaves[k]].phys_type, types[k], width),
+            .ByteArray => fits = types[k] is .Utf8 | .Binary,
+            .Boolean | .Int96 | .FixedLenByteArray => {},
+        }
+    }
+    fits
+}
+
+/// Append the type of each column under a field, in the file's order.
+priv fn push_leaf_types(dt: arrow.DataType, mut out: Vec<arrow.DataType>) {
+    match dt {
+        .Struct { fields } => for f in fields { push_leaf_types(f.data_type, mut out) },
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } | .Map { item, .. } => push_leaf_types(item.view().data_type, mut out),
+        _ => out.push(dt.clone()),
+    }
 }
 
 /// Convert several tables at the same time, using every thread `Tasks` offers.
@@ -173,20 +225,10 @@ priv fn null_buffer(a: parquet.Array, nullable: bool) -> arrow.NullBuffer fails 
 
 priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { parquet.Error } {
     match field.data_type {
-        .Struct { fields } => {
+        .Struct { .. } | .List { .. } | .LargeList { .. } | .Map { .. } => {
             let columns: Vec<arrow.Array> = []
-            for k in 0..a.children.len() { columns.push(to_array(a.children[k], fields[k])?) }
-            .Struct(built(try arrow.StructArray.from_parts(fields.clone(), move columns, null_buffer(a, field.nullable)?, a.len))?)
-        },
-        .List { item } | .LargeList { item } => .List(list_array(a, field, item.view(), to_array(a.children[0], item.view())?)?),
-        .Map { item, keys_sorted } => {
-            for valid in a.children[0].validity { if !valid { fail .Arrow { msg: "${field.name} has a null key" } } }
-            let .Struct { fields } = item.view().data_type else { fail .InvalidLevels }
-            let columns: Vec<arrow.Array> = []
-            for k in 0..a.children.len() { columns.push(to_array(a.children[k], fields[k])?) }
-            let len: u64 = a.children[0].len
-            let entries = built(try arrow.StructArray.from_parts(fields.clone(), move columns, arrow.NullBuffer.none(len), len))?
-            .List(built(try arrow.ListArray.into_map(list_array(a, field, item.view(), .Struct(move entries))?, keys_sorted))?)
+            for k in 0..a.children.len() { columns.push(to_array(a.children[k], child_field(field, k)?)?) }
+            group_array(a, field, move columns)?
         },
         .FixedSizeList { item, list_size } => {
             let size: u64 = list_size.to_u64()
@@ -216,7 +258,7 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
             let raw = std.bytes.Bytes.with_capacity(keys.len() * 4)
             for k in keys { raw.push_u32_le(k) }
             let indexes = built(try arrow.PrimitiveArray.from_parts(
-                .Int32, arrow.Buffer.from_bytes(spread_bytes(a, move raw, 4)), null_buffer(a, field.nullable)?, 0, a.len,
+                .Int32, arrow.Buffer.from_bytes(spread_bytes(a, move raw, 4)?), null_buffer(a, field.nullable)?, 0, a.len,
             ))?
             let all = parquet.Array { node: a.node, len: distinct.len() }
             let values = leaf_array(all, distinct, value_type.view(), false)?
@@ -229,6 +271,39 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
     }
 }
 
+/// Field of child `k` of a struct, list or map.
+priv fn child_field(field: arrow.Field, k: u64) -> arrow.Field fails { parquet.Error } {
+    match field.data_type {
+        .Struct { fields } if k < fields.len() => fields[k].clone(),
+        .List { item } | .LargeList { item } if k == 0 => item.view().to_owned(),
+        .Map { item, .. } => {
+            let .Struct { fields } = item.view().data_type else { fail .InvalidLevels }
+            if k >= fields.len() { fail .InvalidLevels }
+            fields[k].clone()
+        },
+        _ => fail .InvalidLevels,
+    }
+}
+
+/// A struct, list or map whose children are `columns`.
+priv fn group_array(a: parquet.Array, field: arrow.Field, move columns: Vec<arrow.Array>) -> arrow.Array fails { parquet.Error } {
+    match field.data_type {
+        .Struct { fields } => .Struct(built(try arrow.StructArray.from_parts(fields.clone(), move columns, null_buffer(a, field.nullable)?, a.len))?),
+        .Map { item, keys_sorted } => {
+            for valid in a.children[0].validity { if !valid { fail .Arrow { msg: "${field.name} has a null key" } } }
+            let .Struct { fields } = item.view().data_type else { fail .InvalidLevels }
+            let len: u64 = a.children[0].len
+            let entries = built(try arrow.StructArray.from_parts(fields.clone(), move columns, arrow.NullBuffer.none(len), len))?
+            .List(built(try arrow.ListArray.into_map(list_array(a, field, item.view(), .Struct(move entries))?, keys_sorted))?)
+        },
+        .List { item } | .LargeList { item } => {
+            let child = columns.pop() catch { std.NotFound { .. } => fail .InvalidLevels, }
+            .List(list_array(a, field, item.view(), move child)?)
+        },
+        _ => fail .InvalidLevels,
+    }
+}
+
 priv fn list_array(a: parquet.Array, field: arrow.Field, item: arrow.Field, move child: arrow.Array) -> arrow.ListArray fails { parquet.Error } {
     let large: bool = field.data_type is .LargeList { .. }
     let offsets = offset_buffer(a.offsets, large, field.name)?
@@ -236,10 +311,13 @@ priv fn list_array(a: parquet.Array, field: arrow.Field, item: arrow.Field, move
 }
 
 priv fn offset_buffer(offsets: Vec<u64>, large: bool, name: str) -> arrow.Buffer fails { parquet.Error } {
-    if !large && offsets[offsets.len() - 1] > 2147483647 {
-        fail .InvalidArgument { msg: "${name} needs 64-bit offsets; read fewer rows at a time" }
-    }
+    if !large { check_offset(offsets[offsets.len() - 1], name)? }
     arrow.Buffer.from_bytes(offset_bytes(offsets, large))
+}
+
+/// Fail if offsets that go up to `last` don't fit in 32 bits.
+priv fn check_offset(last: u64, name: str) fails { parquet.Error } {
+    if last > 2147483647 { fail .InvalidArgument { msg: "${name} needs 64-bit offsets; read fewer rows at a time" } }
 }
 
 /// Entries of `a` at the positions `from`, which rise and leave none out. `ABSENT` adds an absent entry.
@@ -260,11 +338,11 @@ priv fn spread_entries(a: parquet.Array, from: Vec<u64>) -> parquet.Array {
 }
 
 /// Give each absent entry `width` zero bytes among the values.
-priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64) -> std.bytes.Bytes {
+priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64) -> std.bytes.Bytes fails { parquet.Error } {
     if a.validity.is_empty() { return values }
     if width == 4 || width == 8 {
-        for _ in 0..width { values.push_byte(0) }
-        return spread_present(values.view_of(), a.validity, width)
+        for _ in 0..64 * width / 8 { values.push_u64_le(0) }
+        return spread_present(values.view_of(), a.validity, width)?
     }
     let out = std.bytes.Bytes.zeroed(a.len * width)
     let at: u64 = 0
@@ -285,22 +363,64 @@ priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64)
 }
 
 /// Byte strings that lie in `data` at `offsets`, which only cover the entries that aren't null.
-priv fn text_array(a: parquet.Array, offsets: Vec<u64>, move data: arrow.Buffer, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
+priv fn text_array(a: parquet.Array, mut v: parquet.Values, move data: arrow.Buffer, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
     let kind: arrow.BinaryKind = match dt { .Utf8 => .Utf8, .LargeUtf8 => .LargeUtf8, .Binary => .Binary, _ => .LargeBinary }
     let large: bool = dt is .LargeUtf8 | .LargeBinary
-    let all = if a.validity.is_empty() { offset_buffer(offsets, large, "a column")? }
-        else { offset_buffer(spread_offsets(offsets, a.validity), large, "a column")? }
+    let all = if !v.narrow_offsets.is_empty() {
+        if large || v.len() > a.len { fail .InvalidLevels }
+        check_offset(v.offsets[0], "a column")?
+        let narrow = std.mem.take(mut v.narrow_offsets)
+        arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(if a.validity.is_empty() { move narrow } else { spread_narrow_offsets(narrow, a.validity) }))
+    } else if a.validity.is_empty() {
+        offset_buffer(v.offsets, large, "a column")?
+    } else {
+        offset_buffer(spread_offsets(v.offsets, a.validity), large, "a column")?
+    }
     .Binary(built(try arrow.BinaryArray.from_parts(kind, move all, move data, null_buffer(a, nullable)?, 0, a.len))?)
 }
 
-/// What `to_array` does, but a column of byte strings gives its bytes away instead of copying them.
+/// What `to_array` does, but columns give their bytes away where they can, instead of copying them.
 priv fn into_array(move a: parquet.Array, field: arrow.Field) -> arrow.Array fails { parquet.Error } {
+    if field.data_type is .Struct { .. } | .List { .. } | .LargeList { .. } | .Map { .. } {
+        let columns: Vec<arrow.Array> = []
+        for k in 0..a.children.len() {
+            // `group_array` still needs what remains of the child.
+            let values = std.mem.take(mut a.children[k].values)
+            let children = std.mem.take(mut a.children[k].children)
+            let child = parquet.Array { values: move values, children: move children, ..a.children[k].clone() }
+            columns.push(into_array(move child, child_field(field, k)?)?)
+        }
+        return group_array(a, field, move columns)?
+    }
     if field.data_type is .Utf8 | .LargeUtf8 | .Binary | .LargeBinary {
         let .Some(v) = std.mem.take(mut a.values) else { fail .InvalidLevels }
         let data = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(std.mem.take(mut v.bytes)))
-        return text_array(a, v.offsets, move data, field.data_type, field.nullable)?
+        return text_array(a, mut v, move data, field.data_type, field.nullable)?
+    }
+    if field.data_type.primitive_byte_width() is .Some(width) && a.values is .Some(v) && are_numbers(v, field.data_type, width) {
+        let .Some(taken) = std.mem.take(mut a.values) else { fail .InvalidLevels }
+        return number_array(a, std.mem.take(mut taken.bytes), field.data_type, width, field.nullable)?
     }
     to_array(a, field)?
+}
+
+/// Numbers of `width` bytes that Arrow stores the way they are.
+priv fn number_array(a: parquet.Array, move bytes: Vec<u8>, dt: arrow.DataType, width: u64, nullable: bool) -> arrow.Array fails { parquet.Error } {
+    let data = if a.validity.is_empty() {
+        if bytes.len() != a.len * width { fail .InvalidLevels }
+        std.bytes.Bytes.from_vec(move bytes)
+    } else {
+        // This rarely moves the bytes, because the reader leaves some room.
+        bytes.resize_u8(bytes.len() + 64 * width, 0)
+        spread_present(bytes, a.validity, width)?
+    }
+    .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
+}
+
+/// Whether these are numbers that were read as bytes.
+priv fn are_numbers(v: parquet.Values, dt: arrow.DataType, width: u64) -> bool {
+    if v.phys_type != .FixedLenByteArray || v.width != width || dt is .Float16 | .Interval { .. } { return false }
+    is_plain(if width == 4 { .Int32 } else { .Int64 }, dt, width)
 }
 
 priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
@@ -320,15 +440,17 @@ priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, null
             .Boolean(built(try arrow.BooleanArray.from_parts(bits.finish_buffer(), null_buffer(a, nullable)?, 0, a.len))?)
         },
         .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
-            text_array(a, v.offsets, arrow.Buffer.from_slice(v.bytes), dt, nullable)?
+            let kept = parquet.Values { phys_type: v.phys_type, offsets: v.offsets.clone(), narrow_offsets: v.narrow_offsets.clone() }
+            text_array(a, mut kept, arrow.Buffer.from_slice(v.bytes), dt, nullable)?
         },
         .FixedSizeBinary { byte_width } => {
-            let data = spread_bytes(a, copied(v.bytes), v.width)
+            let data = spread_bytes(a, copied(v.bytes), v.width)?
             .FixedSizeBinary(built(try arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
         },
         _ => {
             let .Some(width) = dt.primitive_byte_width() else { fail .Arrow { msg: "unsupported type" } }
-            let data = if a.validity.is_empty() || !is_plain(v, dt, width) { spread_bytes(a, fixed_values(v, dt, width)?, width) }
+            if are_numbers(v, dt, width) { return number_array(a, v.bytes.clone(), dt, width, nullable)? }
+            let data = if a.validity.is_empty() || !is_plain(v.phys_type, dt, width) { spread_bytes(a, fixed_values(v, dt, width)?, width)? }
                 else { spread_numbers(v, a.validity)? }
             .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
         },
@@ -380,9 +502,9 @@ priv fn fixed_values(v: parquet.Values, dt: arrow.DataType, width: u64) -> std.b
 }
 
 /// Whether Arrow stores these numbers the way they are.
-priv fn is_plain(v: parquet.Values, dt: arrow.DataType, width: u64) -> bool {
+priv fn is_plain(pt: parquet.PhysicalType, dt: arrow.DataType, width: u64) -> bool {
     if dt is .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } { return false }
-    match v.phys_type {
+    match pt {
         .Int32 => width == 4,
         .Int64 | .Float | .Double => true,
         _ => false,

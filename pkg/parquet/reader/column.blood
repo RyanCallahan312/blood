@@ -27,6 +27,8 @@ priv struct PageScratch {
     priv levels: Vec<u32> = [],
     priv ints: Vec<i64> = [],
     priv more_ints: Vec<i64> = [],
+    /// Set when pages give `Column.valid_bits`. It holds a page's values before nulls get their places among them.
+    priv present: Option<Values> = .None,
 }
 
 /// Reads one column chunk. The caller supplies file bytes, so the chunk never has to be in memory all
@@ -115,6 +117,10 @@ priv fn ColumnReader.use_arrow_layout(mut r: ColumnReader) -> Column {
     if size > 0 {
         out.values = Values { phys_type: .FixedLenByteArray, width: size }
         r.pending.values = Values { phys_type: .FixedLenByteArray, width: size }
+        // Levels of a column on its own say no more than which slots hold a value.
+        if r.leaf.max_def == 1 && r.leaf.max_rep == 0 && r.leaf.path.len() == 1 && r.options.rows is .None {
+            r.scratch.present = .Some(out.values.clone())
+        }
     }
     if r.leaf.phys_type == .ByteArray { out.values.narrow_offsets = [0, 0, 0, 0] }
     out
@@ -145,7 +151,7 @@ priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
     // Even the best run-length encoding needs a few bytes for each page.
     if slots > std.u64.saturating_mul(r.end - r.pos, 4096) { return }
     if slots <= MAX_EARLY_ROOM / 2 {
-        if r.leaf.max_def > 0 { grow_for(mut out.def_levels, slots) }
+        if r.scratch.present.is_some() { grow_for(mut out.valid_bits, slots / 8 + 8) } else if r.leaf.max_def > 0 { grow_for(mut out.def_levels, slots) }
         if r.leaf.max_rep > 0 { grow_for(mut out.rep_levels, slots) }
     }
     if slots > MAX_EARLY_ROOM / 8 { return }
@@ -565,11 +571,13 @@ priv fn decode_data_page(
             pos += used
         }
         if out.max_def > 0 {
-            let (used, at_max) = decode_v1_levels(h.def_level_encoding, raw[pos..raw.len()], out.max_def, slots, mut scratch.levels, mut out.def_levels)?
+            let rest: [u8] = raw[pos..raw.len()]
+            let (used, at_max) = if scratch.present.is_some() { decode_v1_bits(h.def_level_encoding, rest, slots, out.num_rows, mut scratch.levels, mut out.valid_bits)? }
+                else { decode_v1_levels(h.def_level_encoding, rest, out.max_def, slots, mut scratch.levels, mut out.def_levels)? }
             pos += used
             present = at_max
         }
-        decode_present(h.encoding, raw[pos..raw.len()], present, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out.values)?
+        decode_slots(h.encoding, raw[pos..raw.len()], present, slots, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out)?
         return count_rows(out, first_level, slots, is_first)?
     }
     let .Some(h) = hdr.data_v2 else { fail .InvalidPage }
@@ -580,10 +588,13 @@ priv fn decode_data_page(
         let _ = decode_levels_rle(body[0..rep_len], out.max_rep, slots, mut out.rep_levels)?
     }
     if out.max_def > 0 {
+        let levels: [u8] = body[rep_len..rep_len + def_len]
         if def_len == 0 && h.num_nulls == 0 {
-            push_repeated(out.max_def.to_u16(), slots, mut out.def_levels)
+            if scratch.present.is_some() { push_set_bits(slots, out.num_rows, mut out.valid_bits) } else { push_repeated(out.max_def.to_u16(), slots, mut out.def_levels) }
+        } else if scratch.present.is_some() {
+            present = decode_level_bits(levels, slots, out.num_rows, mut out.valid_bits)?
         } else {
-            present = decode_levels_rle(body[rep_len..rep_len + def_len], out.max_def, slots, mut out.def_levels)?
+            present = decode_levels_rle(levels, out.max_def, slots, mut out.def_levels)?
         }
     }
     if h.num_nulls.to_u64() != slots - present { fail .InvalidLevels }
@@ -592,10 +603,10 @@ priv fn decode_data_page(
     if h.is_compressed && codec != .Uncompressed {
         if !ready { decompress_page(codec, values, values_size, limits.max_page_bytes, mut scratch.zstd, mut page)? }
         if page.len() != values_size { fail .InvalidPage }
-        decode_present(h.encoding, page, present, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out.values)?
+        decode_slots(h.encoding, page, present, slots, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out)?
     } else {
         if values.len() != values_size { fail .InvalidPage }
-        decode_present(h.encoding, values, present, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out.values)?
+        decode_slots(h.encoding, values, present, slots, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out)?
     }
     let rows: u64 = count_rows(out, first_level, slots, is_first)?
     if rows != h.num_rows.to_u64() { fail .InvalidLevels }
@@ -636,6 +647,60 @@ priv fn decode_v1_levels(
         },
         other => fail .UnsupportedEncoding { code: encoding_code(other) },
     }
+}
+
+/// Do what `decode_v1_levels` does for levels of one bit, but append them to the `start` bits in `out`.
+priv fn decode_v1_bits(
+    encoding: Encoding,
+    src: [u8],
+    count: u64,
+    start: u64,
+    mut scratch: Vec<u32>,
+    mut out: Vec<u8>,
+) -> (u64, u64) fails { Error } {
+    if encoding == .Rle {
+        if src.len() < 4 { fail .Truncated }
+        let n: u64 = std.bytes.load_u32_le(src, 0).to_u64()
+        if n > src.len() - 4 { fail .Truncated }
+        return (n + 4, decode_level_bits(src[4..4 + n], count, start, mut out)?)
+    }
+    let levels: Vec<u16> = []
+    let (used, set) = decode_v1_levels(encoding, src, 1, count, mut scratch, mut levels)?
+    push_level_bits(levels, start, mut out)
+    (used, set)
+}
+
+/// Append a page's values. They leave out nulls, except in a column with `valid_bits`, where nulls get zeros.
+priv fn decode_slots(
+    encoding: Encoding,
+    src: [u8],
+    present: u64,
+    slots: u64,
+    limits: Limits,
+    dictionary: Values,
+    has_dictionary: bool,
+    mut coder: Option<Coder>,
+    mut scratch: PageScratch,
+    mut out: Column,
+) fails { Error } {
+    if present == slots || scratch.present.is_none() {
+        decode_present(encoding, src, present, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out.values)?
+        return
+    }
+    let width: u64 = out.values.width
+    if slots > limits.max_column_bytes / width || out.values.bytes.len() > limits.max_column_bytes - slots * width { fail .SizeLimit }
+    if encoding == .Plain {
+        require_fixed(src, present, width)?
+        push_spread(src[0..present * width], out.valid_bits, out.num_rows, slots, width, mut out.values.bytes)
+    } else {
+        let taken = std.mem.take(mut scratch.present)
+        let .Some(some) = move taken else { return }
+        some.clear()
+        decode_values(encoding, src, present, limits, dictionary, has_dictionary, mut scratch, mut some)?
+        push_spread(some.bytes, out.valid_bits, out.num_rows, slots, width, mut out.values.bytes)
+        scratch.present = .Some(move some)
+    }
+    out.values.fixed_count += slots
 }
 
 /// Append a page's present values, or their codes when there's a `coder`.
@@ -791,7 +856,8 @@ pub fn read_column(
 
 /// Do what `read_column` does, but return the values the way Arrow stores them, which saves converting them. Numbers
 /// come as little-endian bytes in a column of `FixedLenByteArray` with their width. Byte arrays come with
-/// `Values.narrow_offsets`. Nothing else in this package takes such a column.
+/// `Values.narrow_offsets`. A top-level column of numbers that can be null comes with `Column.valid_bits`, unless
+/// `options` picks rows. Nothing else in this package takes such a column.
 pub fn read_arrow_column(
     file: [u8],
     meta: FileMetaData,

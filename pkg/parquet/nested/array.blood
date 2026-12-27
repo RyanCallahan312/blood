@@ -267,6 +267,7 @@ pub fn assemble_leaves(meta: FileMetaData, leaves: [u64], move columns: Vec<Colu
     let num_rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
     let k: u64 = 0
     for c in move columns {
+        if !c.valid_bits.is_empty() { fail .InvalidArgument { msg: "columns from `read_arrow_column` can't be assembled" } }
         while all.len() < leaves[k] { all.push(.None) }
         all.push(.Some(move c))
         k += 1

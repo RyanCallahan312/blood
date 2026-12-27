@@ -126,9 +126,48 @@ test "one-bit levels match a plain decoder for any mix of runs, whole or damaged
                 assert [x.to_u32() for x in fast.view_of()[1..fast.len()]] == slow
                 assert set == slow.count({ x => x == 1 })
             }
+            // As bits, after any number of others.
+            let before: u64 = next_random(mut seed) % 70
+            let want: Vec<u8> = Vec.filled((before + count + 7) / 8, 0u8)
+            for i in 0..before { if i % 3 == 0 { want[i / 8] = want[i / 8] | 1u8 << (i % 8).to_u8() } }
+            let bits: Vec<u8> = want.view_of()[0..(before + 7) / 8].to_vec()
+            let packed = try decode_level_bits(bytes, count, before, mut bits)
+            assert packed.is_ok() == is_right
+            if packed is .Ok(set) {
+                for i in 0..count { if slow[i] == 1 { want[(before + i) / 8] = want[(before + i) / 8] | 1u8 << ((before + i) % 8).to_u8() } }
+                assert bits == want
+                assert set == slow.count({ x => x == 1 })
+            }
         }
     }
     assert accepted > 600
+}
+
+test "numbers get zeros between them wherever the bits start" {
+    let seed: u64 = 12
+    for n in [0u64, 1, 31, 32, 33, 64, 200, 600] {
+        for start in [0u64, 1, 5, 8, 63] {
+            for density in [0u64, 50, 90, 100] {
+                let bits: Vec<u8> = Vec.filled((start + n + 7) / 8, 0u8)
+                let flags: Vec<bool> = [next_random(mut seed) % 100 < density for _ in 0..n]
+                for i in 0..n { if flags[i] { bits[(start + i) / 8] = bits[(start + i) / 8] | 1u8 << ((start + i) % 8).to_u8() } }
+                for width in [4u64, 8] {
+                    let src: Vec<u8> = []
+                    let want: Vec<u8> = [9]
+                    for i in 0..n {
+                        for _ in 0..width {
+                            let b: u8 = (next_random(mut seed) & 255).to_u8()
+                            if flags[i] { src.push(b) }
+                            want.push(if flags[i] { b } else { 0 })
+                        }
+                    }
+                    let out: Vec<u8> = [9]
+                    push_spread(src, bits, start, n, width, mut out)
+                    assert out == want
+                }
+            }
+        }
+    }
 }
 
 test "PLAIN numbers go after what is already there" {

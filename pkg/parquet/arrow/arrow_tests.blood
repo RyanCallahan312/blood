@@ -558,3 +558,17 @@ test "the README's multi-core example keeps the rows" {
         assert same_rows(a, b)?
     }
 }
+
+test "nulls in a field that has none by its schema are refused" {
+    let schema: Vec<parquet.SchemaElement> = [parquet.SchemaElement.group("schema", .Required, 1), parquet.SchemaElement.column("x", .Optional, .Int32)]
+    for (nulls, fits) in [(0u64, true), (1, false)] {
+        let c = parquet.Column { values: parquet.Values { phys_type: .Int32, i32s: Vec.filled(4 - nulls, 7) }, def_levels: [1, 1, 1, if nulls > 0 { 0 } else { 1 }], max_def: 1, num_rows: 4 }
+        let w = parquet.FileWriter.new(schema.clone(), parquet.WriteOptions {})?
+        w.write_row_group([move c])?
+        let (file, meta) = parquet.FileWriter.finish(move w)?
+        // As damaged files can, leave out the repetition.
+        meta.schema[1].repetition = .None
+        let got = try read_batch(file, meta, 0, [], parquet.ReadOptions {}, ConvertOptions {})
+        assert if fits { got.is_ok() } else { got is .Err(.InvalidLevels) }
+    }
+}

@@ -111,10 +111,13 @@ pub fn Values.bytes_at(v: Values, i: u64) -> [u8] from { v } {
 @derive(Eq, Show)
 pub struct Column {
     pub values: Values,
-    /// One level for each value or null, or empty when the column can't hold nulls.
+    /// One level for each value or null, or empty when the column can't hold nulls or has `valid_bits`.
     pub def_levels: Vec<u16> = [],
     /// One level for each value or null, or empty when the column isn't repeated.
     pub rep_levels: Vec<u16> = [],
+    /// Which slots hold a value, a bit for each, which only `read_arrow_column` returns. `values` then has zeros
+    /// for nulls.
+    pub valid_bits: Vec<u8> = [],
     pub max_def: u64 = 0,
     pub max_rep: u64 = 0,
     pub num_rows: u64 = 0,
@@ -129,21 +132,28 @@ pub fn Column.clear(mut c: Column) {
     c.values.clear()
     c.def_levels.clear()
     c.rep_levels.clear()
+    c.valid_bits.clear()
     c.num_rows = 0
 }
 
 /// Number of values and nulls together.
 pub fn Column.num_slots(c: Column) -> u64 {
-    if c.max_def > 0 { c.def_levels.len() } else { c.values.len() }
+    if c.max_def > 0 && c.valid_bits.is_empty() { c.def_levels.len() } else { c.values.len() }
 }
 
 pub fn Column.null_count(c: Column) -> u64 {
+    if !c.valid_bits.is_empty() {
+        let present: u64 = 0
+        for b in c.valid_bits { present += b.popcount().to_u64() }
+        return c.values.len() - present
+    }
     c.num_slots() - c.values.len()
 }
 
 /// Whether each slot holds a value and not a null. In a column that isn't repeated, slot `i` is row `i`.
 pub fn Column.validity(c: Column) -> Vec<bool> {
     if c.max_def == 0 { return Vec.filled(c.values.len(), true) }
+    if !c.valid_bits.is_empty() { return [(c.valid_bits[i / 8] >> (i % 8).to_u8()) & 1 == 1 for i in 0..c.values.len()] }
     let top: u16 = c.max_def.to_u16()
     [level == top for level in c.def_levels]
 }
@@ -151,7 +161,7 @@ pub fn Column.validity(c: Column) -> Vec<bool> {
 /// Values with an entry for every slot, so that they line up with `validity`. A null's entry is zero,
 /// `false`, or empty for a byte string.
 pub fn Column.padded_values(c: Column) -> Values {
-    if c.null_count() == 0 { return c.values.clone() }
+    if c.null_count() == 0 || !c.valid_bits.is_empty() { return c.values.clone() }
     let top: u16 = c.max_def.to_u16()
     let v = c.values
     let out = Values { phys_type: v.phys_type, width: v.width }

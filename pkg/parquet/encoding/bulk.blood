@@ -587,6 +587,216 @@ priv fn decode_bit_levels(src: [u8], count: u64, mut out: Vec<u16>) -> u64 fails
     set
 }
 
+/// Bits on their way to a list of bytes, least significant bit first.
+priv struct BitSink {
+    /// Whole words, and room for the next one.
+    priv block: [u8; 520] = [0; 520],
+    priv at: u64 = 0,
+    /// Bits that don't fill a word yet, and how many there are.
+    priv last: u64 = 0,
+    priv fill: u64 = 0,
+}
+
+/// Go on after the first `start` bits of `out`, which end in its last byte, with room for `count` more.
+@overflow(wrap)
+priv fn bits_after(start: u64, count: u64, mut out: Vec<u8>) -> BitSink {
+    grow_for(mut out, count / 8 + 2)
+    let s = BitSink { fill: start & 7 }
+    if s.fill > 0 {
+        s.last = out[out.len() - 1].to_u64()
+        out.truncate(out.len() - 1)
+    }
+    s
+}
+
+/// Append the lowest `n` bits of `word`, from 1 to 64. The others have to be 0.
+@inline(always)
+@overflow(wrap)
+priv fn BitSink.push(mut s: BitSink, word: u64, n: u64, mut out: Vec<u8>) {
+    let all: u64 = s.last | word << s.fill
+    std.bytes.store_u64_le_slice(mut s.block, s.at & 511, all)
+    let full: u64 = 0 - (s.fill + n >> 6)
+    // Shifting by 64 in one go would do nothing.
+    s.last = (all & ~full) | ((word >> 1 >> (63 - s.fill)) & full)
+    s.at += full & 8
+    s.fill = (s.fill + n) & 63
+    if s.at == 512 {
+        push_block(s.block, 512, mut out)
+        s.at = 0
+    }
+}
+
+@overflow(wrap)
+priv fn BitSink.finish(mut s: BitSink, mut out: Vec<u8>) {
+    std.bytes.store_u64_le_slice(mut s.block, s.at, s.last)
+    push_block(s.block, s.at + (s.fill + 7) / 8, mut out)
+}
+
+/// Append levels of one bit from a hybrid stream to the `start` bits in `out`. Returns how many are 1.
+@overflow(wrap)
+priv fn decode_level_bits(src: [u8], count: u64, start: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let s = bits_after(start, count, mut out)
+    let left: u64 = count
+    let pos: u64 = 0
+    let set: u64 = 0
+    while left > 0 {
+        // As in `decode_bit_levels`, decode short runs and packed groups without branching on which it is.
+        while pos + 9 <= src.len() {
+            let head: u64 = src[pos].to_u64()
+            let is_packed: bool = head & 1 == 1
+            let next: u64 = std.bytes.load_u64_le(src, pos + 1)
+            let n: u64 = if is_packed { (head >> 1) * 8 } else { head >> 1 }
+            let same: u64 = if next & 1 == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+            let is_valid: bool = is_packed || next & 255 <= 1
+            if head >= 128 || n > 64 || n == 0 || n > left || !is_valid { break }
+            let word: u64 = (if is_packed { next } else { same }) & (0xffff_ffff_ffff_ffff >> (64 - n))
+            set += word.popcount()
+            s.push(word, n, mut out)
+            left -= n
+            pos += if is_packed { 1 + (head >> 1) } else { 2 }
+        }
+        if left == 0 { break }
+        match read_rle_chunk(src, mut pos, 1, 1, left)? {
+            .Run { take, val } => {
+                if val > 1 { fail .InvalidLevels }
+                let run: u64 = take
+                left -= run
+                set += run * val.to_u64()
+                let same: u64 = if val == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+                while run > 0 {
+                    let n: u64 = std.num.min(run, 64)
+                    s.push(same >> (64 - n), n, mut out)
+                    run -= n
+                }
+            },
+            .BitPacked { groups } => {
+                let bytes: [u8] = src[pos..pos + groups]
+                pos += groups
+                let i: u64 = 0
+                while i < groups && left > 0 {
+                    let n: u64 = std.num.min(std.num.min((groups - i) * 8, 64), left)
+                    let word: u64 = load_part(bytes, i) & (0xffff_ffff_ffff_ffff >> (64 - n))
+                    set += word.popcount()
+                    s.push(word, n, mut out)
+                    left -= n
+                    i += 8
+                }
+            },
+        }
+    }
+    s.finish(mut out)
+    set
+}
+
+/// Append levels of 0 and 1 to the `start` bits in `out`.
+priv fn push_level_bits(levels: [u16], start: u64, mut out: Vec<u8>) {
+    let s = bits_after(start, levels.len(), mut out)
+    for level in levels { s.push(level.to_u64(), 1, mut out) }
+    s.finish(mut out)
+}
+
+/// Append `count` bits that are 1 to the `start` bits in `out`.
+@overflow(wrap)
+priv fn push_set_bits(count: u64, start: u64, mut out: Vec<u8>) {
+    let s = bits_after(start, count, mut out)
+    let left: u64 = count
+    while left > 0 {
+        let n: u64 = std.num.min(left, 64)
+        s.push(0xffff_ffff_ffff_ffff >> (64 - n), n, mut out)
+        left -= n
+    }
+    s.finish(mut out)
+}
+
+/// The 8 bytes from `at` on as a number, with zeros after the end of `src`.
+@inline(always)
+@overflow(wrap)
+priv fn load_part(src: [u8], at: u64) -> u64 {
+    if at + 8 <= src.len() { return std.bytes.load_u64_le(src, at) }
+    let out: u64 = 0
+    for i in at..src.len() { out = out | src[i].to_u64() << ((i - at) * 8) }
+    out
+}
+
+/// For each set of flags of adjacent slots, the byte of the next values that each of their 16 bytes takes. There
+/// are 4 sets of two flags for `width` 8 and 16 of four for `width` 4. 255 gives a zero.
+priv fn spread_masks(width: u64) -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    let slots: u64 = 16 / width
+    for set in 0..1u64 << slots {
+        let from: u64 = 0
+        for i in 0..slots {
+            if (set >> i) & 1 == 1 {
+                for k in 0..width { out[set * 16 + i * width + k] = (from + k).to_u8() }
+                from += width
+            }
+        }
+    }
+    out
+}
+
+priv const LONG_MASKS: [u8; 256] = spread_masks(8)
+priv const INT_MASKS: [u8; 256] = spread_masks(4)
+
+/// Append numbers of 4 or 8 bytes, with zeros where a bit isn't set. `src` has a number for each of the `count` bits
+/// from `start` on that is.
+@overflow(wrap)
+priv fn push_spread(src: [u8], bits: [u8], start: u64, count: u64, width: u64, mut out: Vec<u8>) {
+    grow_for(mut out, count * width)
+    let block: [u8; 256] = [0; 256]
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let bit: u64 = start + i
+        let n: u64 = std.num.min(count - i, 32)
+        let set: u64 = (load_part(bits, bit >> 3) >> (bit & 7)) & (0xffff_ffffu64 >> (32 - n))
+        let found: u64 = set.popcount()
+        if at + 264 <= src.len() {
+            let some: [u8] = src[at..at + 264]
+            if width == 8 { spread_32_longs(some, set, mut block) } else { spread_32_ints(some, set, mut block) }
+        } else {
+            let from: u64 = at
+            for k in 0..n * width { block[k] = 0 }
+            for k in 0..n {
+                if (set >> k) & 1 == 1 {
+                    for b in 0..width { block[k * width + b] = src[from + b] }
+                    from += width
+                }
+            }
+        }
+        push_block(block, n * width, mut out)
+        at += found * width
+        i += n
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread_32_longs(src: [u8], set: u64, mut block: [u8; 256]) {
+    let rest: u64 = set
+    // At 32 there are no numbers left, so what's read then doesn't matter.
+    let next: u64 = 0
+    for k in 0..16u64 {
+        let mask = std.simd.u8x16.load_slice(LONG_MASKS, (rest & 3) * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, (next & 31) * 8), mask), mut block, k * 16)
+        next += (rest & 1) + (rest >> 1 & 1)
+        rest = rest >> 2
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread_32_ints(src: [u8], set: u64, mut block: [u8; 256]) {
+    let rest: u64 = set
+    let next: u64 = 0
+    for k in 0..8u64 {
+        let mask = std.simd.u8x16.load_slice(INT_MASKS, (rest & 15) * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, (next & 31) * 4), mask), mut block, k * 16)
+        next += (rest & 15).popcount()
+        rest = rest >> 4
+    }
+}
+
 /// Append the first `BITS_BLOCK` levels and move the rest to the front.
 @inline(always)
 @overflow(wrap)

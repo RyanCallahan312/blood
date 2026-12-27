@@ -356,10 +356,83 @@ pub fn FileWriter.write_row_groups(mut w: FileWriter, groups: [Vec<Column>]) nee
         (job.place, try make_chunk(groups[c.row_group][c.column], leaves[c.column], lengths[c.column], options))
     })?
     w.flush()?
-    let columns: u64 = leaves.len()
+    w.place_chunks([if g.is_empty() { 0 } else { g[0].num_rows } for g in groups], move made)
+}
+
+/// Encodes the fields of row groups away from the file, so that threads can share the work. `FileWriter.encoder`
+/// makes one.
+pub struct FieldEncoder {
+    priv leaves: Vec<LeafColumn>,
+    /// Length of each leaf column's vectors, or 0.
+    priv lengths: Vec<u64>,
+    priv options: WriteOptions,
+    /// The first leaf column of each top-level field, and the end.
+    priv firsts: Vec<u64>,
+}
+
+/// A field of a row group, ready for `FileWriter.append_fields`.
+pub struct EncodedField {
+    priv field: u64,
+    priv rows: u64,
+    priv chunks: Vec<LooseChunk>,
+}
+
+/// An encoder for this file, or `.None` if it's encrypted, because then its nonces come from a counter.
+pub fn FileWriter.encoder(w: FileWriter) -> Option<FieldEncoder> fails { Error } {
+    if w.encryptor.is_some() { return .None }
+    let tree = w.tree()?
+    let firsts: Vec<u64> = [tree.first_leaf(root) ?? 0 for root in tree.roots]
+    firsts.push(w.meta.leaves.len())
+    .Some(FieldEncoder {
+        leaves: w.meta.leaves.clone(), lengths: vector_lengths(w.meta.schema, w.meta.leaves), options: w.options.clone(), firsts: move firsts,
+    })
+}
+
+/// Encode top-level field `field` of a row group with `rows` rows, from the columns that `shred_field` returns.
+pub fn FieldEncoder.encode(e: FieldEncoder, field: u64, columns: [Column], rows: u64) -> EncodedField needs { std.tasks.Tasks } fails { Error } {
+    if field + 1 >= e.firsts.len() { fail .InvalidArgument { msg: "there is no field ${field}" } }
+    let first: u64 = e.firsts[field]
+    if first + columns.len() != e.firsts[field + 1] {
+        fail .InvalidArgument { msg: "expected ${e.firsts[field + 1] - first} columns but got ${columns.len()}" }
+    }
+    for c in columns { if c.num_rows != rows { fail .InvalidArgument { msg: "columns have different row counts" } } }
+    let out = EncodedField { field, rows, chunks: [] }
+    if columns.len() == 1 {
+        out.chunks.push(make_chunk(columns[0], e.leaves[first], e.lengths[first], e.options)?)
+        return out
+    }
+    let places: Vec<u64> = [i for i in 0..columns.len()]
+    let done = std.tasks.par_map_dynamic(places, 1) { i => try make_chunk(columns[i], e.leaves[first + i], e.lengths[first + i], e.options) }
+    for chunk in move done { out.chunks.push((move chunk)?) }
+    out
+}
+
+/// Append row groups. `fields` comes from this file's encoder, and has every field of the first group in order, then
+/// those of the next. The file is the same as after a `write_row_group` for each.
+pub fn FileWriter.append_fields(mut w: FileWriter, move fields: Vec<EncodedField>) needs { std.tasks.Tasks } fails { Error } {
+    let wide: u64 = w.tree()?.roots.len()
+    let rows: Vec<u64> = []
+    let made: Vec<LooseChunk> = []
+    let at: u64 = 0
+    for f in move fields {
+        if at == 0 { rows.push(f.rows) }
+        if f.field != at || f.rows != rows[rows.len() - 1] {
+            fail .InvalidArgument { msg: "expected field ${at} with ${rows[rows.len() - 1]} rows but got field ${f.field} with ${f.rows}" }
+        }
+        made.append_move(move f.chunks)
+        at = if at + 1 == wide { 0 } else { at + 1 }
+    }
+    if at != 0 { fail .InvalidArgument { msg: "a row group has ${at} of ${wide} fields" } }
+    w.flush()?
+    w.place_chunks(rows, move made)
+}
+
+/// Append finished chunks of row groups with these rows.
+priv fn FileWriter.place_chunks(mut w: FileWriter, rows: [u64], move made: Vec<LooseChunk>) needs { std.tasks.Tasks } {
+    let columns: u64 = w.meta.leaves.len()
     // A group's chunks come first, then its bloom filters.
     let parts: Vec<Part> = []
-    for g in 0..groups.len() {
+    for g in 0..rows.len() {
         for i in 0..columns { parts.push(Part { chunk: g * columns + i, is_bloom: false }) }
         for i in 0..columns { parts.push(Part { chunk: g * columns + i, is_bloom: true }) }
     }
@@ -375,12 +448,12 @@ pub fn FileWriter.write_row_groups(mut w: FileWriter, groups: [Vec<Column>]) nee
             bloom_at: base + starts[first + columns + i], bloom_len: m.bloom.len(),
         })
         if placed.len() == columns {
-            w.add_row_group(groups[g][0].num_rows, base + starts[first], std.mem.take(mut placed))
+            w.add_row_group(rows[g], base + starts[first], std.mem.take(mut placed))
             g += 1
         }
     }
     // Only a schema without columns leaves groups over.
-    while g < groups.len() {
+    while g < rows.len() {
         w.add_row_group(0, base, [])
         g += 1
     }

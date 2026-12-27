@@ -17,32 +17,79 @@ pub fn write_batch(mut w: parquet.FileWriter, batch: arrow.RecordBatch) fails { 
 priv struct FieldRef {
     priv batch: u64,
     priv field: u64,
+    /// Bytes it goes through, roughly.
+    priv size: u64,
+    /// Position of its result.
+    priv place: u64,
 }
 
 /// Write each batch as a row group of its own, using every thread `Tasks` offers. The file is the same as when
 /// `FileWriter.flush` follows each `write_batch`. If any batch fails, none are written.
 pub fn write_batches(mut w: parquet.FileWriter, batches: [arrow.RecordBatch]) needs { std.tasks.Tasks } fails { parquet.Error } {
     let tree = w.tree()?
+    let leaves: Vec<parquet.LeafColumn> = [leaf.clone() for leaf in w.leaves()]
     let jobs: Vec<FieldRef> = []
     for batch in 0..batches.len() {
         check_width(tree, batches[batch])?
         // A batch without rows gets no row group.
         if batches[batch].num_rows() == 0 { continue }
-        for field in 0..tree.roots.len() { jobs.push(FieldRef { batch, field }) }
-    }
-    let groups: Vec<Vec<parquet.Column>> = []
-    {
-        let leaves = w.leaves()
-        let done = std.tasks.par_map_dynamic(jobs, 1) { j => try field_columns(leaves, tree, j.field, batches[j.batch]) }
-        let at: u64 = 0
-        for columns in move done {
-            if jobs[at].field == 0 { groups.push([]) }
-            let some = columns?
-            for c in move some { groups[groups.len() - 1].push(move c) }
-            at += 1
+        for field in 0..tree.roots.len() {
+            jobs.push(FieldRef { batch, field, size: rough_size(batches[batch].column(field)), place: jobs.len() })
         }
     }
-    w.write_row_groups(groups)?
+    let .Some(encoder) = w.encoder()? else {
+        let groups: Vec<Vec<parquet.Column>> = []
+        let done = std.tasks.par_map_dynamic(jobs, 1) { j => try field_columns(leaves, tree, j.field, batches[j.batch]) }
+        for columns in move done {
+            if groups.is_empty() || groups[groups.len() - 1].len() == leaves.len() { groups.push([]) }
+            groups[groups.len() - 1].append_move((move columns)?)
+        }
+        w.write_row_groups(groups)?
+        return
+    }
+    // Start with the largest, so that none of them runs on alone at the end.
+    jobs.sort_by({ a, b => b.size.cmp(a.size) })
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j => (j.place, try encode_field(encoder, leaves, tree, j.field, batches[j.batch])) }
+    done.sort_by({ a, b => a.0.cmp(b.0) })
+    let fields: Vec<parquet.EncodedField> = []
+    for d in move done {
+        let (_, field) = move d
+        fields.push((move field)?)
+    }
+    w.append_fields(move fields)?
+}
+
+/// Convert and encode a field in one go, so that fewer of them take memory at the same time.
+priv fn encode_field(
+    encoder: parquet.FieldEncoder,
+    leaves: [parquet.LeafColumn],
+    tree: parquet.SchemaTree,
+    k: u64,
+    batch: arrow.RecordBatch,
+) -> parquet.EncodedField needs { std.tasks.Tasks } fails { parquet.Error } {
+    encoder.encode(k, field_columns(leaves, tree, k, batch)?, batch.num_rows())?
+}
+
+/// Bytes of an array's values, more or less.
+priv fn rough_size(a: arrow.Array) -> u64 {
+    match a {
+        .Boolean(_) | .Null(_) => a.len() / 8,
+        .Primitive(p) => a.len() * p.byte_width(),
+        .FixedSizeBinary(b) => a.len() * b.byte_width(),
+        .Binary(b) => {
+            if a.len() == 0 { return 0 }
+            let ends: [u8] = b.offsets_bytes()
+            a.len() * 8 + offset_at(ends, b.offset() + a.len(), b.is_large()) - offset_at(ends, b.offset(), b.is_large())
+        },
+        .Dictionary(_) => a.len() * 8,
+        .List(l) => a.len() * 8 + rough_size(l.values()),
+        .FixedSizeList(l) => rough_size(l.values()),
+        .Struct(s) => {
+            let size: u64 = 0
+            for k in 0..s.num_fields() { size += rough_size(s.column(k)) }
+            size
+        },
+    }
 }
 
 priv fn field_columns(leaves: [parquet.LeafColumn], tree: parquet.SchemaTree, k: u64, batch: arrow.RecordBatch) -> Vec<parquet.Column> fails { parquet.Error } {

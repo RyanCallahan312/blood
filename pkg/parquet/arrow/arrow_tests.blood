@@ -302,6 +302,76 @@ test "batches written and read at once match those handled in turn" {
     }
 }
 
+test "encrypted batches are readable when written at once" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let source = fixture("nested_maps.snappy.parquet")?
+        let from = parquet.read_metadata(source, parquet.Limits.default())?
+        let batch = read_batch(source, from, 0, [], parquet.ReadOptions {}, ConvertOptions {})?
+        let key = parquet.Key.new(b"0123456789abcdef")?
+        let secret = parquet.EncryptionOptions { seed: parquet.Key.new(b"0123456789abcdef0123456789abcdef")?, footer_key: key.clone() }
+        let w = new_writer(batch.schema(), parquet.WriteOptions { encryption: .Some(move secret) })?
+        let batches: Vec<arrow.RecordBatch> = [batch.slice(0, 1)?, batch.clone()]
+        write_batches(mut w, batches)?
+        let (file, _) = parquet.FileWriter.finish(move w)?
+        let meta = parquet.read_encrypted_metadata(file, parquet.DecryptionKeys { footer: .Some(move key) }, parquet.Limits.default())?
+        let back = read_batches(file, meta, [0, 1], [], parquet.ReadOptions {}, ConvertOptions {})?
+        assert back.len() == 2 && same_rows(back[0], batches[0])? && same_rows(back[1], batch)?
+    }
+}
+
+test "encoded fields have to fill whole row groups in order" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let source = fixture("nested_maps.snappy.parquet")?
+        let from = parquet.read_metadata(source, parquet.Limits.default())?
+        let batch = read_batch(source, from, 0, [], parquet.ReadOptions {}, ConvertOptions {})?
+        let rows: u64 = batch.num_rows()
+        let w = new_writer(batch.schema(), parquet.WriteOptions {})?
+        let tree = w.tree()?
+        let leaves: Vec<parquet.LeafColumn> = [leaf.clone() for leaf in w.leaves()]
+        let .Some(encoder) = w.encoder()? else { assert false }
+        let columns = field_columns(leaves, tree, 0, batch)?
+        assert tree.roots.len() == 3 && columns.len() > 1
+        assert (try encoder.encode(0, columns, rows + 1)) is .Err(.InvalidArgument(_))
+        assert (try encoder.encode(1, columns, rows)) is .Err(.InvalidArgument(_))
+        assert (try encoder.encode(3, columns, rows)) is .Err(.InvalidArgument(_))
+        assert (try w.append_fields([encoder.encode(0, columns, rows)?])) is .Err(.InvalidArgument(_))
+        let last = field_columns(leaves, tree, 2, batch)?
+        assert (try w.append_fields([encoder.encode(2, last, rows)?])) is .Err(.InvalidArgument(_))
+        let short = encode_field(encoder, leaves, tree, 1, batch.slice(0, 1)?)?
+        assert (try w.append_fields([encoder.encode(0, columns, rows)?, move short, encoder.encode(2, last, rows)?])) is .Err(.InvalidArgument(_))
+        let mixed: Vec<parquet.EncodedField> = [encoder.encode(0, columns, rows)?, encoder.encode(2, last, rows)?, encoder.encode(2, last, rows)?]
+        assert (try w.append_fields(move mixed)) is .Err(.InvalidArgument(_))
+        w.append_fields([])?
+        let (_, meta) = parquet.FileWriter.finish(move w)?
+        assert meta.row_groups.is_empty()
+    }
+}
+
+test "numbers leave room for nulls, and flags that contradict them are refused" {
+    let ints = parquet.Values { phys_type: .Int32, i32s: [-1, 2] }
+    assert spread_numbers(ints, [false, true, false, true, false])?.view_of() == b"\0\0\0\0\xff\xff\xff\xff\0\0\0\0\x02\0\0\0\0\0\0\0"
+    let floats = parquet.Values { phys_type: .Double, f64s: [1.0] }
+    assert spread_numbers(floats, [true, false])?.view_of() == b"\0\0\0\0\0\0\xf0\x3f\0\0\0\0\0\0\0\0"
+    let wrong: Vec<Vec<bool>> = [[true, false], [true, true, true], []]
+    for valid in wrong {
+        assert (try spread_numbers(ints, valid)) is .Err(.InvalidLevels)
+    }
+    for v in [parquet.Values { phys_type: .Int64 }, parquet.Values { phys_type: .Float }] {
+        assert spread_numbers(v, [false, false])?.view_of() == (if v.phys_type == .Int64 { b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" } else { b"\0\0\0\0\0\0\0\0" })
+        assert (try spread_numbers(v, [true])) is .Err(.InvalidLevels)
+    }
+}
+
+test "offsets are narrowed whether there's an even number of them or not" {
+    for n in 1..6u64 {
+        let some: Vec<u64> = [i * 70000 for i in 0..n]
+        let narrow = offset_bytes(some, false)
+        let wide = offset_bytes(some, true)
+        assert narrow.len() == n * 4 && wide.len() == n * 8
+        for i in 0..n { assert offset_at(narrow.view_of(), i, false) == some[i] && offset_at(wide.view_of(), i, true) == some[i] }
+    }
+}
+
 test "every file reads the same on many threads" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let files: u64 = 0

@@ -13,7 +13,11 @@ pub fn read_batch(
     read: parquet.ReadOptions,
     options: ConvertOptions,
 ) -> arrow.RecordBatch fails { parquet.Error } {
-    to_batch(meta, parquet.read_table(file, meta, row_group, fields, read)?, options)?
+    let t = parquet.read_table(file, meta, row_group, fields, read)?
+    let schema = arrow_schema(meta, t.tree, options)?
+    let columns: Vec<arrow.Array> = []
+    for column in move t.columns { columns.push(into_array(move column, schema.fields[columns.len()])?) }
+    built(try arrow.RecordBatch.with_row_count(move schema, move columns, t.num_rows))?
 }
 
 /// Top-level field `field` of table `table`.
@@ -120,7 +124,9 @@ priv fn read_field(
     let columns = parquet.read_columns(file, meta, parquet.chunks_of(groups, leaves), read)?
     let t = parquet.assemble_leaves(meta, leaves, move columns)?
     if t.columns.len() != 1 { fail .InvalidLevels }
-    (to_array(t.columns[0], field)?, t.num_rows)
+    let rows: u64 = t.num_rows
+    let column = t.columns.pop() catch { std.NotFound { .. } => fail .InvalidLevels, }
+    (into_array(move column, field)?, rows)
 }
 
 /// Convert several tables at the same time, using every thread `Tasks` offers.
@@ -278,6 +284,25 @@ priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64)
     out
 }
 
+/// Byte strings that lie in `data` at `offsets`, which only cover the entries that aren't null.
+priv fn text_array(a: parquet.Array, offsets: Vec<u64>, move data: arrow.Buffer, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
+    let kind: arrow.BinaryKind = match dt { .Utf8 => .Utf8, .LargeUtf8 => .LargeUtf8, .Binary => .Binary, _ => .LargeBinary }
+    let large: bool = dt is .LargeUtf8 | .LargeBinary
+    let all = if a.validity.is_empty() { offset_buffer(offsets, large, "a column")? }
+        else { offset_buffer(spread_offsets(offsets, a.validity), large, "a column")? }
+    .Binary(built(try arrow.BinaryArray.from_parts(kind, move all, move data, null_buffer(a, nullable)?, 0, a.len))?)
+}
+
+/// What `to_array` does, but a column of byte strings gives its bytes away instead of copying them.
+priv fn into_array(move a: parquet.Array, field: arrow.Field) -> arrow.Array fails { parquet.Error } {
+    if field.data_type is .Utf8 | .LargeUtf8 | .Binary | .LargeBinary {
+        let .Some(v) = std.mem.take(mut a.values) else { fail .InvalidLevels }
+        let data = arrow.Buffer.from_bytes(std.bytes.Bytes.from_vec(std.mem.take(mut v.bytes)))
+        return text_array(a, v.offsets, move data, field.data_type, field.nullable)?
+    }
+    to_array(a, field)?
+}
+
 priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
     match dt {
         .Boolean => {
@@ -295,15 +320,7 @@ priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, null
             .Boolean(built(try arrow.BooleanArray.from_parts(bits.finish_buffer(), null_buffer(a, nullable)?, 0, a.len))?)
         },
         .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
-            let kind: arrow.BinaryKind = match dt { .Utf8 => .Utf8, .LargeUtf8 => .LargeUtf8, .Binary => .Binary, _ => .LargeBinary }
-            let large: bool = dt is .LargeUtf8 | .LargeBinary
-            let data = arrow.Buffer.from_slice(v.bytes)
-            let offsets = if a.validity.is_empty() {
-                offset_buffer(v.offsets, large, "a column")?
-            } else {
-                offset_buffer(spread_offsets(v.offsets, a.validity), large, "a column")?
-            }
-            .Binary(built(try arrow.BinaryArray.from_parts(kind, move offsets, move data, null_buffer(a, nullable)?, 0, a.len))?)
+            text_array(a, v.offsets, arrow.Buffer.from_slice(v.bytes), dt, nullable)?
         },
         .FixedSizeBinary { byte_width } => {
             let data = spread_bytes(a, copied(v.bytes), v.width)
@@ -311,7 +328,8 @@ priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, null
         },
         _ => {
             let .Some(width) = dt.primitive_byte_width() else { fail .Arrow { msg: "unsupported type" } }
-            let data = spread_bytes(a, fixed_values(v, dt, width)?, width)
+            let data = if a.validity.is_empty() || !is_plain(v, dt, width) { spread_bytes(a, fixed_values(v, dt, width)?, width) }
+                else { spread_numbers(v, a.validity)? }
             .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
         },
     }
@@ -359,6 +377,26 @@ priv fn fixed_values(v: parquet.Values, dt: arrow.DataType, width: u64) -> std.b
         .Boolean | .ByteArray => fail .InvalidLevels,
     }
     out
+}
+
+/// Whether Arrow stores these numbers the way they are.
+priv fn is_plain(v: parquet.Values, dt: arrow.DataType, width: u64) -> bool {
+    if dt is .Decimal32 { .. } | .Decimal64 { .. } | .Decimal128 { .. } | .Decimal256 { .. } { return false }
+    match v.phys_type {
+        .Int32 => width == 4,
+        .Int64 | .Float | .Double => true,
+        _ => false,
+    }
+}
+
+/// Numbers as Arrow stores them, with zeros for absent entries.
+priv fn spread_numbers(v: parquet.Values, valid: [bool]) -> std.bytes.Bytes fails { parquet.Error } {
+    match v.phys_type {
+        .Int32 => spread_ints(v.i32s, valid, { x => x.to_u32() })?,
+        .Float => spread_ints(v.f32s, valid, { x => x.to_bits() })?,
+        .Double => spread_longs(v.f64s, valid, { x => x.to_bits() })?,
+        _ => spread_longs(v.i64s, valid, { x => x.to_u64() })?,
+    }
 }
 
 /// Numbers as Arrow stores them, which is how PLAIN does too. There's room for a few more bytes at the end.

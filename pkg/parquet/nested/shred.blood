@@ -30,6 +30,18 @@ priv fn shred_leaves(leaves: [LeafColumn], tree: SchemaTree, columns: Vec<Array>
 /// into the result, which `shred` has to copy.
 pub fn shred_field(leaves: [LeafColumn], tree: SchemaTree, k: u64, move a: Array, num_rows: u64) -> Vec<Column> fails { Error } {
     if k >= tree.roots.len() { fail .InvalidArgument { msg: "there is no field ${k}" } }
+    let n = tree.nodes[tree.roots[k]]
+    let is_whole: bool = a.validity.is_empty() || a.validity.len() == a.len && (n.nullable || !a.validity.contains(false))
+    if n.kind is .Leaf { leaf } && a.len == num_rows && is_whole && a.values.is_some() {
+        // A column that isn't nested has at most one level, which is the flag itself.
+        let c = Column.for_leaf(leaves[leaf])
+        if c.max_def == 1 {
+            c.def_levels = if a.validity.is_empty() { Vec.filled(num_rows, 1u16) } else { [if valid { 1u16 } else { 0u16 } for valid in a.validity] }
+        }
+        if move a.values is .Some(v) { c.values = move v }
+        c.num_rows = num_rows
+        return [move c]
+    }
     let slots = SlotLevels { def: Vec.filled(num_rows, 0), rep: Vec.filled(num_rows, 0), entry_def: 0, live: 0 }
     let out: Vec<Column> = []
     shred_node(leaves, tree, tree.roots[k], move a, move slots, mut out)?

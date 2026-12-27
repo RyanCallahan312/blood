@@ -447,6 +447,41 @@ test "strings that differ only in zeros at the end are different entries" {
     }
 }
 
+test "a slot with the same bytes and another length isn't a match" {
+    let bytes: [u8] = b"ab\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+    let low: u64 = std.bytes.load_u64_le(bytes, 0)
+    let table: Vec<TextSlot> = Vec.filled(16, TextSlot {})
+    // Where "ab" belongs, there's "ab" with a zero after it.
+    let at: u64 = hash_text(low, 0, 2) >> 60
+    table[at] = TextSlot { low, len: 3, entry: 7 }
+    let out: [u32; 1] = [99]
+    let (known, place) = known_texts(table, bytes, 0, mut out) { _ => 2 }
+    assert known == 0 && out[0] == 99
+    let .Some((free, wanted)) = place else { assert false }
+    assert free == (at + 1) % 16 && wanted.low == low && wanted.high == 0 && wanted.len == 2
+    table[free] = TextSlot { low, len: 2, entry: 5 }
+    let (all, _) = known_texts(table, bytes, 0, mut out) { _ => 2 }
+    assert all == 1 && out[0] == 4
+}
+
+test "a packed slot with the right tag and another key isn't a match" {
+    // Integers would go through `Dictionary.near`.
+    let d = new_dictionary(.Double, 0)
+    d.keys.push(5.0f64.to_bits())
+    d.size = 8
+    fill_packed(mut d, PACKED_TABLE)
+    // Give 77 a slot that says it's the first entry.
+    let hash: u64 = hash_number(77.0f64.to_bits())
+    let at: u64 = hash >> 48
+    assert d.packed[at] == 0
+    d.packed[at] = packed_tag(hash, tag_bits(PACKED_TABLE)) | 1
+    let v = Values { phys_type: .Double, f64s: [77.0, 5.0, 77.0, 78.0] }
+    let codes: Vec<u32> = []
+    assert intern_values(mut d, v, 0, 4, 1000, mut codes)
+    assert codes == [1, 0, 1, 2] && d.keys == [x.to_bits() for x in [5.0f64, 77.0, 78.0]]
+    assert d.packed[at + 1] == packed_tag(hash, tag_bits(PACKED_TABLE)) | 2
+}
+
 test "a large dictionary numbers its entries in the order they come" {
     let seed: u64 = 9
     let n: u64 = 300000
@@ -466,7 +501,7 @@ test "a large dictionary numbers its entries in the order they come" {
             assert intern_values(mut d, x, n * page / 7, n * (page + 1) / 7, std.u64.MAX, mut codes)
             all.append_copy(codes)
         }
-        assert all.len() == n && d.table.len() >= NUMBER_TABLE
+        assert all.len() == n && d.packed.len() >= PACKED_TABLE
         let seen: u64 = 0
         for i in 0..n {
             let code: u64 = all[i].to_u64()

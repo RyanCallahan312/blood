@@ -92,6 +92,54 @@ priv fn spread_present(src: [u8], valid: [bool], width: u64) -> std.bytes.Bytes 
     out
 }
 
+/// Numbers of 8 bytes as Arrow stores them, with zeros for absent entries. `bits_of` gives those of a value.
+@inline
+@overflow(wrap)
+priv fn spread_longs<T: std.Copy>(src: [T], valid: [bool], bits_of: T -> u64) -> std.bytes.Bytes fails { parquet.Error } {
+    let n: u64 = valid.len()
+    let out = std.bytes.Bytes.zeroed(n * 8)
+    let at: u64 = 0
+    if src.is_empty() {
+        for x in valid { if x { fail .InvalidLevels } }
+        return out
+    }
+    {
+        let last: u64 = src.len() - 1
+        let to: [u8] = out.slice_mut(0, n * 8)
+        for i in 0..n {
+            let x: u64 = bits_of(src[std.num.min(at, last)])
+            std.bytes.store_u64_le_slice(mut to, i * 8, if valid[i] { x } else { 0 })
+            at += if valid[i] { 1 } else { 0 }
+        }
+    }
+    if at != src.len() { fail .InvalidLevels }
+    out
+}
+
+/// `spread_longs` for numbers of 4 bytes.
+@inline
+@overflow(wrap)
+priv fn spread_ints<T: std.Copy>(src: [T], valid: [bool], bits_of: T -> u32) -> std.bytes.Bytes fails { parquet.Error } {
+    let n: u64 = valid.len()
+    let out = std.bytes.Bytes.zeroed(n * 4)
+    let at: u64 = 0
+    if src.is_empty() {
+        for x in valid { if x { fail .InvalidLevels } }
+        return out
+    }
+    {
+        let last: u64 = src.len() - 1
+        let to: [u8] = out.slice_mut(0, n * 4)
+        for i in 0..n {
+            let x: u32 = bits_of(src[std.num.min(at, last)])
+            std.bytes.store_u32_le_slice(mut to, i * 4, if valid[i] { x } else { 0 })
+            at += if valid[i] { 1 } else { 0 }
+        }
+    }
+    if at != src.len() { fail .InvalidLevels }
+    out
+}
+
 /// Offsets that also cover absent entries, which are empty.
 @overflow(wrap)
 priv fn spread_offsets(offsets: [u64], valid: [bool]) -> Vec<u64> {
@@ -117,7 +165,12 @@ priv fn offset_bytes(offsets: [u64], large: bool) -> std.bytes.Bytes {
         if large {
             for i in 0..n { std.bytes.store_u64_le_slice(mut to, i * 8, offsets[i]) }
         } else {
-            for i in 0..n { std.bytes.store_u32_le_slice(mut to, i * 4, offsets[i].to_u32()) }
+            let pairs: u64 = n / 2
+            for i in 0..pairs {
+                let two: [u64] = offsets[i * 2..i * 2 + 2]
+                std.bytes.store_u64_le_slice(mut to, i * 8, (two[0] & 0xffff_ffff) | two[1] << 32)
+            }
+            if n % 2 == 1 { std.bytes.store_u32_le_slice(mut to, n * 4 - 4, offsets[n - 1].to_u32()) }
         }
     }
     out

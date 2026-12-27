@@ -119,6 +119,7 @@ These do the same work on every thread that `std.tasks.Tasks` offers:
 | `write_row_group` for each group | `FileWriter.write_row_groups` |
 | `parquet.arrow.read_batch` for each row group | `parquet.arrow.read_batches` |
 | `parquet.arrow.write_batch` and `flush` for each batch | `parquet.arrow.write_batches` |
+| `write_row_group`, for columns your own tasks make | `FileWriter.encoder`, `FieldEncoder.encode` in each task, then `FileWriter.append_fields` |
 
 ```blood
 /// Rewrite a file with Zstandard, using every core.

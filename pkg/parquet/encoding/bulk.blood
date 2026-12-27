@@ -123,7 +123,7 @@ priv fn push_repeated<T: std.Copy>(x: T, n: u64, mut out: Vec<T>) {
 
 /// Unpack `groups` groups of 8 values of `width` bits (`1..=32`), least significant bit first.
 @overflow(wrap)
-priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32]) {
+priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32; 512]) {
     let g: u64 = 0
     if width <= 25 {
         // Each 32-bit lane takes the four bytes its value starts in, then shifts out the bits before it.
@@ -146,12 +146,15 @@ priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32]) {
         let s0 = std.simd.u32x4.from_array(shift0)
         let s1 = std.simd.u32x4.from_array(shift1)
         let mask = std.simd.u32x4.splat((1u32 << width.to_u32()) - 1)
+        // The fixed size of `dst` and one window for both loads leave a single check for each group.
         let at: u64 = 0
         while g < groups && at + half + 16 <= src.len() {
-            let lo = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at), p0))
-            let hi = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + half), p1))
-            std.simd.u32x4.store_slice((lo >> s0) & mask, mut dst, g * 8)
-            std.simd.u32x4.store_slice((hi >> s1) & mask, mut dst, g * 8 + 4)
+            let some: [u8] = src[at..at + half + 16]
+            let lo = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(some, 0), p0))
+            let hi = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(some, half), p1))
+            let to: u64 = (g & 63) * 8
+            std.simd.u32x4.store_slice((lo >> s0) & mask, mut dst, to)
+            std.simd.u32x4.store_slice((hi >> s1) & mask, mut dst, to + 4)
             at += width
             g += 1
         }

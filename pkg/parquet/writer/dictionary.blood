@@ -156,6 +156,90 @@ priv fn intern_values(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u
     }
 }
 
+/// Whether `find_values` can take over from `intern_values`. Integers near each other are faster without it.
+priv fn is_searchable(d: Dictionary, pt: PhysicalType) -> bool {
+    !d.keys.is_empty() && (d.is_spread || pt != .Int32 && pt != .Int64)
+}
+
+/// Set `indices` to the entry number of each value that `d` has, and `unknown` to the positions of the others.
+/// `add_unknown` has to number those.
+priv fn find_values(d: Dictionary, v: Values, from: u64, to: u64, mut indices: Vec<u32>, mut unknown: Vec<u32>) {
+    indices = Vec.filled(to - from, 0u32)
+    unknown.clear()
+    match v.phys_type {
+        .Int32 => find_numbers(d, v.i32s.view_of()[from..to], mut indices, mut unknown) { x => x.to_u32().to_u64() },
+        .Float => find_numbers(d, v.f32s.view_of()[from..to], mut indices, mut unknown) { x => x.to_bits().to_u64() },
+        .Int64 => find_numbers(d, v.i64s.view_of()[from..to], mut indices, mut unknown) { x => x.to_u64() },
+        .Double => find_numbers(d, v.f64s.view_of()[from..to], mut indices, mut unknown) { x => x.to_bits() },
+        .Boolean => find_numbers(d, v.bools.view_of()[from..to], mut indices, mut unknown) { x => if x { 1 } else { 0 } },
+        .ByteArray | .FixedLenByteArray | .Int96 => {
+            let i: u64 = from
+            while i < to {
+                let (known, _) = if v.phys_type == .ByteArray {
+                    let ends: [u64] = v.offsets.view_of()[i..to + 1]
+                    known_texts(d.text_table, v.bytes, ends[0], mut indices[i - from..to - from]) { k => ends[k + 1] }
+                } else {
+                    known_texts(d.text_table, v.bytes, i * v.width, mut indices[i - from..to - from]) { k => (i + k + 1) * v.width }
+                }
+                i += known
+                if i < to { unknown.push((i - from).to_u32()) }
+                i += 1
+            }
+        },
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn find_numbers<T: std.Copy>(d: Dictionary, values: [T], mut indices: [u32], mut unknown: Vec<u32>, key_of: T -> u64) {
+    let missed: [u32; 64] = [0u32; 64]
+    let keys: [u64; 64] = [0u64; 64]
+    let i: u64 = 0
+    while i < values.len() {
+        let n: u64 = std.num.min(NUMBER_BATCH, values.len() - i)
+        let some: [T] = values[i..i + n]
+        for k in 0..n { keys[k] = key_of(some[k]) }
+        let misses: u64 = 0
+        if d.table.is_empty() {
+            misses = find_packed(d, keys, n, mut indices[i..i + n], mut missed)
+        } else {
+            let table: [Slot] = d.table
+            let mask: u64 = table.len() - 1
+            for k in 0..n {
+                let key: u64 = keys[k]
+                let at: u64 = first_slot(key, mask)
+                let a = table[at]
+                let b = table[(at + 1) & mask]
+                let entry: u64 = (if a.key == key { a.entry } else { 0 }) | (if b.key == key { b.entry } else { 0 })
+                indices[i + k] = (entry - 1 & 0xffff_ffff).to_u32()
+                missed[misses & (NUMBER_BATCH - 1)] = k.to_u32()
+                misses += if entry == 0 { 1 } else { 0 }
+            }
+        }
+        for m in 0..misses { unknown.push(i.to_u32() + missed[m]) }
+        i += n
+    }
+}
+
+/// Number the values that `find_values` didn't know, adding new entries. Returns false as `intern_values` does.
+@overflow(wrap)
+priv fn add_unknown(mut d: Dictionary, v: Values, from: u64, limit: u64, unknown: [u32], mut indices: [u32]) -> bool {
+    for k in unknown {
+        let i: u64 = from + k.to_u64()
+        let entry: u64 = match v.phys_type {
+            .Int32 => find_or_add(mut d, v.i32s[i].to_u32().to_u64(), 4, limit),
+            .Float => find_or_add(mut d, v.f32s[i].to_bits().to_u64(), 4, limit),
+            .Int64 => find_or_add(mut d, v.i64s[i].to_u64(), 8, limit),
+            .Double => find_or_add(mut d, v.f64s[i].to_bits(), 8, limit),
+            .Boolean => find_or_add(mut d, if v.bools[i] { 1 } else { 0 }, 1, limit),
+            .ByteArray | .FixedLenByteArray | .Int96 => find_or_add_bytes(mut d, v, i, limit),
+        }
+        if entry == 0 { return false }
+        indices[k.to_u64()] = (entry - 1).to_u32()
+    }
+    true
+}
+
 /// Entry number of `key` plus one, adding it if it's new. Returns 0 when that would take the entries past
 /// `limit` bytes.
 @inline(never)
@@ -318,6 +402,38 @@ priv fn intern_numbers<T: std.Copy>(mut d: Dictionary, values: [T], width: u64, 
 /// Numbers to look up together.
 priv const NUMBER_BATCH: u64 = 64
 
+/// Set `indices` to the entry numbers of the first `n` keys that `d` has in `packed`, and `missed` to the positions of
+/// the others. Returns how many those are. There's at least one entry.
+@inline(always)
+@overflow(wrap)
+priv fn find_packed(d: Dictionary, keys: [u64; 64], n: u64, mut indices: [u32], mut missed: [u32; 64]) -> u64 {
+    let misses: u64 = 0
+    let table: [u32] = d.packed
+    let known: [u64] = d.keys
+    let mask: u64 = table.len() - 1
+    let bits: u64 = 64 - mask.leading_zeros()
+    let tags: u32 = tag_bits(table.len())
+    let top: u32 = (known.len() - 1).to_u32()
+    for k in 0..n {
+        let key: u64 = keys[k]
+        let hash: u64 = hash_number(key)
+        let tag: u32 = packed_tag(hash, tags)
+        let at: u64 = hash >> (64 - bits)
+        // Look at two slots at once, because guessing which one matches often goes wrong.
+        let a: u32 = (table[at & mask] ^ tag) - 1
+        let b: u32 = (table[(at + 1) & mask] ^ tag) - 1
+        // Another tag, or an empty slot, gives a number past the last entry.
+        let place: u32 = std.num.min(a, b)
+        let near: u32 = std.num.min(place, top)
+        let is_new: bool = known[near.to_u64()] != key
+        indices[k] = near
+        // New entries come at random, so note them without branching and add them afterwards.
+        missed[misses & (NUMBER_BATCH - 1)] = k.to_u32()
+        misses += if is_new { 1 } else { 0 }
+    }
+    misses
+}
+
 /// Do what `intern_numbers` does for the values after `from`, with a large table.
 @inline(always)
 @overflow(wrap)
@@ -331,33 +447,7 @@ priv fn intern_number_batches<T: std.Copy>(mut d: Dictionary, values: [T], from:
         for k in 0..n { keys[k] = key_of(some[k]) }
         // The loop below needs an entry to compare with.
         if d.keys.is_empty() && find_or_add_packed(mut d, keys[0], width, limit) == 0 { return false }
-        let misses: u64 = 0
-        {
-            let table: [u32] = d.packed
-            let known: [u64] = d.keys
-            let mask: u64 = table.len() - 1
-            let bits: u64 = 64 - mask.leading_zeros()
-            let tags: u32 = tag_bits(table.len())
-            let top: u32 = (known.len() - 1).to_u32()
-            for k in 0..n {
-                let key: u64 = keys[k]
-                let hash: u64 = hash_number(key)
-                let tag: u32 = packed_tag(hash, tags)
-                let at: u64 = hash >> (64 - bits)
-                // Look at two slots at once, because guessing which one matches often goes wrong.
-                let a: u32 = (table[at & mask] ^ tag) - 1
-                let b: u32 = (table[(at + 1) & mask] ^ tag) - 1
-                // Another tag, or an empty slot, gives a number past the last entry.
-                let place: u32 = std.num.min(a, b)
-                let near: u32 = std.num.min(place, top)
-                let wrong: u64 = known[near.to_u64()] ^ key
-                let entry: u64 = if wrong == 0 { near.to_u64() + 1 } else { 0 }
-                indices[i + k] = (entry - 1 & 0xffff_ffff).to_u32()
-                // New entries come at random, so note them without branching and add them afterwards.
-                missed[misses & (NUMBER_BATCH - 1)] = k.to_u32()
-                misses += if entry == 0 { 1 } else { 0 }
-            }
-        }
+        let misses: u64 = find_packed(d, keys, n, mut indices[i..i + n], mut missed)
         for m in 0..misses {
             let k: u64 = missed[m].to_u64()
             let entry: u64 = find_or_add_packed(mut d, keys[k], width, limit)
@@ -599,23 +689,23 @@ priv fn add_bytes(mut d: Dictionary, v: Values, i: u64, at: u64, wanted: TextSlo
     entry
 }
 
-/// Bounds of a page of byte strings, from the entries it uses.
-priv fn dictionary_bounds(d: Dictionary, indices: [u32], order: SortOrder, mut used: Vec<bool>) -> Bounds {
-    if used.len() < d.keys.len() { used = Vec.filled(d.keys.len() * 2, false) } else { for u in mut used { u = false } }
+/// Bounds of a page of byte strings, from the entries it uses. They're all among the first `entries`.
+priv fn dictionary_bounds(d: Dictionary, entries: u64, indices: [u32], order: SortOrder, mut used: Vec<bool>) -> Bounds {
+    if used.len() < entries { used = Vec.filled(entries * 2, false) } else { for u in mut used { u = false } }
     // Pages soon use every entry of a small dictionary, and then the rest doesn't matter.
-    let block: u64 = std.num.max(256, d.keys.len() * 4)
+    let block: u64 = std.num.max(256, entries * 4)
     let at: u64 = 0
     while at < indices.len() {
         let next: u64 = std.num.min(at + block, indices.len())
         for i in indices[at..next] { used[i.to_u64()] = true }
         at = next
         let unused: u32 = 0
-        for u in used.view_of()[0..d.keys.len()] { unused += if u { 0 } else { 1 } }
+        for u in used.view_of()[0..entries] { unused += if u { 0 } else { 1 } }
         if unused == 0 { break }
     }
     let low: Option<u64> = .None
     let high: Option<u64> = .None
-    for e in 0..d.keys.len() {
+    for e in 0..entries {
         if !used[e] { continue }
         let x: [u8] = d.values.bytes_at(e)
         if low is .Some(i) { if order.compare(x, d.values.bytes_at(i)) == .Less { low = .Some(e) } } else { low = .Some(e) }

@@ -303,8 +303,6 @@ priv struct PageEncoder {
     priv allows_dictionary: bool,
     priv try_dictionary: bool,
     priv first_page: bool = true,
-    priv indices: Vec<u32> = [],
-    priv used: Vec<bool> = [],
     /// Most entries the dictionary has had.
     priv entries: u64 = 0,
     priv index_bytes: u64 = 0,
@@ -335,16 +333,39 @@ priv struct EncodedPage {
     priv bounds: Bounds,
 }
 
-/// Append the next page to `page`.
+/// Look up the values of the next page in the dictionary, and put the numbers of their entries in `indices`. Returns
+/// how many entries the dictionary then has, or `.None` if this page and those after it do without one.
+priv fn look_up_page(mut e: PageEncoder, c: Column, leaf: LeafColumn, options: WriteOptions, span: PageSpan, mut indices: Vec<u32>) -> Option<u64> {
+    let is_first: bool = e.first_page
+    e.first_page = false
+    if !e.try_dictionary { return .None }
+    let present: u64 = span.values.end - span.values.start
+    let limit: u64 = std.num.max(1, options.max_dictionary_bytes)
+    let is_known: bool = intern_values(mut e.dictionary, c.values, span.values.start, span.values.end, limit, mut indices)
+    let entries: u64 = e.dictionary.keys.len()
+    e.entries = entries
+    // Nearly every value being new means that a dictionary won't pay off later either.
+    let pays_off: bool = !is_first || e.plan.asks_dictionary || entries < present - present / 100
+    if is_known && pays_off { return .Some(entries) }
+    e.try_dictionary = false
+    if is_first { e.dictionary = new_dictionary(leaf.phys_type, c.values.width) }
+    .None
+}
+
+/// Append a page to `page`. If `entries` is set, its values are the entries of `d` that `indices` has the numbers
+/// of, and `d` had that many of them so far.
 priv fn encode_page(
-    mut e: PageEncoder,
+    plan: ChunkPlan,
+    d: Dictionary,
+    entries: Option<u64>,
+    indices: [u32],
     c: Column,
     leaf: LeafColumn,
     options: WriteOptions,
     span: PageSpan,
+    mut used: Vec<bool>,
     mut page: Vec<u8>,
 ) -> EncodedPage fails { Error } {
-    let plan = e.plan
     let base: u64 = page.len()
     let slots: u64 = span.slots.end - span.slots.start
     let present: u64 = span.values.end - span.values.start
@@ -362,44 +383,35 @@ priv fn encode_page(
         def[0] = slots.to_i64()
     }
     let levels_len: u64 = page.len() - base
-    let is_coded: bool = false
-    if e.try_dictionary {
-        e.indices.clear()
-        let limit: u64 = std.num.max(1, options.max_dictionary_bytes)
-        is_coded = intern_values(mut e.dictionary, c.values, span.values.start, span.values.end, limit, mut e.indices)
-        e.entries = e.dictionary.keys.len()
-        if is_coded {
-            let width: u64 = std.num.max(1, bits_needed(std.num.max(1, e.dictionary.keys.len()) - 1))
-            page.push_byte(width.to_u8())
-            encode_rle(e.indices, width, mut page)
-            // Nearly every value being new means that a dictionary won't pay off later either.
-            if e.first_page && !plan.asks_dictionary && e.dictionary.keys.len() >= present - present / 100 { is_coded = false }
-        }
-        if !is_coded {
-            e.try_dictionary = false
-            page.truncate(base + levels_len)
-            if e.first_page { e.dictionary = new_dictionary(leaf.phys_type, c.values.width) }
-        }
-    }
-    e.first_page = false
-    if is_coded {
-        e.dictionary_pages += 1
-        e.index_bytes += page.len() - base - levels_len
+    if entries is .Some(n) {
+        let width: u64 = std.num.max(1, bits_needed(std.num.max(1, n) - 1))
+        page.push_byte(width.to_u8())
+        encode_rle(indices, width, mut page)
     } else {
         encode_values(plan.encoding, c.values, span.values.start, span.values.end, mut page)?
-        e.other_pages += 1
     }
     let is_text: bool = leaf.phys_type == .ByteArray || leaf.phys_type == .FixedLenByteArray || leaf.phys_type == .Int96
+    let repeats: bool = if entries is .Some(n) { n < present } else { false }
     let bounds = if !plan.column.statistics {
         Bounds {}
-    } else if is_coded && is_text && e.dictionary.keys.len() < present && plan.order != .Float && plan.order != .Undefined {
-        dictionary_bounds(e.dictionary, e.indices, plan.order, mut e.used)
+    } else if repeats && is_text && plan.order != .Float && plan.order != .Undefined {
+        dictionary_bounds(d, entries ?? 0, indices, plan.order, mut used)
     } else {
         c.values.bounds(span.values.start, span.values.end, plan.order, options.float_total_order)
     }
     EncodedPage {
-        span, encoding: if is_coded { plan.coded } else { plan.encoding }, rep_len, raw_len: page.len() - base, levels_len,
+        span, encoding: if entries.is_some() { plan.coded } else { plan.encoding }, rep_len, raw_len: page.len() - base, levels_len,
         rep: move rep, def: move def, bounds: move bounds,
+    }
+}
+
+/// Keep count of a page that's part of the chunk.
+priv fn count_page(mut e: PageEncoder, p: EncodedPage, is_coded: bool) {
+    if is_coded {
+        e.dictionary_pages += 1
+        e.index_bytes += p.raw_len - p.levels_len
+    } else {
+        e.other_pages += 1
     }
 }
 
@@ -445,6 +457,10 @@ priv struct ChunkPages {
     priv index: ColumnIndex,
     priv indexable: bool,
     priv offsets: OffsetIndex,
+    /// Leave the bodies of pages where they are, and only collect their headers.
+    priv leaves_bodies: bool = false,
+    /// Bytes of the bodies left out.
+    priv left_out: u64 = 0,
     /// Length of the last page's header, and of the longer of the last two. The next one is probably as long
     /// as that, since a checksum now and then takes a byte less.
     priv last_header: u64 = 0,
@@ -550,15 +566,14 @@ priv fn place_page(
         write_page_header(mut header, hdr, page_stats)
     }
     s.uncompressed += header.len() + p.raw_len
-    let start: u64 = if s.is_waiting { s.waiting.len() } else { in_place.unwrap_or(out.len() + s.header_len) - s.header_len - s.start - s.first_data }
+    let start: u64 = s.left_out + if s.is_waiting { s.waiting.len() } else { in_place.unwrap_or(out.len() + s.header_len) - s.header_len - s.start - s.first_data }
     if in_place is .Some(at) {
         put_header(header, at - s.header_len, s.header_len, mut out)
-    } else if s.is_waiting {
-        s.waiting.push_bytes(header)
-        s.waiting.push_bytes(body)
     } else {
-        out.push_bytes(header)
-        out.push_bytes(body)
+        if s.is_waiting { s.waiting.push_bytes(header) } else { out.push_bytes(header) }
+        if s.leaves_bodies { s.left_out += body_len }
+        else if s.is_waiting { s.waiting.push_bytes(body) }
+        else { out.push_bytes(body) }
     }
     s.header_len = std.num.max(s.last_header, header.len())
     s.last_header = header.len()
@@ -676,8 +691,11 @@ priv fn write_chunk(
     let s = new_pages(e, leaf, options, out.len())
     let raw: Vec<u8> = []
     let packed: Vec<u8> = []
+    let indices: Vec<u32> = []
+    let used: Vec<bool> = []
+    let crc: bool = options.page_crc && cipher.is_none()
     for span in split_pages(c, options) {
-        let crc: bool = options.page_crc && cipher.is_none()
+        let entries_now = look_up_page(mut e, c, leaf, options, span, mut indices)
         // Pages without compression or a dictionary can go straight into the output, where room is left for
         // a header like the last one.
         if plan.column.codec == .Uncompressed && cipher.is_none() && !e.try_dictionary && !s.is_waiting && s.header_len > 0 {
@@ -685,13 +703,15 @@ priv fn write_chunk(
             grow_for(mut out, std.num.min(plain_size(c.values, rest) + s.header_len, MAX_EARLY_ROOM))
             out.resize_u8(out.len() + s.header_len, 0)
             let at: u64 = out.len()
-            let p = encode_page(mut e, c, leaf, options, span, mut out)?
+            let p = encode_page(plan, e.dictionary, .None, [], c, leaf, options, span, mut used, mut out)?
+            count_page(mut e, p, false)
             let packing = pack_page(p, out.view_of()[at..out.len()], plan, crc, mut scratch, mut packed)?
             place_page(mut s, e, p, packing, [], .Some(at), c, leaf, options, cipher, mut nonces, mut scratch, mut out)?
             continue
         }
         raw.clear()
-        let p = encode_page(mut e, c, leaf, options, span, mut raw)?
+        let p = encode_page(plan, e.dictionary, entries_now, indices, c, leaf, options, span, mut used, mut raw)?
+        count_page(mut e, p, entries_now.is_some())
         let packing = pack_page(p, raw, plan, crc, mut scratch, mut packed)?
         let body: [u8] = if packing.is_packed { packed } else { raw }
         place_page(mut s, e, p, packing, body, .None, c, leaf, options, cipher, mut nonces, mut scratch, mut out)?
@@ -705,80 +725,177 @@ priv fn write_chunk(
 /// Bytes of pages, before compression, that one task takes. It outweighs setting up a compressor.
 priv const PACK_TILE: u64 = 1048576
 
-/// A compressed page.
-priv struct PackedPage {
-    priv packing: Packing,
+/// A chunk made away from the file.
+priv struct LooseChunk {
+    priv chunk: ChunkOutput,
+    /// The chunk's bytes, except for the bodies of `pages`.
+    priv bytes: Vec<u8>,
+    priv pages: Vec<LoosePage>,
+    /// What tasks made of the pages.
+    priv tiles: Vec<Vec<u8>>,
+    /// Bytes of its bloom filter, if it has one.
+    priv bloom: Vec<u8> = [],
+}
+
+/// Where a page's body goes and where it is.
+@derive(Copy)
+priv struct LoosePage {
+    /// End of the page's header in `LooseChunk.bytes`. The body follows it in the file.
+    priv after: u64,
+    priv tile: u64,
+    priv body: RowRange,
+}
+
+/// The entries that the values of a page have in the dictionary.
+priv struct PageCodes {
+    /// Entries in the dictionary after this page.
+    priv entries: u64,
+    priv indices: Vec<u32>,
+}
+
+/// Pages that a task encoded.
+priv struct PageTile {
+    priv pages: Vec<(EncodedPage, Packing, RowRange)>,
+    /// Their bodies, as they go in the file.
     priv bytes: Vec<u8>,
 }
 
-/// A page and its bytes before compression.
-priv struct LoosePage {
-    priv page: EncodedPage,
-    priv raw: Vec<u8>,
-}
-
-priv fn pack_pages(pages: [LoosePage], plan: ChunkPlan, crc: bool) -> Vec<PackedPage> fails { Error } {
-    let scratch = new_compress_scratch()
-    let out: Vec<PackedPage> = []
-    for p in pages {
-        let bytes: Vec<u8> = []
-        let packing = pack_page(p.page, p.raw, plan, crc, mut scratch, mut bytes)?
-        out.push(PackedPage { packing, bytes: move bytes })
-    }
-    out
-}
-
-/// Do what `write_chunk` does, compressing pages on every thread that has nothing else to do.
-priv fn write_chunk_parallel(c: Column, leaf: LeafColumn, options: WriteOptions, mut out: Vec<u8>) -> ChunkOutput needs { std.tasks.Tasks } fails { Error } {
+/// Do what `write_chunk` does, sharing the work with every thread that has nothing else to do.
+priv fn write_loose_chunk(c: Column, leaf: LeafColumn, options: WriteOptions, allow_dictionary: bool) -> LooseChunk needs { std.tasks.Tasks } fails { Error } {
     let plan = plan_chunk(leaf, options)
     let nonces = Nonces { seed: Key { bytes: [] } }
     let scratch = new_compress_scratch()
-    let size: u64 = plain_size(c.values, RowRange { start: 0, end: c.values.len() })
-    if plan.column.codec == .Uncompressed || size < PACK_TILE * 2 {
+    let bytes: Vec<u8> = []
+    if plain_size(c.values, RowRange { start: 0, end: c.values.len() }) < PACK_TILE * 2 {
         let entries: u64 = 0
-        return write_chunk(c, leaf, options, .None, mut nonces, mut scratch, true, mut entries, mut out)?
+        let chunk = write_chunk(c, leaf, options, .None, mut nonces, mut scratch, allow_dictionary, mut entries, mut bytes)?
+        return LooseChunk { chunk: move chunk, bytes: move bytes, pages: [], tiles: [] }
     }
-    let e = new_encoder(c, leaf, plan, true, 0)
-    let pages = encode_pages(mut e, c, leaf, options)?
-    if is_dictionary_waste(e, c) {
-        e = new_encoder(c, leaf, plan, false, 0)
-        pages = encode_pages(mut e, c, leaf, options)?
-    }
-    let tiles: Vec<RowRange> = []
+    let e = new_encoder(c, leaf, plan, allow_dictionary, 0)
+    let spans = split_pages(c, options)
+    let codes = look_up_pages(mut e, c, leaf, options, spans)
+    let jobs: Vec<RowRange> = []
     let from: u64 = 0
-    let bytes: u64 = 0
-    for i in 0..pages.len() {
-        bytes += pages[i].raw.len()
-        if bytes >= PACK_TILE || i + 1 == pages.len() {
-            tiles.push(RowRange { start: from, end: i + 1 })
+    let size: u64 = 0
+    for i in 0..spans.len() {
+        size += plain_size(c.values, spans[i].values)
+        if size >= PACK_TILE || i + 1 == spans.len() {
+            jobs.push(RowRange { start: from, end: i + 1 })
             from = i + 1
-            bytes = 0
+            size = 0
         }
     }
-    let packed = std.tasks.par_map_dynamic(tiles, 1) { t => try pack_pages(pages.view_of()[t.start..t.end], plan, options.page_crc) }
-    let s = new_pages(e, leaf, options, out.len())
-    let i: u64 = 0
-    for tile in move packed {
-        let done = match move tile {
-            .Ok(done) => move done,
-            .Err(error) => fail error,
-        }
-        for p in done {
-            let body: [u8] = if p.packing.is_packed { p.bytes } else { pages[i].raw }
-            place_page(mut s, e, pages[i].page, p.packing, body, .None, c, leaf, options, .None, mut nonces, mut scratch, mut out)?
-            i += 1
+    let made = std.tasks.par_map_dynamic(jobs, 1) { job => try encode_tile(plan, e.dictionary, codes, spans, job, c, leaf, options) }
+    let tiles: Vec<PageTile> = []
+    for tile in move made { tiles.push((move tile)?) }
+    for tile in tiles { for p in tile.pages { count_page(mut e, p.0, e.dictionary_pages.to_u64() < codes.len()) } }
+    if is_dictionary_waste(e, c) { return write_loose_chunk(c, leaf, options, false)? }
+    let s = new_pages(e, leaf, options, 0)
+    s.leaves_bodies = true
+    for tile in tiles {
+        for p in tile.pages {
+            place_page(mut s, e, p.0, p.1, tile.bytes.view_of()[p.2.start..p.2.end], .None, c, leaf, options, .None, mut nonces, mut scratch, mut bytes)?
         }
     }
-    if s.is_waiting { release_pages(mut s, e, options, .None, mut nonces, mut scratch, mut out)? }
-    finish_chunk(move s, e, c, leaf, options, out.len())
+    if s.is_waiting { release_pages(mut s, e, options, .None, mut nonces, mut scratch, mut bytes)? }
+    let pages: Vec<LoosePage> = []
+    let after: u64 = s.first_data
+    let bodies: Vec<Vec<u8>> = []
+    for tile in move tiles {
+        for p in tile.pages {
+            let body = p.2
+            after += s.offsets.page_locations[pages.len()].compressed_page_size.to_u64() - (body.end - body.start)
+            pages.push(LoosePage { after, tile: bodies.len(), body })
+        }
+        bodies.push(move tile.bytes)
+    }
+    let end: u64 = bytes.len() + s.left_out
+    LooseChunk { chunk: finish_chunk(move s, e, c, leaf, options, end), bytes: move bytes, pages: move pages, tiles: move bodies }
 }
 
-priv fn encode_pages(mut e: PageEncoder, c: Column, leaf: LeafColumn, options: WriteOptions) -> Vec<LoosePage> fails { Error } {
-    let out: Vec<LoosePage> = []
-    for span in split_pages(c, options) {
-        let raw: Vec<u8> = []
-        let page = encode_page(mut e, c, leaf, options, span, mut raw)?
-        out.push(LoosePage { page: move page, raw: move raw })
+/// Look up the values of pages in the dictionary, up to the first page that does without one.
+///
+/// Entries are numbered in the order they come, so one thread has to add them. Once new ones are rare, others look
+/// for the values of many pages at the same time, and leave it only those they don't find.
+priv fn look_up_pages(mut e: PageEncoder, c: Column, leaf: LeafColumn, options: WriteOptions, spans: [PageSpan]) -> Vec<PageCodes> needs { std.tasks.Tasks } {
+    let codes: Vec<PageCodes> = []
+    let limit: u64 = std.num.max(1, options.max_dictionary_bytes)
+    let news_are_rare: bool = false
+    while codes.len() < spans.len() {
+        let at: u64 = codes.len()
+        let span = spans[at]
+        if !news_are_rare || !is_searchable(e.dictionary, c.values.phys_type) {
+            let before: u64 = e.dictionary.keys.len()
+            let indices: Vec<u32> = []
+            let .Some(entries) = look_up_page(mut e, c, leaf, options, span, mut indices) else { return codes }
+            codes.push(PageCodes { entries, indices: move indices })
+            news_are_rare = (entries - before) << 4 < span.values.end - span.values.start
+            continue
+        }
+        // As many pages as before, because their entries are what the others can find.
+        let some: Vec<PageSpan> = spans[at..std.num.min(at * 2, spans.len())].to_vec()
+        let found = std.tasks.par_map_dynamic(some, 1) { s => find_page(e.dictionary, c, s) }
+        let missing: u64 = 0
+        let wanted: u64 = 0
+        for one in move found {
+            let (indices, unknown) = move one
+            if !add_unknown(mut e.dictionary, c.values, spans[codes.len()].values.start, limit, unknown, mut indices) {
+                e.try_dictionary = false
+                return codes
+            }
+            missing += unknown.len()
+            wanted += indices.len()
+            codes.push(PageCodes { entries: e.dictionary.keys.len(), indices: move indices })
+        }
+        news_are_rare = missing << 4 < wanted
+    }
+    codes
+}
+
+priv fn find_page(d: Dictionary, c: Column, span: PageSpan) -> (Vec<u32>, Vec<u32>) {
+    let indices: Vec<u32> = []
+    let unknown: Vec<u32> = []
+    find_values(d, c.values, span.values.start, span.values.end, mut indices, mut unknown)
+    (move indices, move unknown)
+}
+
+/// Encode and compress the pages `job`. The first ones of the chunk have `codes`.
+priv fn encode_tile(
+    plan: ChunkPlan,
+    d: Dictionary,
+    codes: [PageCodes],
+    spans: [PageSpan],
+    job: RowRange,
+    c: Column,
+    leaf: LeafColumn,
+    options: WriteOptions,
+) -> PageTile fails { Error } {
+    let out = PageTile { pages: [], bytes: [] }
+    let is_packed: bool = plan.column.codec != .Uncompressed
+    let scratch = new_compress_scratch()
+    let used: Vec<bool> = []
+    let raw: Vec<u8> = []
+    let packed: Vec<u8> = []
+    if !is_packed && job.start >= codes.len() {
+        let values = RowRange { start: spans[job.start].values.start, end: spans[job.end - 1].values.end }
+        let size: u64 = plain_size(c.values, values)
+        out.bytes.reserve_u8(size + size / 32 + 1024)
+    }
+    for i in job.start..job.end {
+        let from: u64 = out.bytes.len()
+        let entries: Option<u64> = if i < codes.len() { .Some(codes[i].entries) } else { .None }
+        let indices: [u32] = if i < codes.len() { codes[i].indices } else { [] }
+        if !is_packed {
+            let p = encode_page(plan, d, entries, indices, c, leaf, options, spans[i], mut used, mut out.bytes)?
+            let packing = pack_page(p, out.bytes.view_of()[from..out.bytes.len()], plan, options.page_crc, mut scratch, mut packed)?
+            out.pages.push((move p, packing, RowRange { start: from, end: out.bytes.len() }))
+            continue
+        }
+        raw.clear()
+        let p = encode_page(plan, d, entries, indices, c, leaf, options, spans[i], mut used, mut raw)?
+        let packing = pack_page(p, raw, plan, options.page_crc, mut scratch, mut packed)?
+        out.bytes.push_bytes(if packing.is_packed { packed } else { raw })
+        out.pages.push((move p, packing, RowRange { start: from, end: out.bytes.len() }))
     }
     out
 }

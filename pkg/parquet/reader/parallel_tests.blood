@@ -156,3 +156,115 @@ test "encrypted files are written and read in parallel too" {
         read_both(file, meta, ReadOptions {})?
     }
 }
+
+/// Random values that come from few distinct ones at first, and later from many more, so that a dictionary grows
+/// again after new entries have become rare.
+priv fn growing_values(pt: PhysicalType, width: i32, n: u64, step: u64) -> Values {
+    let seed: u64 = 5
+    let v = Values.new(pt, width)
+    for i in 0..n {
+        let x: u64 = next_random(mut seed) % (if i < n / 2 { 3000 } else if i < n / 2 + n / 8 { 3020 } else { 40000 }) * step
+        match pt {
+            .Int32 => v.i32s.push(x.to_i32() - 1000000),
+            .Int64 => v.i64s.push(x.to_i64() - 5000),
+            .Float => v.f32s.push(x.to_f32() / 8.0),
+            .Double => v.f64s.push(x.to_f64() / 8.0),
+            .ByteArray => {
+                v.bytes.push_bytes(if x % 5 == 0 { "a text that takes more than a slot ${x}" } else { "text ${x}" })
+                v.offsets.push(v.bytes.len())
+            },
+            _ => {
+                v.bytes.push_bytes("${x + 10000000}")
+                v.fixed_count += 1
+            },
+        }
+    }
+    v
+}
+
+test "a chunk that threads share has the bytes of one written alone" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let shapes: Vec<(PhysicalType, i32, u64, u64)> = [
+            (.Int32, 0, 560000, 50021), (.Int64, 0, 280000, 1), (.Int64, 0, 280000, 1000003), (.Float, 0, 560000, 1), (.Double, 0, 280000, 1),
+            (.ByteArray, 0, 200000, 1), (.FixedLenByteArray, 8, 280000, 1),
+        ]
+        // Chunks that began with a dictionary and went on without, and that kept it.
+        let changed: u64 = 0
+        let kept: u64 = 0
+        for (pt, width, n, step) in shapes {
+            let values = growing_values(pt, width, n, step)
+            for repetition in [RepetitionType.Required, .Optional, .Repeated] {
+                let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1), SchemaElement.column("x", repetition, pt).with_length(width)]
+                if pt != .FixedLenByteArray { schema[1] = SchemaElement.column("x", repetition, pt) }
+                let c = Column { values: values.clone(), num_rows: n }
+                if repetition != .Required {
+                    // Every ninth slot has no value.
+                    c.max_def = 1
+                    for i in 0..n {
+                        if i % 8 == 3 { c.def_levels.push(0) }
+                        c.def_levels.push(1)
+                    }
+                    c.num_rows = c.def_levels.len()
+                }
+                if repetition == .Repeated {
+                    c.max_rep = 1
+                    let is_start: Vec<bool> = [i == 0 || c.def_levels[i] == 0 || c.def_levels[i - 1] == 0 || i % 3 == 0 for i in 0..c.def_levels.len()]
+                    c.rep_levels = [if s { 0u16 } else { 1u16 } for s in is_start]
+                    c.num_rows = 0
+                    for s in is_start { c.num_rows += if s { 1 } else { 0 } }
+                }
+                for limit in [0u64, 24100, 100000, 1048576] {
+                    for version in [PageVersion.V1, .V2] {
+                        let codec: CompressionCodec = if version == .V1 && limit != 100000 { .Uncompressed } else { .Snappy }
+                        let column = ColumnOptions { codec, encoding: if limit == 24100 { .Some(.RleDictionary) } else { .None }, bloom_filter_fpp: .Some(0.1) }
+                        let options = WriteOptions { page_version: version, max_dictionary_bytes: limit, page_statistics: true, column }
+                        let groups: Vec<Vec<Column>> = [[c.clone()]]
+                        let serial = FileWriter.new(schema.clone(), options.clone())?
+                        serial.write_row_group(groups[0])?
+                        let parallel = FileWriter.new(schema.clone(), options.clone())?
+                        parallel.write_row_groups(groups)?
+                        let (want, meta) = FileWriter.finish(move serial)?
+                        let (got, _) = FileWriter.finish(move parallel)?
+                        assert got == want
+                        assert !write_loose_chunk(c, meta.leaves[0], options, true)?.pages.is_empty()
+                        let .Some(m) = meta.row_groups[0].columns[0].meta_data else { assert false }
+                        let coded: bool = m.dictionary_page_offset.is_some()
+                        let plain: bool = m.encoding_stats.len() == 3
+                        if coded && plain { changed += 1 }
+                        if coded && !plain { kept += 1 }
+                    }
+                }
+            }
+        }
+        assert changed >= 40 && kept >= 40
+    }
+}
+
+test "a dictionary that takes more than it saves is left out, whoever writes the chunk" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let seed: u64 = 3
+        let n: u64 = 280000
+        // The first page shows that almost all of these are new.
+        let unique = Values { phys_type: .Double, f64s: [i.to_f64() for i in 0..n] }
+        // Here only the whole chunk does.
+        let rare = Values.new(.Double, 0)
+        for _ in 0..n { rare.f64s.push((next_random(mut seed) % 600000).to_f64()) }
+        for values in [move unique, move rare] {
+            for limit in [1048576u64, 100000000] {
+                let options = WriteOptions { max_dictionary_bytes: limit, column: ColumnOptions { codec: .Uncompressed } }
+                let groups: Vec<Vec<Column>> = [[Column { values: values.clone(), num_rows: n }]]
+                let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1), SchemaElement.column("x", .Required, .Double)]
+                let serial = FileWriter.new(schema.clone(), options.clone())?
+                serial.write_row_group(groups[0])?
+                let parallel = FileWriter.new(move schema, move options)?
+                parallel.write_row_groups(groups)?
+                let (want, meta) = FileWriter.finish(move serial)?
+                let (got, _) = FileWriter.finish(move parallel)?
+                assert got == want
+                let .Some(m) = meta.row_groups[0].columns[0].meta_data else { assert false }
+                // Only a dictionary that hit the limit stays for the pages before that.
+                assert m.dictionary_page_offset.is_some() == (limit == 1048576 && values.f64s[1] != 1.0)
+            }
+        }
+    }
+}

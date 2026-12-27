@@ -201,7 +201,7 @@ test "byte arrays come back from PLAIN and dictionary pages" {
             assert found == v
             if n > 0 {
                 let used: Vec<bool> = []
-                assert dictionary_bounds(d, codes, .Bytes, mut used) == v.bounds(0, n, .Bytes, false)
+                assert dictionary_bounds(d, d.keys.len(), codes, .Bytes, mut used) == v.bounds(0, n, .Bytes, false)
                 if v.bytes.len() > 0 {
                     let small = Values.new(.ByteArray, 0)
                     let r = try decode_dictionary_page(d.values, page, width, n, v.bytes.len() - 1, mut small)
@@ -425,7 +425,7 @@ test "page bounds from a dictionary see entries that come late" {
         assert intern_values(mut d, v, 0, 3000, 1000000, mut codes)
         let used: Vec<bool> = []
         for to in [100u64, 2990, 2991, 3000] {
-            assert dictionary_bounds(d, codes.view_of()[0..to], .Bytes, mut used) == v.bounds(0, to, .Bytes, false)
+            assert dictionary_bounds(d, d.keys.len(), codes.view_of()[0..to], .Bytes, mut used) == v.bounds(0, to, .Bytes, false)
         }
     }
 }

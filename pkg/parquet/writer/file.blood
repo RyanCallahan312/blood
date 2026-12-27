@@ -319,14 +319,6 @@ priv fn FileWriter.add_row_group(mut w: FileWriter, rows: u64, start: u64, move 
     })
 }
 
-/// A chunk made away from the file.
-priv struct LooseChunk {
-    priv chunk: ChunkOutput,
-    priv bytes: Vec<u8>,
-    /// Bytes of its bloom filter, if it has one.
-    priv bloom: Vec<u8>,
-}
-
 /// Write row groups, each a list with one column for each leaf, using every thread `Tasks` offers. The file
 /// is the same as after a `write_row_group` for each. If any chunk fails, none of the groups are written.
 ///
@@ -432,23 +424,35 @@ priv fn FileWriter.place_chunks(mut w: FileWriter, rows: [u64], move made: Vec<L
     let columns: u64 = w.meta.leaves.len()
     // A group's chunks come first, then its bloom filters.
     let parts: Vec<Part> = []
+    // The first part of each chunk, and the part with its bloom filter.
+    let firsts: Vec<(u64, u64)> = [(0, 0) for _ in made]
     for g in 0..rows.len() {
-        for i in 0..columns { parts.push(Part { chunk: g * columns + i, is_bloom: false }) }
-        for i in 0..columns { parts.push(Part { chunk: g * columns + i, is_bloom: true }) }
+        for i in g * columns..(g + 1) * columns {
+            firsts[i].0 = parts.len()
+            let from: u64 = 0
+            for k in 0..made[i].pages.len() {
+                parts.push(Part { chunk: i, at: .Bytes { from, to: made[i].pages[k].after } })
+                parts.push(Part { chunk: i, at: .Body { page: k } })
+                from = made[i].pages[k].after
+            }
+            parts.push(Part { chunk: i, at: .Bytes { from, to: made[i].bytes.len() } })
+        }
+        for i in g * columns..(g + 1) * columns {
+            firsts[i].1 = parts.len()
+            parts.push(Part { chunk: i, at: .Bloom })
+        }
     }
     let base: u64 = w.position()
     let starts = append_parts(mut w.out, made, parts)
     let placed: Vec<PlacedChunk> = []
     let g: u64 = 0
+    let at: u64 = 0
     for m in move made {
-        let first: u64 = g * columns * 2
-        let i: u64 = placed.len()
-        placed.push(PlacedChunk {
-            chunk: move m.chunk, base: base + starts[first + i],
-            bloom_at: base + starts[first + columns + i], bloom_len: m.bloom.len(),
-        })
+        let (first, bloom) = firsts[at]
+        placed.push(PlacedChunk { chunk: move m.chunk, base: base + starts[first], bloom_at: base + starts[bloom], bloom_len: m.bloom.len() })
+        at += 1
         if placed.len() == columns {
-            w.add_row_group(rows[g], base + starts[first], std.mem.take(mut placed))
+            w.add_row_group(rows[g], base + starts[firsts[at - columns].0], std.mem.take(mut placed))
             g += 1
         }
     }
@@ -463,11 +467,25 @@ priv fn FileWriter.place_chunks(mut w: FileWriter, rows: [u64], move made: Vec<L
 @derive(Copy)
 priv struct Part {
     priv chunk: u64,
-    priv is_bloom: bool,
+    priv at: PartOf,
+}
+
+@derive(Copy)
+priv enum PartOf {
+    Bytes { from: u64, to: u64 },
+    Body { page: u64 },
+    Bloom,
 }
 
 priv fn part_bytes(made: [LooseChunk], p: Part) -> [u8] from { made } {
-    if p.is_bloom { made[p.chunk].bloom } else { made[p.chunk].bytes }
+    match p.at {
+        .Bytes { from, to } => made[p.chunk].bytes.view_of()[from..to],
+        .Body { page } => {
+            let body = made[p.chunk].pages[page]
+            made[p.chunk].tiles[body.tile].view_of()[body.body.start..body.body.end]
+        },
+        .Bloom => made[p.chunk].bloom,
+    }
 }
 
 /// Bytes each task copies when chunks are joined.
@@ -512,11 +530,9 @@ priv fn append_parts(mut out: Vec<u8>, made: [LooseChunk], parts: [Part]) -> Vec
 priv fn make_chunk(c: Column, leaf: LeafColumn, length: u64, options: WriteOptions) -> LooseChunk needs { std.tasks.Tasks } fails { Error } {
     check_column(c, leaf)?
     if length > 0 { check_vectors(c, leaf, length)? }
-    let bytes: Vec<u8> = []
-    let chunk = write_chunk_parallel(c, leaf, options, mut bytes)?
-    let bloom: Vec<u8> = []
-    if chunk_bloom(c, leaf, options) is .Some(f) { f.write_into(mut bloom) }
-    LooseChunk { chunk: move chunk, bytes: move bytes, bloom: move bloom }
+    let made = write_loose_chunk(c, leaf, options, true)?
+    if chunk_bloom(c, leaf, options) is .Some(f) { f.write_into(mut made.bloom) }
+    made
 }
 
 /// File offset of the next byte.

@@ -24,7 +24,9 @@ priv fn encode_block(
             mut sc.lits, mut sc.seq_buf, mut nr0, mut nr1, mut nr2, start, window, origin,
         )
     }
-    if count == 0u64 || lits_len + count + 3u64 >= size { return false }
+    if count == 0u64 || lits_len + count + 3u64 >= size {
+        return dict_len == 0u64 && encode_literals_only(input[start..input.len], save_entropy, mut sc)
+    }
     sc.blk.truncate(0)
     let lits: [u8] = sc.lits.slice_u8(0, lits_len)
     let new_hlens: [u8; 256] = [0u8; 256]
@@ -70,20 +72,65 @@ priv fn encode_block(
     if fse_res == 0u64 || sc.blk.len() == 0u64 || sc.blk.len() >= size { return false }
     sc.r0 = nr0; sc.r1 = nr1; sc.r2 = nr2
     if !save_entropy { return true }
-    if wrote_huff {
-        if sc.prev_huff_lens.len() < 256u64 { sc.prev_huff_lens = std.buf.filled<u8>(256u64, 0u8) }
-        if sc.prev_huff_codes.len() < 256u64 { sc.prev_huff_codes = std.buf.filled<u32>(256u64, 0u32) }
-        let dl: [u8] = sc.prev_huff_lens.slice_u8_mut(0u64, 256u64)
-        let dc: [u32] = sc.prev_huff_codes.slice_mut(0u64, 256u64)
-        for s: u64 in 0..256u64 { dl[s] = new_hlens[s]; dc[s] = new_hcodes[s] }
-        sc.prev_huff_valid = true
-    }
+    if wrote_huff { huff_save_prev(new_hlens, new_hcodes, mut sc) }
     let m_ll: u64 = fse_res & 3u64
     let m_of: u64 = (fse_res >> 4u64) & 3u64
     let m_ml: u64 = (fse_res >> 8u64) & 3u64
     if m_ll == 1u64 || m_ll == 2u64 { fse_save_prev(0u64, mut ft.ll, mut sc) } else if m_ll == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~1u64 }
     if m_of == 1u64 || m_of == 2u64 { fse_save_prev(1u64, mut ft.of, mut sc) } else if m_of == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~2u64 }
     if m_ml == 1u64 || m_ml == 2u64 { fse_save_prev(2u64, mut ft.ml, mut sc) } else if m_ml == 0u64 { sc.prev_fse_mask = sc.prev_fse_mask & ~4u64 }
+    true
+}
+
+/// Keep a block's Huffman table, which the next block may repeat.
+priv fn huff_save_prev(lens: [u8; 256], codes: [u32; 256], mut sc: CompScratch) {
+    if sc.prev_huff_lens.len() < 256u64 { sc.prev_huff_lens = std.buf.filled<u8>(256u64, 0u8) }
+    if sc.prev_huff_codes.len() < 256u64 { sc.prev_huff_codes = std.buf.filled<u32>(256u64, 0u32) }
+    let dl: [u8] = sc.prev_huff_lens.slice_u8_mut(0u64, 256u64)
+    let dc: [u32] = sc.prev_huff_codes.slice_mut(0u64, 256u64)
+    for s: u64 in 0..256u64 { dl[s] = lens[s]; dc[s] = codes[s] }
+    sc.prev_huff_valid = true
+}
+
+/// Whether Huffman coding would save enough of a block, about 4%, to be worth decoding. Up to 17 stretches of 256
+/// bytes across the block decide.
+@overflow(wrap)
+priv fn literals_pay(block: [u8]) -> bool {
+    let hist: [u64; 256] = [0u64; 256]
+    let step: u64 = std.num.max(block.len / 16u64, 256u64)
+    let seen: u64 = 0u64
+    let from: u64 = 0u64
+    while from < block.len {
+        let part: [u8] = block[from..min_u64(from + 256u64, block.len)]
+        for b in part { hist[b.to_u64()] += 1u64 }
+        seen += part.len
+        from += step
+    }
+    let total: u64 = log2_q12_any(seen)
+    let bits_q12: u64 = 0u64
+    for h in hist { if h > 0u64 { bits_q12 += h * (total - log2_q12_any(h)) } }
+    bits_q12 * 1_000u64 <= ((seen * 7700u64) << 12u64)
+}
+
+/// Write a block without sequences, whose literals may still take fewer bytes than the block itself. The repeat
+/// offsets and FSE tables stay as they were, for the decoder as well.
+priv fn encode_literals_only(block: [u8], save_entropy: bool, mut sc: CompScratch) -> bool {
+    if block.len < 64u64 || !literals_pay(block) { return false }
+    sc.blk.truncate(0)
+    let new_hlens: [u8; 256] = [0u8; 256]
+    let new_hcodes: [u32; 256] = [0u32; 256]
+    let empty_u8: [u8] = []
+    let empty_u32: [u32] = []
+    let repeats: bool = sc.prev_huff_valid && sc.prev_huff_lens.len() >= 256u64 && sc.prev_huff_codes.len() >= 256u64
+    let prev_hl: [u8] = if repeats { sc.prev_huff_lens.slice_u8(0u64, 256u64) } else { empty_u8 }
+    let prev_hc: [u32] = if repeats { sc.prev_huff_codes.slice(0u64, 256u64) } else { empty_u32 }
+    let wrote_huff: bool = emit_literal_section_fast(
+        mut sc.blk, block, block.len, mut sc.sbuf, mut sc.huff_pw, mut sc.huff_pkgs,
+        repeats, prev_hl, prev_hc, mut new_hlens, mut new_hcodes,
+    )
+    sc.blk.push(0)
+    if sc.blk.len() >= block.len { return false }
+    if save_entropy && wrote_huff { huff_save_prev(new_hlens, new_hcodes, mut sc) }
     true
 }
 

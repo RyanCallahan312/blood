@@ -14,7 +14,7 @@ priv fn pack_seq_extra(ll: u64, ml: u64, ov: u64) -> SeqCode {
             a: oex.to_u32(),
             b: 0u32,
             c: (ll | (oc << 8u64) | ((ml - 3u64) << 16u64) | (oc << 24u64)).to_u32(),
-            pad: 0u32,
+            kind: 0u32,
         }
     }
     let lc: u64 = ll
@@ -49,7 +49,7 @@ priv fn pack_seq_extra(ll: u64, ml: u64, ov: u64) -> SeqCode {
         a: extra.to_u32(),
         b: (extra >> 32u64).to_u32(),
         c: (lc | (oc << 8u64) | (mc << 16u64) | (width << 24u64)).to_u32(),
-        pad: 0u32,
+        kind: 0u32,
     }
 }
 

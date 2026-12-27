@@ -1271,7 +1271,7 @@ priv fn zd_repeat_mode_bad_frame() -> Vec<u8> {
 
 /// A 1 KiB window, then a four-byte match at distance 1025 after the RLE block.
 priv fn zd_window_boundary_frame(produced: u64) -> Vec<u8> {
-    let payload = zd_one_seq_payload([], SeqCode { a: 0, b: 4, c: 1028, pad: 0 })
+    let payload = zd_one_seq_payload([], SeqCode { a: 0, b: 4, c: 1028, kind: 0 })
     let frame: Vec<u8> = []
     put(mut frame, FRAME_MAGIC, 4)
     put(mut frame, 0, 2)
@@ -1286,7 +1286,7 @@ priv fn zd_window_boundary_frame(produced: u64) -> Vec<u8> {
 /// "ABCDEFGH"[5..8] then periodic overlap from the frame literals "12".
 priv fn zd_crossing_dict_frame() -> Vec<u8> {
     let lits: [u8; 2] = [49u8, 50u8]
-    let seq: SeqCode = SeqCode { a: 2u32, b: 9u32, c: 8u32, pad: 0u32 }
+    let seq: SeqCode = SeqCode { a: 2u32, b: 9u32, c: 8u32, kind: 0u32 }
     let payload: Vec<u8> = zd_one_seq_payload(lits, seq)
     zd_single_compressed_frame(payload.view_of())
 }
@@ -1511,7 +1511,7 @@ test "zstd dict fast path round trips over 128 sequences single segment and reje
         } else {
             40u64
         }
-        seqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: (dist + 3u64).to_u32(), pad: 0u32 })
+        seqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: (dist + 3u64).to_u32(), kind: 0u32 })
         for _m in 0u64..ml {
             let cur: u64 = expected.len()
             if dist > cur {
@@ -1558,7 +1558,7 @@ test "zstd dict fast path round trips over 128 sequences single segment and reje
     let stream_b: Vec<u8> = zd_stream_decode_dict(frame_b.view_of(), 37u64, raw_dict)?
     assert zd_bytes_equal(stream_b.view_of(), expected.view_of())
     // (c) Sequence offset exceeding frame_pos + dict_len fails with Corrupt (both <= window and > window).
-    seqs[20u64] = SeqCode { a: 3u32, b: 12u32, c: (fp20 + dict_bytes.len + 1u64 + 3u64).to_u32(), pad: 0u32 }
+    seqs[20u64] = SeqCode { a: 3u32, b: 12u32, c: (fp20 + dict_bytes.len + 1u64 + 3u64).to_u32(), kind: 0u32 }
     let bad_payload: Vec<u8> = zd_multi_seq_payload(lits.view_of(), seqs.view_of())?
     assert bad_payload.len() <= exp_len
     let bad_win: Vec<u8> = zd_window_compressed_frame(0x20u8, bad_payload.view_of())
@@ -2826,7 +2826,7 @@ test "zstd wave7 r2 idle-window guard, post-error poison, and window-boundary er
 
     // 3a. frame_before = 1020, room = 4, eff_window = 1024, ll = 4, ml = 3, distance = 1500 (off_value = 1503).
     let lits4: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
-    let p_1020: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 1503u32, pad: 0u32 })
+    let p_1020: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 1503u32, kind: 0u32 })
     let f_1020: Vec<u8> = []
     put(mut f_1020, 0xfd2fb528u64, 4u64)
     f_1020.push(0u8)
@@ -2842,7 +2842,7 @@ test "zstd wave7 r2 idle-window guard, post-error poison, and window-boundary er
 
     // 3b. frame_before = 1024, room = 0, eff_window = 1024, ll = 0, ml = 3, distance = 1500 (off_value = 1503).
     let no_lits: [u8] = []
-    let p_1024: Vec<u8> = zd_one_seq_payload(no_lits, SeqCode { a: 0u32, b: 3u32, c: 1503u32, pad: 0u32 })
+    let p_1024: Vec<u8> = zd_one_seq_payload(no_lits, SeqCode { a: 0u32, b: 3u32, c: 1503u32, kind: 0u32 })
     let f_1024: Vec<u8> = []
     put(mut f_1024, 0xfd2fb528u64, 4u64)
     f_1024.push(0u8)
@@ -2857,7 +2857,7 @@ test "zstd wave7 r2 idle-window guard, post-error poison, and window-boundary er
     assert try { let _ = decompress_with_dict(f_1024.view_of(), d_1k, 1024u64)?; false } catch { Error.Corrupt => true, _ => ? }
 
     // 3c. Positive control: frame_before = 1020, room = 4, ll = 0, ml = 4, distance = 1500 (valid at frame_pos = 1020 < 1024).
-    let p_ok: Vec<u8> = zd_one_seq_payload(no_lits, SeqCode { a: 0u32, b: 4u32, c: 1503u32, pad: 0u32 })
+    let p_ok: Vec<u8> = zd_one_seq_payload(no_lits, SeqCode { a: 0u32, b: 4u32, c: 1503u32, kind: 0u32 })
     let f_ok: Vec<u8> = []
     put(mut f_ok, 0xfd2fb528u64, 4u64)
     f_ok.push(0u8)
@@ -2894,7 +2894,7 @@ test "zstd wave7 r3 crossing-block window-boundary dict and non-dict parity" {
     // Case 2: Crossing-block illegal dict ref with has_size = true, content_size = 1027,
     // max_out = 1027 (single = false, window = 1024, frame_before = 1020, room = 7 > 4).
     let lits4: [u8; 4] = [0x41u8, 0x42u8, 0x43u8, 0x44u8]
-    let p_bad_dict: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 1503u32, pad: 0u32 })
+    let p_bad_dict: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 1503u32, kind: 0u32 })
     let f_sz: Vec<u8> = []
     put(mut f_sz, 0xfd2fb528u64, 4u64)
     f_sz.push(0x40u8)
@@ -2912,7 +2912,7 @@ test "zstd wave7 r3 crossing-block window-boundary dict and non-dict parity" {
     // real_frame_pos = 1120 > eff_window = 1024, reading d.win[1020] = frame[20]) with max_out = 2048.
     let lits100: Vec<u8> = []
     for i in 0u64..100u64 { lits100.push((0x61u64 + (i % 26u64)).to_u8()) }
-    let seq_ow: [SeqCode; 1] = [SeqCode { a: 100u32, b: 3u32, c: 1103u32, pad: 0u32 }]
+    let seq_ow: [SeqCode; 1] = [SeqCode { a: 100u32, b: 3u32, c: 1103u32, kind: 0u32 }]
     let p_ow: Vec<u8> = zd_multi_seq_payload(lits100.view_of(), seq_ow)?
     let f_ow: Vec<u8> = []
     put(mut f_ow, 0xfd2fb528u64, 4u64)
@@ -2929,7 +2929,7 @@ test "zstd wave7 r3 crossing-block window-boundary dict and non-dict parity" {
 
     // Case 4a: Valid crossing-block positive control (ll = 4, ml = 3, distance = 500 <= 1024 at
     // real_frame_pos = 1024; copies frame[524..527]).
-    let p_ok1: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 503u32, pad: 0u32 })
+    let p_ok1: Vec<u8> = zd_one_seq_payload(lits4, SeqCode { a: 4u32, b: 3u32, c: 503u32, kind: 0u32 })
     let f_ok1: Vec<u8> = []
     put(mut f_ok1, 0xfd2fb528u64, 4u64)
     f_ok1.push(0u8)
@@ -2952,8 +2952,8 @@ test "zstd wave7 r3 crossing-block window-boundary dict and non-dict parity" {
     // exact window limit (real_frame_pos = 1027 >= 1024, distance = 1024, ml = 5 -> frame[3..8]).
     let lits3: [u8; 3] = [0x5au8, 0x5bu8, 0x5cu8]
     let seqs2: [SeqCode; 2] = [
-        SeqCode { a: 1u32, b: 4u32, c: 1503u32, pad: 0u32 },
-        SeqCode { a: 2u32, b: 5u32, c: 1027u32, pad: 0u32 },
+        SeqCode { a: 1u32, b: 4u32, c: 1503u32, kind: 0u32 },
+        SeqCode { a: 2u32, b: 5u32, c: 1027u32, kind: 0u32 },
     ]
     let p_ok2: Vec<u8> = zd_multi_seq_payload(lits3, seqs2)?
     let f_ok2: Vec<u8> = []
@@ -3217,17 +3217,17 @@ test "zstd wave9 run_seqs_tail split loop last seq and huff_tail direct stores" 
                 let seqs: Vec<SeqCode> = []
                 let exp: Vec<u8> = []
                 if cnt == 1u64 {
-                    seqs.push(SeqCode { a: 40u32, b: ml.to_u32(), c: (d + 3u64).to_u32(), pad: 0u32 })
+                    seqs.push(SeqCode { a: 40u32, b: ml.to_u32(), c: (d + 3u64).to_u32(), kind: 0u32 })
                     for i in 0u64..40u64 { exp.push(lits.view_of()[i]) }
                 } else {
-                    seqs.push(SeqCode { a: 40u32, b: 4u32, c: 11u32, pad: 0u32 })
+                    seqs.push(SeqCode { a: 40u32, b: 4u32, c: 11u32, kind: 0u32 })
                     for i in 0u64..40u64 { exp.push(lits.view_of()[i]) }
                     for _k in 0u64..4u64 { exp.push(exp.view_of()[exp.len() - 8u64]) }
                     for s_i in 1u64..(cnt - 1u64) {
                         let lb: u8 = ((s_i * 19u64 + di) & 255u64).to_u8()
                         lits.push(lb)
                         exp.push(lb)
-                        seqs.push(SeqCode { a: 1u32, b: 5u32, c: 15u32, pad: 0u32 })
+                        seqs.push(SeqCode { a: 1u32, b: 5u32, c: 15u32, kind: 0u32 })
                         for _k in 0u64..5u64 { exp.push(exp.view_of()[exp.len() - 12u64]) }
                     }
                     let ll_last: u64 = (di + mi) & 7u64
@@ -3236,7 +3236,7 @@ test "zstd wave9 run_seqs_tail split loop last seq and huff_tail direct stores" 
                         lits.push(lb)
                         exp.push(lb)
                     }
-                    seqs.push(SeqCode { a: ll_last.to_u32(), b: ml.to_u32(), c: (d + 3u64).to_u32(), pad: 0u32 })
+                    seqs.push(SeqCode { a: ll_last.to_u32(), b: ml.to_u32(), c: (d + 3u64).to_u32(), kind: 0u32 })
                 }
                 for _k in 0u64..ml { exp.push(exp.view_of()[exp.len() - d]) }
                 let payload: Vec<u8> = zd_multi_seq_payload(lits.view_of(), seqs.view_of())?
@@ -3252,10 +3252,10 @@ test "zstd wave9 run_seqs_tail split loop last seq and huff_tail direct stores" 
     for rep_code in [1u64, 2u64, 3u64] {
         let seqs: Vec<SeqCode> = []
         let exp: Vec<u8> = []
-        seqs.push(SeqCode { a: 16u32, b: 4u32, c: 9u32, pad: 0u32 })
+        seqs.push(SeqCode { a: 16u32, b: 4u32, c: 9u32, kind: 0u32 })
         for i in 0u64..16u64 { exp.push(rep_lits.view_of()[i]) }
         for _k in 0u64..4u64 { exp.push(exp.view_of()[exp.len() - 6u64]) }
-        seqs.push(SeqCode { a: 0u32, b: 6u32, c: rep_code.to_u32(), pad: 0u32 })
+        seqs.push(SeqCode { a: 0u32, b: 6u32, c: rep_code.to_u32(), kind: 0u32 })
         let d_use: u64 = if rep_code == 1u64 { 1u64 } else if rep_code == 2u64 { 4u64 } else { 5u64 }
         for _k in 0u64..6u64 { exp.push(exp.view_of()[exp.len() - d_use]) }
         let payload: Vec<u8> = zd_multi_seq_payload(rep_lits.view_of(), seqs.view_of())?
@@ -3264,8 +3264,8 @@ test "zstd wave9 run_seqs_tail split loop last seq and huff_tail direct stores" 
         assert zd_bytes_equal(got.view_of(), exp.view_of())
     }
     let bad_seqs: Vec<SeqCode> = []
-    bad_seqs.push(SeqCode { a: 16u32, b: 3u32, c: 4u32, pad: 0u32 })
-    bad_seqs.push(SeqCode { a: 0u32, b: 3u32, c: 3u32, pad: 0u32 })
+    bad_seqs.push(SeqCode { a: 16u32, b: 3u32, c: 4u32, kind: 0u32 })
+    bad_seqs.push(SeqCode { a: 0u32, b: 3u32, c: 3u32, kind: 0u32 })
     let bad_pay: Vec<u8> = zd_multi_seq_payload(rep_lits.view_of(), bad_seqs.view_of())?
     let bad_fr: Vec<u8> = zd_window_compressed_frame(0u8, bad_pay.view_of())
     assert try { let _ = decompress(bad_fr.view_of(), 64u64)?; false } catch { Error.Corrupt => true, _ => ? }

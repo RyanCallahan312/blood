@@ -1093,7 +1093,7 @@ priv fn assert_nodict_fast_16_dirty_matches_zeroed(
         assert x.a == y.a
         assert x.b == y.b
         assert x.c == y.c
-        assert x.pad == y.pad
+        assert x.kind == y.kind
     }
     for i in 0..65_536 {
         assert hd[i] == hf[i]
@@ -1820,7 +1820,7 @@ test "zstd FSE normalization, descriptions, custom tables, and stream selection 
     }
     let (tmp, ft): (Vec<u8>, FseTriple) = ([], fresh_fse_triple())
     let (e64, e16): ([u64], [u16]) = ([], [])
-    let rle_raw: Vec<SeqCode> = [SeqCode { a: 4, b: 8, c: 16, pad: 0 } for _ in 0..160]
+    let rle_raw: Vec<SeqCode> = [SeqCode { a: 4, b: 8, c: 16, kind: 0 } for _ in 0..160]
     let rle_seqs: Vec<SeqCode> = [s for s in rle_raw]
     let rle_n = rle_raw.len()
     let (rle_out, pre_out): (Vec<u8>, Vec<u8>) = ([], [])
@@ -1837,7 +1837,7 @@ test "zstd FSE normalization, descriptions, custom tables, and stream selection 
     for s in 0..53 { for _ in 0..PREDEF_ENC_ML.count[s].to_u64() { pre_ml.push(s) } }
     let (pd_seqs, pd_raw): (Vec<SeqCode>, Vec<SeqCode>) = (Vec.with_capacity<SeqCode>(128), Vec.with_capacity<SeqCode>(128))
     for i in 0..128 {
-        let sc = SeqCode { a: LL_BASE[pre_ll[i % pre_ll.len()]].to_u32(), b: ML_BASE[pre_ml[i % pre_ml.len()]].to_u32(), c: (1u64 << pre_of[i % pre_of.len()]).to_u32(), pad: 0 }
+        let sc = SeqCode { a: LL_BASE[pre_ll[i % pre_ll.len()]].to_u32(), b: ML_BASE[pre_ml[i % pre_ml.len()]].to_u32(), c: (1u64 << pre_of[i % pre_of.len()]).to_u32(), kind: 0 }
         pd_seqs.push(sc)
         pd_raw.push(sc)
     }
@@ -1913,7 +1913,7 @@ test "zstd emit_sequences_quad handles 4-way histogram tails, 60-bit and 63-bit 
     for cnt in 1..10 {
         let (q, r): (Vec<SeqCode>, Vec<SeqCode>) = (Vec.with_capacity<SeqCode>(cnt), Vec.with_capacity<SeqCode>(cnt))
         for i in 0..cnt {
-            let sc = SeqCode { a: (if (i & 1) == 0 { 0 } else { 19 + i }).to_u32(), b: (if i % 3 == 0 { 4 } else { 40 + i * 7 }).to_u32(), c: (1 + i * 13).to_u32(), pad: 0 }
+            let sc = SeqCode { a: (if (i & 1) == 0 { 0 } else { 19 + i }).to_u32(), b: (if i % 3 == 0 { 4 } else { 40 + i * 7 }).to_u32(), c: (1 + i * 13).to_u32(), kind: 0 }
             q.push(sc)
             r.push(sc)
         }
@@ -1930,11 +1930,11 @@ test "zstd emit_sequences_quad handles 4-way histogram tails, 60-bit and 63-bit 
     let (raw_wide, pk_wide): (Vec<SeqCode>, Vec<SeqCode>) = ([], [])
     for k in 0..16 {
         let (ll, ml, ov) = (if (k & 1) == 0 { 65_536 + k * 997 } else { k }, if (k & 2) == 0 { 65_539 + k * 1_301 } else { 3 + k }, (1u64 << (13 + (k % 16))) + k * 7_919)
-        raw_wide.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), pad: 0 })
+        raw_wide.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), kind: 0 })
         pk_wide.push(pack_seq_extra(ll, ml, ov))
     }
     for pad_ov in 1..9 {
-        let r2: Vec<SeqCode> = [SeqCode { a: 131_069, b: 131_072, c: ((1u64 << 28) + 0x05a5_5a5a).to_u32(), pad: 0 }, SeqCode { a: 1, b: 4, c: ((1u64 << pad_ov) - 1).to_u32(), pad: 0 }]
+        let r2: Vec<SeqCode> = [SeqCode { a: 131_069, b: 131_072, c: ((1u64 << 28) + 0x05a5_5a5a).to_u32(), kind: 0 }, SeqCode { a: 1, b: 4, c: ((1u64 << pad_ov) - 1).to_u32(), kind: 0 }]
         let p2 = pack_seqs_copy(r2.view_of())
         assert (p2[0].c.to_u64() >> 24) == 60
         let (b2, pft2): (Vec<u8>, FseTriple) = ([], predef_fse_triple())
@@ -1965,12 +1965,12 @@ test "zstd emit_sequences_quad handles 4-way histogram tails, 60-bit and 63-bit 
     assert (p63_pat.b.to_u64() >> 28) == 6
     let pft63 = FseTriple { ll: PREDEF_ENC_LL, of: cof, ml: PREDEF_ENC_ML }
     for pad_oc in 0..8 {
-        let r63: Vec<SeqCode> = [SeqCode { a: 131_071, b: 131_074, c: 0xffff_ffff, pad: 0 }, SeqCode { a: 65_536 + 0xa55a, b: 65_539 + 0x5aa5, c: 0xe965_a3c7, pad: 0 }, SeqCode { a: 1, b: 4, c: ((1u64 << (pad_oc + 1)) - 1).to_u32(), pad: 0 }]
+        let r63: Vec<SeqCode> = [SeqCode { a: 131_071, b: 131_074, c: 0xffff_ffff, kind: 0 }, SeqCode { a: 65_536 + 0xa55a, b: 65_539 + 0x5aa5, c: 0xe965_a3c7, kind: 0 }, SeqCode { a: 1, b: 4, c: ((1u64 << (pad_oc + 1)) - 1).to_u32(), kind: 0 }]
         let got63: Vec<u8> = []
         assert fse_emit_sequences_quad(pack_seqs_copy(r63.view_of()).view_of(), 3, mut pft63, mut got63)
         assert_seq_stream(got63.view_of(), cof_rows.slice(0, SEQ_TABLES_LEN), c_ll_m.log, c_of_m.log, c_ml_m.log, r63.view_of())?
     }
-    let wide_r: Vec<SeqCode> = [SeqCode { a: 65_536, b: 65_539, c: 4_194_304, pad: 0 }, SeqCode { a: 131_071, b: 131_074, c: 0xffff_ffff, pad: 0 }, SeqCode { a: 1, b: 4, c: 3, pad: 0 }, SeqCode { a: 65_536 + 0x1234, b: 65_539 + 0xedcb, c: 0xf123_4567, pad: 0 }]
+    let wide_r: Vec<SeqCode> = [SeqCode { a: 65_536, b: 65_539, c: 4_194_304, kind: 0 }, SeqCode { a: 131_071, b: 131_074, c: 0xffff_ffff, kind: 0 }, SeqCode { a: 1, b: 4, c: 3, kind: 0 }, SeqCode { a: 65_536 + 0x1234, b: 65_539 + 0xedcb, c: 0xf123_4567, kind: 0 }]
     let wide_q: Vec<SeqCode> = [s for s in wide_r]
     let wout: Vec<u8> = []
     let wm = emit_sequences_quad(mut wout, mut wide_q.slice_mut(0, 4), 4, 0, [0u64; 3], [0u64; 3], e64, e16, e16, mut ft, mut tmp)?
@@ -2378,7 +2378,7 @@ test "zstd multi-sequence nowrap path matches replay across RLE, predefined, cus
     push_fuzz_lits(mut rng, 48, mut lits, mut expected)
     let d0 = step_repeat_offset(39, 48, mut r0, mut r1, mut r2)
     push_repeat_bytes(mut expected, d0, 12)
-    seqs.push(SeqCode { a: 48, b: 12, c: 39, pad: 0 })
+    seqs.push(SeqCode { a: 48, b: 12, c: 39, kind: 0 })
     for i in 1..96 {
         let kind = i % 8
         let ll: u64 = if kind == 5 || kind == 6 { 0 } else if kind == 2 { 18 } else { 1 + ((i * 5) % 11) }
@@ -2395,7 +2395,7 @@ test "zstd multi-sequence nowrap path matches replay across RLE, predefined, cus
             }
         let dist = step_repeat_offset(ov, ll, mut r0, mut r1, mut r2)
         push_repeat_bytes(mut expected, dist, ml)
-        seqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), pad: 0 })
+        seqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), kind: 0 })
     }
     lits.push_bytes(b"trailing-tail")
     expected.push_bytes(b"trailing-tail")
@@ -3503,6 +3503,191 @@ test "zstd nodict matchers validate guards without allocating, reset dirty table
     assert_dec_eq(o23.view_of(), 200_000, big17.view_of())?
 }
 
+/// Sequences that `find_sequences_nodict_17` makes of one block, and how many literals they leave.
+priv fn find_17(input: [u8]) -> (buf<SeqCode>, u64) {
+    let (heads, lits): (buf<u32>, buf<u8>) = (std.buf.filled<u32>(DUAL_17_LEN, 0), std.buf.filled<u8>(input.len, 0))
+    let (seqs, phase): (buf<SeqCode>, HeadsPhase) = (std.buf.new<SeqCode>(), .Zeroed)
+    let (r0, r1, r2): (u64, u64, u64) = (1, 4, 8)
+    let (left, n) = find_sequences_nodict_17(input, mut heads, mut phase, mut lits, mut seqs, mut r0, mut r1, mut r2, 0, BLOCK_MAX, 0)
+    seqs.truncate(n)
+    (seqs, left)
+}
+
+/// How many of the sequences `from` up to `to` were found as `kind`.
+priv fn count_kind(seqs: buf<SeqCode>, from: u64, to: u64, kind: u32) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if seqs.get(i).kind == kind { n += 1 } }
+    n
+}
+
+/// Texts with a length before each: a prefix, then nine random digits.
+priv fn digit_records(n: u64, seed: u64) -> Vec<u8> {
+    let (out, st): (Vec<u8>, u64) = ([], seed)
+    while out.len() < n {
+        for b in b"\x0e\x00\x00\x00user-" { out.push(b) }
+        for _ in 0..9 {
+            st = xs_next(st)
+            out.push((48 + (st >> 20) % 10).to_u8())
+        }
+    }
+    out.truncate(n)
+    out
+}
+
+test "zstd leaves out short matches that cost more than they save, and keeps the others" {
+    let digits = digit_records(BLOCK_MAX, 77)
+    let (seqs, _) = find_17(digits.view_of())
+    let n = seqs.len()
+    assert n > 4_000
+    // The first of the block are still with short matches, which it takes some of to judge.
+    assert count_kind(seqs, 0, n / 8, 3) > 32
+    assert count_kind(seqs, n / 2, n, 3) == 0
+    // Ten kinds of digits take 3.3 bits each, so 30 bits of a record's 144 can't be saved.
+    let big = digit_records(400_000, 78)
+    let packed = compress(big.view_of())
+    assert packed.len() * 100 < big.len() * 31
+    assert_stream_interop(big.view_of())?
+    // Short matches in place of random bytes save much more than they cost.
+    let words: Vec<u8> = xorshift_bytes(BLOCK_MAX, 0x1234_5678_9abc_def1)
+    for i in 64..BLOCK_MAX / 16 {
+        let from = (words[i * 16 + 15] % 64).to_u64() * 16 + 8
+        for k in 0..6 { words[i * 16 + k] = words[from + k] }
+    }
+    let (kept, _) = find_17(words.view_of())
+    let m = kept.len()
+    assert m > 6_000
+    assert count_kind(kept, m / 2, m, 3) * 10 > m / 2 * 8
+    assert_stream_interop(words.view_of())?
+}
+
+test "zstd judges short matches by their offsets and by the literals that they replace" {
+    let uniform = xorshift_bytes(2_048, 99)
+    let digits: Vec<u8> = [48 + b % 10 for b in uniform]
+    let near: Vec<SeqCode> = [SeqCode { a: 4, b: 5, c: 100, kind: 3 } for _ in 0..64]
+    let far: Vec<SeqCode> = [SeqCode { a: 4, b: 5, c: 100_000, kind: 3 } for _ in 0..64]
+    let same: Vec<SeqCode> = [SeqCode { a: 4, b: 5, c: 1, kind: 3 } for _ in 0..64]
+    let wide: Vec<SeqCode> = [SeqCode { a: 4, b: 5, c: 100_000, kind: 2 } for _ in 0..64]
+    assert short_matches_pay(near.view_of(), digits.view_of())
+    assert !short_matches_pay(far.view_of(), digits.view_of())
+    assert short_matches_pay(far.view_of(), uniform.view_of())
+    // Those that cost little, and too few of either, don't count.
+    assert short_matches_pay(same.view_of(), digits.view_of())
+    assert short_matches_pay(wide.view_of(), digits.view_of())
+    // Matches at the last offset don't make up for others either.
+    let halves: Vec<SeqCode> = [SeqCode { a: 4, b: 5, c: if i % 2 == 0 { 1 } else { 30_000 }, kind: 3 } for i in 0..128]
+    assert !short_matches_pay(halves.view_of(), digits.view_of())
+    assert short_matches_pay(far.view_of()[0..31], digits.view_of())
+    assert !short_matches_pay(far.view_of()[0..32], digits.view_of())
+    assert short_matches_pay(far.view_of(), digits.view_of()[0..255])
+    assert short_matches_pay([], [])
+    let mostly_wide: Vec<SeqCode> = [if i % 16 == 0 { far.view_of()[0] } else { wide.view_of()[0] } for i in 0..512]
+    assert short_matches_pay(mostly_wide.view_of(), digits.view_of())
+    // Only the latest 512 sequences and 2,048 literals decide.
+    let cheap = SeqCode { a: 4, b: 7, c: 5, kind: 3 }
+    let late: Vec<SeqCode> = [if i < 512 { cheap } else { far.view_of()[0] } for i in 0..1_024]
+    let late_lits = uniform.clone()
+    for b in digits { late_lits.push(b) }
+    assert !short_matches_pay(late.view_of(), late_lits.view_of())
+}
+
+test "zstd takes a match at the last offset over a new offset that saves less" {
+    // Numbers of which only the lowest three of eight bytes vary.
+    let numbers = xorshift_bytes(BLOCK_MAX, 0xabc_def0_1234_5671)
+    for i in 0..BLOCK_MAX { if (i & 7) > 2 { numbers[i] = 0 } }
+    let (seqs, _) = find_17(numbers.view_of())
+    let n = seqs.len()
+    let last: u64 = 0
+    for i in n / 2..n { if seqs.get(i).c == 1 { last += 1 } }
+    assert last * 100 > n / 2 * 95
+    assert compress(numbers.view_of()).len() * 100 < BLOCK_MAX * 45
+    assert_stream_interop(numbers.view_of())?
+    // From 1,102 there are 5 bytes at the last offset, but from 1,100 there are 24 at a new one.
+    let input = xorshift_bytes(8_000, 0x5555_1234_9999_0001)
+    for i in 0..40 { input[1_000 + i] = input[597 + i] }
+    for i in 0..24 { input[1_100 + i] = input[200 + i] }
+    for i in 0..5 { input[699 + i] = input[1_102 + i] }
+    let (long, _) = find_17(input.view_of())
+    assert long.get(0).b == 40 && long.get(0).c == 406
+    assert long.get(1).b == 24 && long.get(1).c == 903
+    assert long.get(1).a == 60
+    // So few matches aren't worth going through a whole block for.
+    let padded = input.clone()
+    for b in xorshift_bytes(BLOCK_MAX - 8_000, 0x6666_1234_9999_0001) { padded.push(b) }
+    assert find_17(padded.view_of()).0.len() == 0
+}
+
+test "zstd sparse scan finds the last offset everywhere and 8 bytes at every fourth position" (seed: u64) {
+    let tape = std.tape.fresh(seed)
+    for _ in 0..200 {
+        // Few distinct bytes, so that runs of four equal ones are common.
+        let word: u64 = 0
+        for k in 0..8 { if tape.pick(3) == 0 { word = word | ((1 + tape.pick(255)) << (k * 8)) } }
+        let want: u64 = 0
+        for k in 0..5 {
+            if (word >> (k * 8)) & 0xffff_ffff == 0 { want = want | (0x80 << (k * 8)) }
+        }
+        // Above the first set bit there can be more than there should be.
+        let got = four_equal(word)
+        assert (got == 0) == (want == 0)
+        if want != 0 { assert got.trailing_zeros() == want.trailing_zeros() }
+    }
+    for _ in 0..30 {
+        let input = xorshift_bytes(1_024, 1 + tape.uint_span(0, 0xffff_ffff))
+        let (last, hit) = (1 + tape.pick(300), 400 + tape.pick(100))
+        for k in 0..4 { input[hit + 1 + k] = input[hit + 1 + k - last] }
+        let tbl: buf<u32> = std.buf.filled<u32>(DUAL_17_LEN, 0)
+        let (at, prev, kind) = scan_sparse(input.view_of(), mut tbl.slice_mut(0, DUAL_17_LEN), 380, 1_016, 380, last, 1_024, 1)
+        // A random byte before it can make the match start earlier.
+        assert kind == 1 && at <= hit && at + 4 > hit && prev == at + 1 - last
+        let (stop, none, no_kind) = scan_sparse(input.view_of(), mut tbl.slice_mut(0, DUAL_17_LEN), 380, 380 + tape.pick(4), 380, 1_024, 1_024, 1)
+        assert stop < 388 && none == 0 && no_kind == 0
+    }
+    let input = xorshift_bytes(1_024, 0x7777_0001)
+    // The last offset can reach the very first byte.
+    for k in 0..4 { input[381 + k] = input[k] }
+    let fresh: buf<u32> = std.buf.filled<u32>(DUAL_17_LEN, 0)
+    let (first, zero, repeat) = scan_sparse(input.view_of(), mut fresh.slice_mut(0, DUAL_17_LEN), 380, 384, 380, 381, 1_024, 1)
+    assert first == 380 && zero == 0 && repeat == 1
+    for k in 0..8 { input[600 + k] = input[200 + k] }
+    for (window, found) in [(400u64, true), (399, false)] {
+        let tbl: buf<u32> = std.buf.filled<u32>(DUAL_17_LEN, 0)
+        // From 200 the steps are of 4 bytes up to 328, then of 5 and more. A nearer anchor keeps them at 4.
+        let _ = scan_sparse(input.view_of(), mut tbl.slice_mut(0, DUAL_17_LEN), 200, 320, 200, 2_000, window, 1)
+        let (at, prev, kind) = scan_sparse(input.view_of(), mut tbl.slice_mut(0, DUAL_17_LEN), 560, 700, 560, 2_000, window, 1)
+        if found { assert at == 600 && prev == 200 && kind == 2 } else { assert at >= 700 && kind == 0 }
+    }
+}
+
+test "zstd Huffman codes blocks without matches when that saves enough" {
+    let some_bits = make_entropy_bytes(3 * BLOCK_MAX, 0x0bad_cafe_1234_5679, .High)
+    let packed = compress(some_bits.view_of())
+    assert packed.len() * 100 < some_bits.len() * 93
+    assert_stream_interop(some_bits.view_of())?
+    let noise = xorshift_bytes(3 * BLOCK_MAX, 0x0bad_cafe_1234_5679)
+    assert compress(noise.view_of()).len() > noise.len()
+    assert_stream_interop(noise.view_of())?
+    // Blocks of all kinds in turn, which hand each other their tables.
+    let text = text_lines(6_000)
+    let mixed: Vec<u8> = []
+    for part in [some_bits.view_of(), text.view_of(), noise.view_of(), some_bits.view_of(), text.view_of()] {
+        for b in part[0..BLOCK_MAX] { mixed.push(b) }
+    }
+    assert compress(mixed.view_of()).len() < 3 * BLOCK_MAX + 80_000
+    assert_stream_interop(mixed.view_of())?
+    // The third block can't use the table of the first, which has matches, as the second one replaced it.
+    let turns: Vec<u8> = [some_bits.view_of()[i % BLOCK_MAX] ^ (if i / BLOCK_MAX == 1 { 128 } else { 0 }) for i in 0..3 * BLOCK_MAX]
+    for i in 2_048..BLOCK_MAX { if (i & 2_047) < 64 { turns[i] = turns[i - 2_000] } }
+    assert_stream_interop(turns.view_of())?
+    for n in [4u64, 63, 64, 65, 255, 256, 257, 1_023, 1_024, 4_095, 4_097, 65_537] {
+        assert_roundtrip(some_bits.view_of()[0..n])?
+        assert_roundtrip(noise.view_of()[0..n])?
+    }
+    assert literals_pay(some_bits.view_of()[0..BLOCK_MAX])
+    assert !literals_pay(noise.view_of()[0..BLOCK_MAX])
+    let tail_only: Vec<u8> = [if i < 60_000 { noise.view_of()[i] } else { 65 } for i in 0..BLOCK_MAX]
+    assert literals_pay(tail_only.view_of())
+}
+
 // Seeded differential and invariant models
 test "zstd round-trips deterministically across one-shot, scratch, and streaming entry points" (seed: u64) {
     let tape = std.tape.fresh(seed)
@@ -3697,7 +3882,7 @@ test "zstd sequence encoding matches reference decode and nodict fast path handl
         let count = 1 + tape.pick(64)
         let (raw, work): (Vec<SeqCode>, Vec<SeqCode>) = (Vec.with_capacity<SeqCode>(count), Vec.with_capacity<SeqCode>(count))
         for _ in 0..count {
-            let sc = SeqCode { a: tape.pick(1_025).to_u32(), b: (3 + tape.pick(1_022)).to_u32(), c: (1 + tape.pick(65_535)).to_u32(), pad: 0 }
+            let sc = SeqCode { a: tape.pick(1_025).to_u32(), b: (3 + tape.pick(1_022)).to_u32(), c: (1 + tape.pick(65_535)).to_u32(), kind: 0 }
             raw.push(sc)
             work.push(sc)
         }
@@ -3727,7 +3912,7 @@ test "zstd sequence encoding matches reference decode and nodict fast path handl
             } else { 4 + tape.pick(exp.len()) }
             let dist = step_repeat_offset(ov, ll, mut r0, mut r1, mut r2)
             push_repeat_bytes(mut exp, dist, ml)
-            rseqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), pad: 0 })
+            rseqs.push(SeqCode { a: ll.to_u32(), b: ml.to_u32(), c: ov.to_u32(), kind: 0 })
         }
         pout.clear()
         assert encode_seqs_predef(rseqs.view_of(), mut pout)

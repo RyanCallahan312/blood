@@ -314,11 +314,12 @@ priv fn frame_state_reset(mut f: FrameState, start: u64, window: u64) {
 }
 
 /// Compact 16-byte sequence record for the encoder's reusable flat buffer.
-/// During LZ77 collection: `a = ll`, `b = ml`, `c = ov`.
+/// During LZ77 collection: `a = ll`, `b = ml`, `c = ov`, and `kind` is how `find_sequences_nodict_17` found the match
+/// (1 at the last offset, 2 with 8 bytes, 3 with 5), or 0. Nothing else reads `kind`.
 /// During FSE emission (packed in place while histogramming):
 /// `a = ll_extra | (ml_extra << 16)`, `b = ov_extra`, `c = lc | (oc << 6) | (mc << 11) | (lb << 17) | (mb << 22)`.
 @derive(Copy)
-priv struct SeqCode { priv a: u32, priv b: u32, priv c: u32, priv pad: u32 }
+priv struct SeqCode { priv a: u32, priv b: u32, priv c: u32, priv kind: u32 }
 
 /// State of `CompScratch.heads` across consecutive blocks:
 /// - `Zeroed`: newly allocated zeroed table; seed `0..start` only when `start > 0`.

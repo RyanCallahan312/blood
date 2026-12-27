@@ -123,6 +123,22 @@ workload on a shared machine. They do not establish how other queries, TLS or ot
 Reproduce with `bench/run.sh adbc --runs 10 --output results.jsonl` in the
 [standalone checkout](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/aed267c2b85e359cc964e9ce9c7a09e560612adb/bench). [Raw trials](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/aed267c2b85e359cc964e9ce9c7a09e560612adb/bench/mysql-8.4.10-arm64.jsonl).
 
+### Before and after, and the in-tree build
+
+A separate six-round comparison rotated the old Blood build, the optimized one and Go.
+Median lookup latency fell from **517 to 300 µs** (42%); Go took 648 µs in those rounds.
+The server counted one prepare for 20 executions of the same query instead of 21, excluding
+the status query.
+
+The in-tree library, built with the development compiler, also ran six rounds against Go.
+It won five of the six scan medians. For an eight-connection table it won four pairs but
+lost the median, 1.378 s against 1.291 s. We added 24 rounds for that case with the standalone
+library as a third client. In the added rounds the in-tree, standalone and Go medians were
+0.997, 0.972 and 1.108 s. Keeping all 30 pairs, the in-tree build won 22 and took **1.029 s
+against 1.141 s**. The initial reversal illustrates the variability of parallel reads on this host.
+
+[Builds, commands and raw observations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65384d1242258ede7b5fb957c2323e4a8ff97de8/bench/README.md#other-measurements).
+
 ### Reusing a prepared statement
 
 A typical ADBC client prepares a statement for its schema before binding it. The driver used to

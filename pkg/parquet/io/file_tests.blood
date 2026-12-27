@@ -1,0 +1,105 @@
+namespace parquet.io
+
+priv fn schema() -> Vec<parquet.SchemaElement> {
+    [
+        parquet.SchemaElement.group("schema", .Required, 2),
+        parquet.SchemaElement.column("id", .Required, .Int64),
+        parquet.SchemaElement.column("name", .Required, .ByteArray).with_logical(.String),
+    ]
+}
+
+priv fn rows(from: u64, to: u64) -> Vec<parquet.Column> {
+    let id = parquet.Values.new(.Int64, 0)
+    let name = parquet.Values.new(.ByteArray, 0)
+    for i in from..to {
+        id.i64s.push(i.to_i64())
+        name.bytes.push_bytes("row ${i}")
+        name.offsets.push(name.bytes.len())
+    }
+    [parquet.Column { values: move id, num_rows: to - from }, parquet.Column { values: move name, num_rows: to - from }]
+}
+
+test "files are written and read piece by piece" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-rows")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir: str = temp.path()
+        let path: str = "${dir}/a.parquet"
+        let options = parquet.WriteOptions { max_row_group_rows: 1000, max_page_rows: 100 }
+        let written = write_file(path, schema(), move options) { mut w =>
+            for k in 0..25u64 { w.write_batch(rows(k * 100, k * 100 + 100))? }
+        }?
+        assert written.row_groups.len() == 3
+        let r = FileReader.open(path, parquet.ReadOptions {})?
+        defer FileReader.close(move r)
+        assert r.metadata().num_rows == 2500
+        assert r.read_column(1, 0, .None)?.values.i64s[0] == 1000
+        let key: Vec<u8> = []
+        key.push_bytes("row 1234")
+        let conditions: Vec<parquet.Condition> = [.Compare { column: 1, op: .Eq, value: move key }]
+        assert r.find_rows(0, conditions)?.is_empty()
+        let found = r.find_rows(1, conditions)?
+        assert found == [parquet.RowRange { start: 234, end: 235 }]
+        let table = r.read_table(1, ["id"], .Some(move found))?
+        assert table.num_rows == 1 && table.columns.len() == 1
+        let batches = r.batches(2, [0, 1], .None)?
+        let sizes: Vec<u64> = []
+        loop {
+            let batch = r.next_batch(mut batches, 200)?
+            if batch.is_empty() { break }
+            sizes.push(batch[0].num_rows)
+        }
+        assert sizes == [200, 200, 100]
+    }
+}
+
+test "a summary file leads to the rows of its data files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-summary")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir: str = temp.path()
+        std.sys.Fs.make_dir_all("${dir}/part=1")?
+        let files: Vec<(str, parquet.FileMetaData)> = []
+        for name in ["a.parquet", "part=1/b.parquet"] {
+            let from: u64 = files.len() * 10
+            let meta = write_file("${dir}/${name}", schema(), parquet.WriteOptions {}) { mut w =>
+                w.write_row_group(rows(from, from + 10))?
+            }?
+            files.push((name.clone(), move meta))
+        }
+        write_summary_files(dir, files)?
+        let r = FileReader.open("${dir}/_metadata", parquet.ReadOptions {})?
+        defer FileReader.close(move r)
+        assert r.metadata().num_rows == 20
+        assert r.read_column(1, 0, .None)?.values.i64s[0] == 10
+        let table = r.read_table(1, [], .None)?
+        assert table.num_rows == 10
+        let common = FileReader.open("${dir}/_common_metadata", parquet.ReadOptions {})?
+        defer FileReader.close(move common)
+        assert common.metadata().row_groups.is_empty() && common.metadata().leaves.len() == 2
+    }
+}
+
+test "a failed write leaves no file behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-failed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir: str = temp.path()
+        let failed: bool = try {
+            let _ = write_file("${dir}/a.parquet", schema(), parquet.WriteOptions {}) { mut w =>
+                w.write_row_group(rows(0, 10))?
+                w.write_row_group([])?
+            }?
+            false
+        } catch { parquet.Error.InvalidArgument(_) => true, _ => ? }
+        assert failed
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+}
+
+test "external paths can't leave their directory" {
+    for path in ["../x", "/etc/passwd", "a/../../b", "", "C:x", "a\\b"] {
+        assert (try parquet.check_relative_path(path)) is .Err(_)
+    }
+    parquet.check_relative_path("a/b..c/d.parquet")?
+}

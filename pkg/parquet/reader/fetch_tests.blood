@@ -1,0 +1,199 @@
+namespace parquet
+
+/// Copy part of a file held in memory.
+priv fn part(file: [u8], at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(file[at..at + len])
+    out
+}
+
+priv fn text_of(c: Column) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    c.push_text(mut out)
+    out
+}
+
+priv fn check_batches(file: [u8], meta: FileMetaData, rg: u64, rows: Option<Vec<RowRange>>) fails { Error } {
+    let n: u64 = file.len()
+    let all: Vec<u64> = [i for i in 0..meta.leaves.len()]
+    let options = ReadOptions { verify_crc: false, rows: rows.clone() }
+    let whole: Vec<Column> = []
+    let indexes: Vec<Option<OffsetIndex>> = []
+    for i in all {
+        let c = (try read_column(file, meta, rg, i, options.clone()))
+        if move c is .Ok(got) { whole.push(move got) } else { return }
+        let ix = fetch_offset_index(n, meta, rg, i) { at, len => part(file, at, len) }?
+        if ix is .Some(offsets) {
+            // Going through the index has to give the same rows.
+            let jumped = fetch_column(n, meta, rg, i, options.clone(), .Some(offsets.clone())) { at, len => part(file, at, len) }?
+            assert text_of(jumped).view_of().eq(text_of(whole[i]).view_of())
+        }
+        indexes.push(move ix)
+    }
+    for size in [1u64, 7, 1000000] {
+        if size == 1 && whole[0].num_rows > 300 { continue }
+        let b = BatchReader.new(n, meta, rg, all, options, indexes)?
+        let joined: Vec<Column> = [Column.for_leaf(leaf) for leaf in meta.leaves]
+        loop {
+            let batch = b.next(size) { at, len => part(file, at, len) }?
+            if batch.is_empty() { break }
+            for i in all {
+                assert batch[i].num_rows == batch[0].num_rows && batch[i].num_rows <= size
+                append_slots(batch[i], 0, batch[i].num_slots(), 0, batch[i].values.len(), mut joined[i])
+                joined[i].num_rows += batch[i].num_rows
+            }
+        }
+        for i in all {
+            assert joined[i].num_rows == whole[i].num_rows
+            assert text_of(joined[i]).view_of().eq(text_of(whole[i]).view_of())
+        }
+    }
+}
+
+test "batches and fetched columns match whole columns in every test file" {
+    provide { std.sys.SystemFs } {
+        for entry in DIGESTS {
+            let file = std.sys.Fs.read("pkg/parquet/testdata/${entry.0}")?
+            let meta = read_metadata(file, Limits.default())?
+            assert (fetch_metadata(file.len(), Limits.default()) { at, len => part(file, at, len) }?) == meta
+            for rg in 0..meta.row_groups.len() {
+                let rows: u64 = meta.row_groups[rg].num_rows.to_u64()
+                if meta.leaves.is_empty() || rows > 5000 { continue }
+                check_batches(file, meta, rg, .None)?
+                if rows > 3 { check_batches(file, meta, rg, .Some([RowRange { start: 1, end: 2 }, RowRange { start: rows - 1, end: rows }]))? }
+            }
+        }
+    }
+}
+
+priv const OPS: [CmpOp; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+
+/// PLAIN bytes of value `i`.
+priv fn plain_value(v: Values, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if v.phys_type == .ByteArray { out.push_bytes(v.bytes_at(i)) } else { encode_plain(v, i, i + 1, mut out) }
+    out
+}
+
+/// Annotations to test with each physical type.
+priv fn annotations(pt: PhysicalType) -> Vec<Option<LogicalType>> {
+    match pt {
+        .Int32 | .Int64 => [
+            .None,
+            .Some(.Integer { bit_width: if pt == .Int32 { 32 } else { 64 }, signed: false }),
+            .Some(.Decimal { precision: 9, scale: 2 }),
+        ],
+        .ByteArray => [.None, .Some(.String), .Some(.Decimal { precision: 9, scale: 2 })],
+        .FixedLenByteArray => [.None, .Some(.Decimal { precision: 9, scale: 2 })],
+        _ => [.None],
+    }
+}
+
+/// Check that pruning never loses a row, for every comparison with several values of the column.
+priv fn check_pruning(c: Column, element: SchemaElement, options: WriteOptions) -> u64 fails { Error } {
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), element.clone()], options.clone())?
+    let columns: Vec<Column> = [c.clone()]
+    w.write_row_group(columns)?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let n: u64 = file.len()
+    let conditions: Vec<Condition> = [.IsNull { column: 0 }, .IsNotNull { column: 0 }]
+    for k in 0..12u64 {
+        let i: u64 = if k < 7 { k } else { k * 97 % c.values.len() }
+        for op in OPS { conditions.push(.Compare { column: 0, op, value: plain_value(c.values, i) }) }
+        conditions.push(.In { column: 0, values: [plain_value(c.values, i), plain_value(c.values, i + 3)] })
+    }
+    let skipped: u64 = 0
+    for condition in conditions {
+        if (try condition.check(meta)).is_err() { continue }
+        let want = matching_rows(meta, condition, c)?
+        let one: Vec<Condition> = [condition.clone()]
+        let planned = plan_rows(n, meta, 0, one, Limits.default()) { at, len => part(file, at, len) }?
+        assert intersect_rows(planned, want) == want
+        let found = find_rows(n, meta, 0, one, ReadOptions {}) { at, len => part(file, at, len) }?
+        assert join_ranges(found) == want
+        let kept: u64 = 0
+        for r in planned { kept += r.end - r.start }
+        skipped += c.num_rows - kept
+    }
+    skipped
+}
+
+test "pruning keeps every matching row for each type and order" {
+    for t in TYPES {
+        let values = sample_values(t.0, t.1, 400)
+        let required = Column { values: values.clone(), num_rows: 400 }
+        let optional = Column { values: move values, max_def: 1, num_rows: 500 }
+        for i in 0..500u64 { optional.def_levels.push(if i >= 200 && i < 300 { 0 } else { 1 }) }
+        for annotation in annotations(t.0) {
+            for total in [false, true] {
+                let options = WriteOptions {
+                    max_page_rows: 50, max_bound_bytes: 6, float_total_order: total,
+                    column: ColumnOptions { bloom_filter_fpp: .Some(0.01) },
+                }
+                let element = SchemaElement.column("c", .Required, t.0).with_length(required.values.width.to_i32())
+                if annotation is .Some(lt) { element = element.with_logical(lt) }
+                let _ = check_pruning(required, element, options)?
+                element.repetition = .Some(.Optional)
+                assert check_pruning(optional, element, options)? > 0
+            }
+        }
+    }
+}
+
+test "sorted data lets a lookup read one page" {
+    let c = Column { values: Values.new(.Int64, 0), num_rows: 100000 }
+    for i in 0..100000u64 { c.values.i64s.push((i * 3).to_i64()) }
+    let options = WriteOptions { max_page_rows: 1000, column: ColumnOptions { codec: .Uncompressed } }
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int64)], move options)?
+    w.write_row_group([move c])?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let value: Vec<u8> = []
+    value.push_u64_le(150000)
+    let bytes: u64 = 0
+    let conditions: Vec<Condition> = [.Compare { column: 0, op: .Eq, value: move value }]
+    let rows = find_rows(file.len(), meta, 0, conditions, ReadOptions {}) { at, len =>
+        bytes += len
+        part(file, at, len)
+    }?
+    assert rows == [RowRange { start: 50000, end: 50001 }]
+    // One page is 8 KB, and the two indexes hold 100 entries each.
+    assert bytes < 20000
+}
+
+test "a page index that disagrees with the pages is refused" {
+    let c = Column { values: sample_values(.Int32, 0, 300), num_rows: 300 }
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int32)], WriteOptions { max_page_rows: 100 })?
+    w.write_row_group([move c])?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    let .Some(good) = fetch_offset_index(file.len(), meta, 0, 0) { at, len => part(file, at, len) }? else { fail Error.InvalidIndex }
+    for change in 0..4u64 {
+        let bad = good.clone()
+        if change == 0 { bad.page_locations[1].first_row_index = 90 }
+        if change == 1 { bad.page_locations[2].offset = file.len().to_i64() + 5 }
+        if change == 2 { bad.page_locations[2].first_row_index = 300 }
+        if change == 3 { bad.page_locations[0].first_row_index = 1 }
+        assert (try fetch_column(file.len(), meta, 0, 0, ReadOptions {}, .Some(move bad)) { at, len => part(file, at, len) }) is .Err(_)
+    }
+}
+
+test "bloom filters from parquet-testing hold their values" {
+    provide { std.sys.SystemFs } {
+        // The older bloom_filter.bin beside it uses Murmur3, which the format dropped.
+        let raw = std.sys.Fs.read("pkg/parquet/testdata/bloom/bloom_filter.xxhash.bin")?
+        let f = BloomFilter.parse(raw, Limits.default())?
+        for word in ["hello", "parquet", "bloom", "filter"] { assert f.may_contain(BloomFilter.hash(word)) }
+        assert !f.may_contain(BloomFilter.hash("absent"))
+        let again: Vec<u8> = []
+        f.write_into(mut again)
+        assert again == raw
+        for n in 0..raw.len() { assert (try BloomFilter.parse(raw.view_of()[0..n], Limits.default())) is .Err(_) }
+        let file = std.sys.Fs.read("pkg/parquet/testdata/data_index_bloom_encoding_stats.parquet")?
+        let meta = read_metadata(file, Limits.default())?
+        let c = read_column(file, meta, 0, 0, ReadOptions {})?
+        let .Some(stored) = fetch_bloom_filter(file.len(), meta, 0, 0, Limits.default()) { at, len => part(file, at, len) }? else { fail Error.InvalidIndex }
+        for i in 0..c.values.len() { assert stored.may_contain(BloomFilter.hash(c.values.bytes_at(i))) }
+    }
+}

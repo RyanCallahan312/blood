@@ -1,0 +1,192 @@
+/// Writing variants in the binary encoding.
+namespace parquet
+
+/// Add every field name in `v` to `names`.
+priv fn collect_variant_names(v: Variant, mut names: Vec<str>) {
+    match v {
+        .Array { items } => {
+            for x in items { collect_variant_names(x, mut names) }
+        },
+        .Object { fields } => {
+            for f in fields {
+                names.push(f.name.clone())
+                collect_variant_names(f.value, mut names)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Sorted dictionary of the names used in `v`.
+priv fn variant_names(v: Variant) -> Vec<str> {
+    let names: Vec<str> = []
+    collect_variant_names(v, mut names)
+    names.sort()
+    names.dedup()
+    names
+}
+
+/// Bytes needed for numbers up to `max`, from 1 to 4.
+priv fn uint_width(max: u64) -> u64 {
+    if max < 256 { 1 } else if max < 65536 { 2 } else if max < 16777216 { 3 } else { 4 }
+}
+
+priv fn push_uint(mut out: Vec<u8>, v: u64, size: u64) {
+    for k in 0..size { out.push_byte((v >> (8 * k) & 255).to_u8()) }
+}
+
+/// Metadata for a sorted dictionary.
+priv fn encode_variant_names(names: [str]) -> Vec<u8> fails { Error } {
+    let total: u64 = 0
+    for n in names { total += n.len() }
+    if total > 4294967295 || names.len > 4294967295 { fail bad_variant("the field names take over 4 GiB") }
+    let size: u64 = uint_width(std.num.max(total, names.len))
+    // The bit for a sorted dictionary promises strict order, which holds here.
+    let out: Vec<u8> = [1 | 16 | ((size - 1).to_u8() << 6)]
+    push_uint(mut out, names.len, size)
+    let at: u64 = 0
+    push_uint(mut out, 0, size)
+    for n in names {
+        at += n.len()
+        push_uint(mut out, at, size)
+    }
+    for n in names { out.push_bytes(n) }
+    out
+}
+
+priv fn variant_name_id(names: [str], name: str) -> u64 fails { Error } {
+    let low: u64 = 0
+    let high: u64 = names.len
+    while low < high {
+        let mid: u64 = low + (high - low) / 2
+        if names[mid] < name { low = mid + 1 } else { high = mid }
+    }
+    if low == names.len || names[low] != name { fail bad_variant("a field name is missing from the dictionary") }
+    low
+}
+
+priv fn push_primitive(mut out: Vec<u8>, kind: u8, bits: u64, size: u64) {
+    out.push_byte(kind << 2)
+    for k in 0..size { out.push_byte((bits >> (8 * k) & 255).to_u8()) }
+}
+
+/// Append `v`. `names` is a sorted dictionary that holds every field name in it.
+priv fn encode_variant(v: Variant, names: [str], depth: u64, mut out: Vec<u8>) fails { Error } {
+    if depth > MAX_VARIANT_DEPTH { fail bad_variant("a value is nested too deeply") }
+    match v {
+        .Null => out.push_byte(0),
+        .Bool { value } => out.push_byte(if value { 4 } else { 8 }),
+        .Int8 { value } => push_primitive(mut out, 3, value.to_u64(), 1),
+        .Int16 { value } => push_primitive(mut out, 4, value.to_u64(), 2),
+        .Int32 { value } => push_primitive(mut out, 5, value.to_u64(), 4),
+        .Int64 { value } => push_primitive(mut out, 6, value.to_u64(), 8),
+        .Double { value } => push_primitive(mut out, 7, value.to_bits(), 8),
+        .Float { value } => push_primitive(mut out, 14, value.to_bits().to_u64(), 4),
+        .Date { days } => push_primitive(mut out, 11, days.to_u64(), 4),
+        .Time { micros } => push_primitive(mut out, 17, micros.to_u64(), 8),
+        .Timestamp { value, utc, unit } => {
+            let kind: u8 = match unit {
+                .Micros => if utc { 12 } else { 13 },
+                .Nanos => if utc { 18 } else { 19 },
+                .Millis => fail bad_variant("a timestamp needs microseconds or nanoseconds"),
+            }
+            push_primitive(mut out, kind, value.to_u64(), 8)
+        },
+        .Decimal { unscaled, scale, width } => {
+            if scale > 38 { fail bad_variant("a decimal scale is above 38") }
+            if !decimal_fits(unscaled, width) { fail bad_variant("a decimal doesn't fit its width") }
+            out.push_byte((if width == 4 { 8 } else if width == 8 { 9 } else { 10 }) << 2)
+            out.push_byte(scale)
+            for k in 0..std.num.min(width.to_u64(), 8) { out.push_byte((unscaled.lo >> (8 * k) & 255).to_u8()) }
+            if width == 16 { out.push_u64_le(unscaled.hi.to_u64()) }
+        },
+        .Uuid { bytes } => {
+            if bytes.len() != 16 { fail bad_variant("a UUID needs 16 bytes") }
+            out.push_byte(20 << 2)
+            out.push_bytes(bytes)
+        },
+        .Binary { bytes } => push_sized(mut out, 15, bytes)?,
+        .String { text } => {
+            if text.len() < 64 {
+                out.push_byte((text.len().to_u8() << 2) | 1)
+                out.push_bytes(text)
+            } else {
+                push_sized(mut out, 16, text)?
+            }
+        },
+        .Array { items } => {
+            let body: Vec<u8> = []
+            let offsets: Vec<u64> = [0]
+            for x in items {
+                encode_variant(x, names, depth + 1, mut body)?
+                offsets.push(body.len())
+            }
+            let size: u64 = uint_width(body.len())
+            let large: bool = items.len() > 255
+            out.push_byte(3 | (((size - 1).to_u8() | (if large { 4 } else { 0 })) << 2))
+            finish_variant_group(mut out, items.len(), large, [], 0, offsets, size, body)?
+        },
+        .Object { fields } => {
+            let order: Vec<(u64, u64)> = []
+            for i in 0..fields.len() { order.push((variant_name_id(names, fields[i].name)?, i)) }
+            order.sort()
+            let body: Vec<u8> = []
+            let offsets: Vec<u64> = [0]
+            let ids: Vec<u64> = []
+            for e in order {
+                if !ids.is_empty() && ids[ids.len() - 1] == e.0 { fail bad_variant("an object has two fields named ${fields[e.1].name}") }
+                ids.push(e.0)
+                encode_variant(fields[e.1].value, names, depth + 1, mut body)?
+                offsets.push(body.len())
+            }
+            let size: u64 = uint_width(body.len())
+            let id_size: u64 = uint_width(if ids.is_empty() { 0 } else { ids[ids.len() - 1] })
+            let large: bool = fields.len() > 255
+            out.push_byte(2 | (((size - 1).to_u8() | ((id_size - 1).to_u8() << 2) | (if large { 16 } else { 0 })) << 2))
+            finish_variant_group(mut out, fields.len(), large, ids, id_size, offsets, size, body)?
+        },
+    }
+}
+
+priv fn push_sized(mut out: Vec<u8>, kind: u8, bytes: [u8]) fails { Error } {
+    if bytes.len > 4294967295 { fail bad_variant("a string takes over 4 GiB") }
+    out.push_byte(kind << 2)
+    out.push_u32_le(bytes.len.to_u32())
+    out.push_bytes(bytes)
+}
+
+/// Append what follows the header of an object or array.
+priv fn finish_variant_group(
+    mut out: Vec<u8>,
+    count: u64,
+    large: bool,
+    ids: [u64],
+    id_size: u64,
+    offsets: [u64],
+    size: u64,
+    body: [u8],
+) fails { Error } {
+    if body.len > 4294967295 || count > 4294967295 { fail bad_variant("a value takes over 4 GiB") }
+    push_uint(mut out, count, if large { 4 } else { 1 })
+    for id in ids { push_uint(mut out, id, id_size) }
+    for at in offsets { push_uint(mut out, at, size) }
+    out.push_bytes(body)
+}
+
+/// Whether an unscaled decimal fits in 4, 8 or 16 bytes.
+priv fn decimal_fits(x: I128, width: u8) -> bool {
+    let sign: i64 = if x.lo >> 63 == 1 { -1 } else { 0 }
+    if width == 16 { return true }
+    if x.hi != sign { return false }
+    if width == 8 { return true }
+    let v: i64 = x.lo.to_i64()
+    width == 4 && v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64()
+}
+
+/// Encode a value as its two binary parts, metadata first.
+pub fn Variant.encode(v: Variant) -> (Vec<u8>, Vec<u8>) fails { Error } {
+    let names = variant_names(v)
+    let out: Vec<u8> = []
+    encode_variant(v, names, 0, mut out)?
+    (encode_variant_names(names)?, move out)
+}

@@ -40,6 +40,8 @@ pub struct SchemaTree {
     pub nodes: Vec<Node> = [],
     /// Top-level fields, as indexes into `nodes`.
     pub roots: Vec<u64> = [],
+    /// Physical type and `type_length` of each leaf.
+    priv leaf_shapes: Vec<(PhysicalType, i32)> = [],
 }
 
 /// Levels around the schema element being built.
@@ -63,6 +65,7 @@ priv struct TreeBuilder {
 pub fn SchemaTree.from_metadata(meta: FileMetaData) -> SchemaTree fails { Error } {
     let schema = meta.schema
     let b = TreeBuilder {}
+    for leaf in meta.leaves { b.tree.leaf_shapes.push((leaf.phys_type, leaf.type_length)) }
     for _ in schema {
         b.children.push([])
         b.leaf_of.push(std.u64.MAX)

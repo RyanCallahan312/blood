@@ -138,9 +138,6 @@ priv fn promised_text(cm: ColumnMetaData) -> u64 {
 /// Most memory to set aside on the footer's word alone, since a damaged file can promise anything.
 priv const MAX_EARLY_ROOM: u64 = 268435456
 
-/// Room at the end of fixed-length values, so that adding some padding doesn't move them.
-priv const SPREAD_SLACK: u64 = 512
-
 /// Make room for the whole chunk, so that adding pages doesn't move what's already there.
 priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
     r.has_room = true
@@ -164,7 +161,7 @@ priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
         },
         .Int96 | .FixedLenByteArray => {
             let size: u64 = std.u64.saturating_mul(slots, out.values.width)
-            grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM) + SPREAD_SLACK)
+            grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM))
         },
     }
 }

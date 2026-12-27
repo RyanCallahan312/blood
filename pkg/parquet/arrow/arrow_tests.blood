@@ -438,8 +438,10 @@ test "columns read for Arrow equal those that are converted" {
 
 test "numbers and offsets of any length leave room for nulls" {
     for n in [0u64, 1, 63, 64, 65, 200, 256, 257, 600] {
-        for pattern in 0..4u64 {
-            let valid: Vec<bool> = [pattern == 0 || (pattern == 1 && i % 3 != 1) || (pattern == 2 && i / 64 % 2 == 0) for i in 0..n]
+        for pattern in 0..5u64 {
+            let valid: Vec<bool> = [
+                pattern == 0 || (pattern == 1 && i % 3 != 1) || (pattern == 2 && i / 64 % 2 == 0) || (pattern == 3 && (i * i * 2654435761 >> 7) % 5 != 0) for i in 0..n
+            ]
             for width in [4u64, 8] {
                 let src: Vec<u8> = []
                 let want: Vec<u8> = []
@@ -456,16 +458,15 @@ test "numbers and offsets of any length leave room for nulls" {
                     want_ends.push_u32_le(end)
                 }
                 assert spread_narrow_offsets(ends, valid) == want_ends
-                let short: Vec<u8> = src.clone()
-                src.resize_u8(src.len() + 64 * width, 0)
-                assert spread_present(src, valid, width)?.view_of() == want.view_of()
-                // One value too many or too few.
-                src.resize_u8(src.len() + width, 0)
-                assert (try spread_present(src, valid, width)) is .Err(.InvalidLevels)
-                if short.len() > 0 {
-                    short.resize_u8(short.len() + 63 * width, 0)
-                    assert (try spread_present(short, valid, width)) is .Err(.InvalidLevels)
+                // One value too many or too few, and a part of one.
+                for size in [src.len() + width, src.len() - std.num.min(src.len(), width), src.len() + 1] {
+                    if size == src.len() { continue }
+                    let wrong: Vec<u8> = src.clone()
+                    wrong.resize_u8(size, 7)
+                    assert (try spread_present(mut wrong, valid, width)) is .Err(.InvalidLevels)
                 }
+                spread_present(mut src, valid, width)?
+                assert src == want
             }
         }
     }

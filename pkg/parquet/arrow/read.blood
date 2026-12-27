@@ -341,8 +341,9 @@ priv fn spread_entries(a: parquet.Array, from: Vec<u64>) -> parquet.Array {
 priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64) -> std.bytes.Bytes fails { parquet.Error } {
     if a.validity.is_empty() { return values }
     if width == 4 || width == 8 {
-        for _ in 0..64 * width / 8 { values.push_u64_le(0) }
-        return spread_present(values.view_of(), a.validity, width)?
+        let spread: Vec<u8> = values.into_vec()
+        spread_present(mut spread, a.validity, width)?
+        return std.bytes.Bytes.from_vec(move spread)
     }
     let out = std.bytes.Bytes.zeroed(a.len * width)
     let at: u64 = 0
@@ -410,9 +411,8 @@ priv fn number_array(a: parquet.Array, move bytes: Vec<u8>, dt: arrow.DataType, 
         if bytes.len() != a.len * width { fail .InvalidLevels }
         std.bytes.Bytes.from_vec(move bytes)
     } else {
-        // This rarely moves the bytes, because the reader leaves some room.
-        bytes.resize_u8(bytes.len() + 64 * width, 0)
-        spread_present(bytes, a.validity, width)?
+        spread_present(mut bytes, a.validity, width)?
+        std.bytes.Bytes.from_vec(move bytes)
     }
     .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
 }

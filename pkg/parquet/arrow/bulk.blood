@@ -67,58 +67,102 @@ priv fn keep_present(src: [u8], valid: [bool], width: u64) -> Vec<u8> {
     out
 }
 
-/// Give each absent entry zeros among values of 4 or 8 bytes. `src` holds a value for every flag that's set, and
-/// zeros for 64 more.
+/// Give each absent entry zeros among values of 4 or 8 bytes. `bytes` holds a value for every flag that's set.
 @overflow(wrap)
-priv fn spread_present(src: [u8], valid: [bool], width: u64) -> std.bytes.Bytes fails { parquet.Error } {
+priv fn spread_present(mut bytes: Vec<u8>, valid: [bool], width: u64) fails { parquet.Error } {
     let n: u64 = valid.len()
-    let out: Vec<u8> = Vec.with_capacity(n * width)
-    let at: u64 = 0
-    let whole: u64 = n / 64
-    let block: [u8; 512] = [0; 512]
-    for g in 0..whole {
-        let flags: [bool] = valid[g * 64..g * 64 + 64]
-        let present: u64 = 0
-        for k in 0..64u64 { present += if flags[k] { 1 } else { 0 } }
-        let next: u64 = 0
-        if at + 64 * width > src.len() { fail .InvalidLevels }
-        if present == 64 {
-            out.push_bytes(src[at..at + 64 * width])
-        } else if width == 8 {
-            let some: [u8] = src[at..at + 512]
-            let values: [u64; 64] = [0; 64]
-            for k in 0..64u64 { values[k] = std.bytes.load_u64_le(some, k * 8) }
-            // A mask instead of a branch, which would often be mispredicted.
-            for k in 0..64u64 {
-                let on: u64 = if flags[k] { 1 } else { 0 }
-                std.bytes.store_u64_le_slice(mut block, k * 8, values[next & 63] & 0 - on)
-                next += on
-            }
-            out.push_bytes(block)
+    // Values not yet moved. They're the first ones, and only move back, so going from the last to the first needs no
+    // other buffer.
+    let left: u64 = bytes.len() / width
+    if left > n || left * width != bytes.len() { fail .InvalidLevels }
+    bytes.resize_u8(n * width, 0)
+    let end: u64 = n
+    // Reading 16 bytes from the last of 64 values needs room for more.
+    let values: [u8; 528] = [0; 528]
+    while end > 0 {
+        if end >= 64 && left >= 64 {
+            let flags: [bool] = valid[end - 64..end]
+            left -= if width == 8 { spread_64_longs(mut bytes, mut values, left, end, flags) } else { spread_64_ints(mut bytes, mut values, left, end, flags) }
+            end -= 64
         } else {
-            let some: [u8] = src[at..at + 256]
-            let values: [u32; 64] = [0; 64]
-            for k in 0..64u64 { values[k] = std.bytes.load_u32_le(some, k * 4) }
-            for k in 0..64u64 {
-                let on: u32 = if flags[k] { 1 } else { 0 }
-                std.bytes.store_u32_le_slice(mut block, k * 4, values[next & 63] & 0 - on)
-                next += on.to_u64()
+            end -= 1
+            if valid[end] {
+                if left == 0 { fail .InvalidLevels }
+                left -= 1
+                for k in 0..width { bytes[end * width + k] = bytes[left * width + k] }
+            } else {
+                for k in 0..width { bytes[end * width + k] = 0 }
             }
-            out.push_bytes(block[0..256])
-        }
-        at += present * width
-    }
-    for i in whole * 64..n {
-        if at + width > src.len() { fail .InvalidLevels }
-        if valid[i] {
-            out.push_bytes(src[at..at + width])
-            at += width
-        } else {
-            for _ in 0..width { out.push(0) }
         }
     }
-    if at + 64 * width != src.len() { fail .InvalidLevels }
-    std.bytes.Bytes.from_vec(move out)
+    if left != 0 { fail .InvalidLevels }
+}
+
+/// For each set of flags of adjacent entries, the byte of the next values that each of their 16 bytes takes. There
+/// are 4 sets of two flags for `width` 8 and 16 of four for `width` 4. 255 gives a zero.
+priv fn spread_masks(width: u64) -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    let entries: u64 = 16 / width
+    for set in 0..1u64 << entries {
+        let from: u64 = 0
+        for i in 0..entries {
+            if (set >> i) & 1 == 1 {
+                for k in 0..width { out[set * 16 + i * width + k] = (from + k).to_u8() }
+                from += width
+            }
+        }
+    }
+    out
+}
+
+priv const LONG_MASKS: [u8; 256] = spread_masks(8)
+priv const INT_MASKS: [u8; 256] = spread_masks(4)
+
+/// Move the last of the first `left` numbers of 8 bytes to the 64 entries before `end`. Returns how many it moved.
+/// `values` is room to work in.
+@inline(always)
+@overflow(wrap)
+priv fn spread_64_longs(mut bytes: Vec<u8>, mut values: [u8; 528], left: u64, end: u64, flags: [bool]) -> u64 {
+    let from: [u8] = bytes.view_of()[(left - 64) * 8..left * 8]
+    for k in 0..512u64 { values[k] = from[k] }
+    let to: [u8] = bytes.slice_mut((end - 64) * 8, end * 8)
+    let count: u8 = 0
+    for k in 0..64u64 { count += if flags[k] { 1 } else { 0 } }
+    // At 64 there are no values left, so what's read then doesn't matter.
+    let next: u64 = 64 - count.to_u64()
+    for k in 0..32u64 {
+        let a: u64 = if flags[k * 2] { 1 } else { 0 }
+        let b: u64 = if flags[k * 2 + 1] { 1 } else { 0 }
+        let mask = std.simd.u8x16.load_slice(LONG_MASKS, (a | b << 1) * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(values, (next & 63) * 8), mask), mut to, k * 16)
+        next += a + b
+    }
+    count.to_u64()
+}
+
+/// `spread_64_longs` for numbers of 4 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn spread_64_ints(mut bytes: Vec<u8>, mut values: [u8; 528], left: u64, end: u64, flags: [bool]) -> u64 {
+    let from: [u8] = bytes.view_of()[(left - 64) * 4..left * 4]
+    for k in 0..256u64 { values[k] = from[k] }
+    let to: [u8] = bytes.slice_mut((end - 64) * 4, end * 4)
+    let count: u8 = 0
+    for k in 0..64u64 { count += if flags[k] { 1 } else { 0 } }
+    let next: u64 = 64 - count.to_u64()
+    for k in 0..16u64 {
+        let set: u64 = 0
+        let here: u64 = 0
+        for i in 0..4u64 {
+            let on: u64 = if flags[k * 4 + i] { 1 } else { 0 }
+            set |= on << i
+            here += on
+        }
+        let mask = std.simd.u8x16.load_slice(INT_MASKS, set * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(values, (next & 63) * 4), mask), mut to, k * 16)
+        next += here
+    }
+    count.to_u64()
 }
 
 /// Numbers of 8 bytes as Arrow stores them, with zeros for absent entries. `bits_of` gives those of a value.

@@ -104,6 +104,32 @@ priv fn level_masks(n: Node, defs: [u16], reps: [u16], from: u64, count: u64) ->
     m
 }
 
+/// Append whether each level is `least` or more. Returns how many are.
+@overflow(wrap)
+priv fn levels_reach(levels: [u16], least: u16, mut out: Vec<bool>) -> u64 {
+    grow_for(mut out, levels.len())
+    let block: [bool; 512] = [false; 512]
+    let whole: u64 = levels.len() / 512 * 512
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < whole {
+        let part: [u16] = levels[i..i + 512]
+        let here: u16 = 0
+        for k in 0..512u64 {
+            block[k] = part[k] >= least
+            here += if part[k] >= least { 1 } else { 0 }
+        }
+        count += here.to_u64()
+        push_block(block, 512, mut out)
+        i += 512
+    }
+    for x in levels[whole..levels.len()] {
+        out.push(x >= least)
+        count += if x >= least { 1 } else { 0 }
+    }
+    count
+}
+
 /// Read a node's validity and offsets from the levels of any column under it.
 @overflow(wrap)
 priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
@@ -115,6 +141,13 @@ priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
     let slots: u64 = c.num_slots()
     if n.kind is .Leaf(_) && c.values.len() == slots {
         out.len = slots
+        return
+    }
+    if !is_list && c.max_rep == 0 && n.entry_def == 0 {
+        // Every slot is an entry.
+        let present: u64 = levels_reach(c.def_levels, n.def_level.to_u16(), mut out.validity)
+        out.len = slots
+        if present == slots { out.validity.clear() }
         return
     }
     let zeros: Vec<u16> = if c.max_def == 0 || c.max_rep == 0 { Vec.filled(slots, 0) } else { [] }

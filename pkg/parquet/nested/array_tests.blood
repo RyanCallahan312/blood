@@ -39,6 +39,15 @@ test "layouts match their definition for any levels" {
                         read_layout(c, n, slots / 2, mut got)
                         plain_layout(c, n, mut want)
                         assert got == want
+                        if entry_rep == 0 {
+                            // Without repetition levels.
+                            let flat = Column { values: Values.new(.Int32, 0), max_def: 5, num_rows: slots, def_levels: c.def_levels.clone() }
+                            let got_flat = Array { node: 0 }
+                            let want_flat = Array { node: 0 }
+                            read_layout(flat, n, slots, mut got_flat)
+                            plain_layout(flat, n, mut want_flat)
+                            assert got_flat == want_flat
+                        }
                     }
                 }
             }

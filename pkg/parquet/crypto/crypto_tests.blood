@@ -298,3 +298,34 @@ test "bad encryption options are refused and keys stay out of text" {
     let (_, meta) = write_sample(sample_encryption(16)?, .V1)?
     assert (try merge_metadata([("part", move meta)])) is .Err(.InvalidArgument(_))
 }
+
+test "a file with external key material opens once its keys are known" {
+    provide { std.sys.SystemFs } {
+        let file = std.sys.Fs.read("${ENCRYPTED}external_key_material_java.parquet")?
+        let found = fetch_file_crypto(file.len(), Limits.default()) { at, len => copy_range(file, at, len) }?
+        let .Some(crypto) = found else { fail Error.InvalidFooterLength }
+        let .Some(hint) = crypto.key_metadata else { fail Error.InvalidFooterLength }
+        assert std.text.from_utf8_slice(hint)? == "{\"keyMaterialType\":\"PKMT1\",\"internalStorage\":false,\"keyReference\":\"footerKey\"}"
+        assert (try read_metadata(file, Limits.default())) is .Err(.MissingKey(_))
+        // The keys in parquet-testing's _KEY_MATERIAL_FOR file, unwrapped with the master keys it documents.
+        let keys = DecryptionKeys { footer: .Some(Key.new(std.text.from_hex("5e63ada1593fab4abb6aecbc6a82dd1a")?)?) }
+        for (name, hex) in [("columnKey0", "6864726b09bbd978fae87df0ad4155d0"), ("columnKey1", "4f1b17c621d61b1917a356d2cf1eafcc")] {
+            let reference = "{\"keyMaterialType\":\"PKMT1\",\"internalStorage\":false,\"keyReference\":\"${name}\"}"
+            keys.named.push((std.bytes.of_str(reference), Key.new(std.text.from_hex(hex)?)?))
+        }
+        let meta = read_encrypted_metadata(file, keys, Limits.default())?
+        // PyArrow 27.0.0 reads the same rows with its external key material support.
+        assert read_column(file, meta, 0, 0, ReadOptions {})?.values.i32s == [i.to_i32() for i in 0..100u64]
+        let strings = read_column(file, meta, 0, 1, ReadOptions {})?.values
+        for i in 0..100u64 { assert strings.bytes_at(i) == std.bytes.of_str("${"abcdefghij"[i % 10..i % 10 + 1]}${i}") }
+        // A file with a plaintext footer has no such header.
+        let plain = std.sys.Fs.read("${ENCRYPTED}encrypt_columns_plaintext_footer.parquet")?
+        assert fetch_file_crypto(plain.len(), Limits.default()) { at, len => copy_range(plain, at, len) }? is .None
+    }
+}
+
+priv fn copy_range(file: [u8], at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(file[at..at + len])
+    out
+}

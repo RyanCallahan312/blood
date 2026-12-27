@@ -24,7 +24,7 @@ priv fn sample_values(pt: PhysicalType, length: i32, n: u64) -> Values {
                 v.offsets.push(v.bytes.len())
             },
             .Int96 | .FixedLenByteArray => {
-                for k in 0..v.width { v.bytes.push_byte((x >> (k * 5)).to_u8()) }
+                for k in 0..v.width { v.bytes.push_byte((x >> (k * 5 % 20)).to_u8()) }
                 v.fixed_count += 1
             },
         }
@@ -254,4 +254,24 @@ test "a row group that fails to write leaves nothing behind" {
     assert meta.num_rows == 30 && meta.row_groups.len() == 2
     assert read_column(first, meta, 1, 0, ReadOptions {})?.values == sample_values(.Int32, 0, 20)
     assert read_column(first, meta, 1, 1, ReadOptions {})?.values.len() == 20
+}
+
+test "a dictionary in ascending order says so" {
+    let orders: Vec<(PhysicalType, Option<LogicalType>, Vec<i32>, bool)> = [
+        (.Int32, .None, [-1, 0, 5, 5], true), (.Int32, .None, [0, -1], false),
+        (.Int32, .Some(.Integer { bit_width: 32, signed: false }), [0, 5, -1], true),
+    ]
+    for (pt, logical, xs, sorted) in orders {
+        let e = SchemaElement.column("a", .Required, pt)
+        if logical is .Some(lt) { e = (move e).with_logical(lt) }
+        let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), move e], WriteOptions {})?
+        let v = Values.new(pt, 0)
+        for _ in 0..100u64 { for x in xs { v.i32s.push(x) } }
+        w.write_row_group([Column { values: move v, num_rows: xs.len() * 100 }])?
+        let (file, meta) = FileWriter.finish(move w)?
+        assert read_metadata(file, Limits.default())? == meta
+        let pages = read_page_headers(file, meta, 0, 0, Limits.default())?
+        let .Some(d) = pages[0].header.dictionary else { fail Error.InvalidPage }
+        assert d.is_sorted == sorted
+    }
 }

@@ -9,7 +9,7 @@ priv fn next_random(mut state: u64) -> u64 {
 
 /// Lengths around the edges of groups, words and blocks.
 priv fn edge_lengths() -> Vec<u64> {
-    [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2100]
+    [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 2080, 4131]
 }
 
 test "packed runs of every width come back" {
@@ -82,6 +82,68 @@ test "one-bit levels and booleans come back" {
             let again = Values.new(.Boolean, 0)
             decode_rle_bools(runs, n, mut again)?
             assert again.bools == bools
+        }
+    }
+}
+
+test "one-bit levels match a plain decoder for any mix of runs, whole or damaged" {
+    let seed: u64 = 9
+    let accepted: u64 = 0
+    for round in 0..400 {
+        // Runs and packed groups in random order, short and long, rarely an empty one, which is an error.
+        let bytes: Vec<u8> = []
+        let total: u64 = 0
+        for _ in 0..1 + next_random(mut seed) % 60 {
+            let longest: u64 = if next_random(mut seed) % 10 == 0 { 700 } else { 24 }
+            let n: u64 = if next_random(mut seed) % 500 == 0 { 0 } else { 1 + next_random(mut seed) % longest }
+            let is_packed: bool = next_random(mut seed) % 2 == 0
+            let groups: u64 = (n + 7) / 8
+            let head: u64 = if is_packed { groups << 1 | 1 } else { n << 1 }
+            while head >= 128 {
+                bytes.push_byte((head & 127 | 128).to_u8())
+                head = head >> 7
+            }
+            bytes.push_byte(head.to_u8())
+            if is_packed {
+                for _ in 0..groups { bytes.push_byte((next_random(mut seed) & 255).to_u8()) }
+                total += groups * 8
+            } else {
+                bytes.push_byte((next_random(mut seed) & 1).to_u8())
+                total += n
+            }
+        }
+        if round % 4 == 3 { bytes[next_random(mut seed) % bytes.len()] = (next_random(mut seed) & 255).to_u8() }
+        if round % 4 == 2 { bytes.truncate(next_random(mut seed) % bytes.len()) }
+        for count in [total, total / 2, total / 3 + 1, total + 1] {
+            let slow: Vec<u32> = []
+            let is_right: bool = (try decode_rle_limited(bytes, 1, count, count, mut slow)) is .Ok(_) && slow.all({ x => x <= 1 })
+            let fast: Vec<u16> = [7]
+            let got = try decode_levels_rle(bytes, 1, count, mut fast)
+            assert got.is_ok() == is_right
+            if got is .Ok(set) {
+                accepted += 1
+                assert fast[0] == 7
+                assert [x.to_u32() for x in fast.view_of()[1..fast.len()]] == slow
+                assert set == slow.count({ x => x == 1 })
+            }
+        }
+    }
+    assert accepted > 600
+}
+
+test "PLAIN numbers go after what is already there" {
+    let seed: u64 = 10
+    for n in edge_lengths() {
+        for first in [0u64, 1, 5000] {
+            let v = Values.new(.Int64, 0)
+            for _ in 0..n { v.i64s.push(next_random(mut seed).to_i64()) }
+            let bytes: Vec<u8> = []
+            encode_plain(v, 0, n, mut bytes)
+            let out: Vec<i64> = [i.to_i64() for i in 0..first]
+            push_fixed(bytes, n, 8, mut out)
+            assert out.len() == first + n
+            for i in 0..first { assert out[i] == i.to_i64() }
+            assert out.view_of()[first..first + n] == v.i64s.view_of()
         }
     }
 }

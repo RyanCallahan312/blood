@@ -132,6 +132,48 @@ priv fn mark_valid(mut s: SlotLevels, valid: [bool], present: u16) -> bool {
     absent == 0
 }
 
+/// Slots that the items of a list or map need when each slot of `s` holds an entry, or 0 when some don't or
+/// the offsets aren't valid.
+@overflow(wrap)
+priv fn slots_of_entries(a: Array, s: SlotLevels) -> u64 {
+    let n: u64 = a.len
+    // With every slot in use, the entries are the slots. Offsets this small can't overflow the sum.
+    if n != s.def.len() || a.offsets[n] >= 1 << 48 { return 0 }
+    let starts: [u64] = a.offsets.view_of()[0..n]
+    let ends: [u64] = a.offsets.view_of()[1..n + 1]
+    let def: [u16] = s.def.view_of()[0..n]
+    let live: u16 = s.live
+    let empty: u64 = 0
+    let odd: u64 = 0
+    for i in 0..n {
+        empty += if ends[i] == starts[i] { 1 } else { 0 }
+        odd |= if ends[i] < starts[i] { 1 } else { 0 }
+        odd |= if def[i] != live && ends[i] != starts[i] { 1 } else { 0 }
+    }
+    if odd != 0 { 0 } else { a.offsets[n] + empty }
+}
+
+/// Set the levels of each entry's first slot, for entries that `slots_of_entries` counted.
+@overflow(wrap)
+priv fn place_entries(a: Array, s: SlotLevels, item_def: u16, mut out: SlotLevels) {
+    let n: u64 = a.len
+    let slots: u64 = out.def.len()
+    let starts: [u64] = a.offsets.view_of()[0..n]
+    let ends: [u64] = a.offsets.view_of()[1..n + 1]
+    let from_def: [u16] = s.def.view_of()[0..n]
+    let from_rep: [u16] = s.rep.view_of()[0..n]
+    let def: [u16] = out.def.slice_mut(0, slots)
+    let rep: [u16] = out.rep.slice_mut(0, slots)
+    let at: u64 = 0
+    for i in 0..n {
+        let count: u64 = ends[i] - starts[i]
+        // Lists are empty unpredictably, so choose the level instead of branching.
+        def[at] = if count == 0 { from_def[i] } else { item_def }
+        rep[at] = from_rep[i]
+        at += if count == 0 { 1 } else { count }
+    }
+}
+
 /// Give each item of a list or map its own slot. A null or empty entry keeps one slot.
 priv fn expand_entries(n: Node, a: Array, s: SlotLevels) -> SlotLevels fails { Error } {
     if a.offsets.len() != a.len + 1 || a.offsets[0] != 0 {
@@ -139,6 +181,12 @@ priv fn expand_entries(n: Node, a: Array, s: SlotLevels) -> SlotLevels fails { E
     }
     let item_def: u16 = n.item_def.to_u16()
     let item_rep: u16 = n.item_rep.to_u16()
+    let quick: u64 = slots_of_entries(a, s)
+    if quick > 0 {
+        let out = SlotLevels { def: Vec.filled(quick, item_def), rep: Vec.filled(quick, item_rep), entry_def: item_def, live: item_def }
+        place_entries(a, s, item_def, mut out)
+        return out
+    }
     let slots: u64 = 0
     let entry: u64 = 0
     for d in s.def {

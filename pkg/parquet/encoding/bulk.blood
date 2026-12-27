@@ -63,23 +63,45 @@ priv impl Fixed for f64 {
     fn store(x: f64, mut dst: [u8], at: u64) { std.bytes.store_u64_le_slice(mut dst, at, x.to_bits()) }
 }
 
+/// Whether `out` has room for more, by adding an item that the caller then writes over.
+///
+/// Decoding a block and appending it with a constant length after this compiles to one copy straight to
+/// `out`. Without it, a check for buffers that can't be written stands between the two steps, and the block
+/// is copied twice.
+@inline(always)
+priv fn has_room<T: std.Copy>(mut out: Vec<T>, x: T) -> bool {
+    out.items.try_push(x.clone()) is .Ok(_)
+}
+
 /// Append `count` values of `width` bytes. `src` holds exactly their bytes.
 @inline(always)
 @overflow(wrap)
 priv fn push_fixed<T: Fixed + std.Copy>(src: [u8], count: u64, width: u64, mut out: Vec<T>) {
     grow_for(mut out, count)
-    let block: [T; 512] = [Fixed.zero<T>(); 512]
-    // Padding the last block keeps the loop below at a fixed length, which the compiler can vectorize.
-    let last: [u8; 4096] = [0; 4096]
-    let whole: u64 = count / BLOCK * BLOCK
-    let _ = std.slice.copy_bytes(mut last, src[whole * width..count * width])
     let at: u64 = 0
-    while at < count {
-        let s: [u8] = if at < whole { src[at * width..at * width + BLOCK * width] } else { last[0..BLOCK * width] }
-        for i in 0..BLOCK { block[i] = Fixed.load<T>(s, i * width) }
-        push_block(block, std.num.min(BLOCK, count - at), mut out)
-        at += BLOCK
+    {
+        let block: [T; 2048] = [Fixed.zero<T>(); 2048]
+        while count - at >= 2048 {
+            let start: u64 = out.len()
+            if !has_room(mut out, Fixed.zero<T>()) { break }
+            let s: [u8] = src[at * width..(at + 2048) * width]
+            for i in 0..2048 { block[i] = Fixed.load<T>(s, i * width) }
+            out.items.copy_from_slice(start, block, 0, 2048)
+            at += 2048
+        }
     }
+    {
+        let block: [T; 32] = [Fixed.zero<T>(); 32]
+        while count - at >= 32 {
+            let start: u64 = out.len()
+            if !has_room(mut out, Fixed.zero<T>()) { break }
+            let s: [u8] = src[at * width..(at + 32) * width]
+            for i in 0..32 { block[i] = Fixed.load<T>(s, i * width) }
+            out.items.copy_from_slice(start, block, 0, 32)
+            at += 32
+        }
+    }
+    for i in at..count { out.push(Fixed.load<T>(src, i * width)) }
 }
 
 /// Append `n` copies of `x`.
@@ -259,7 +281,12 @@ priv fn push_dictionary_values<T: std.Copy>(dict: [T], src: [u8], width: u64, co
             },
             .Block { n } => {
                 if highest_of(codes, n).to_u64() >= dict.len() { fail .InvalidDictionary }
-                for i in 0..n { block[i] = dict[codes[i].to_u64()] }
+                // Eight at a time, because a loop this short runs at half speed when it straddles a cache line.
+                for g in 0..n / 8 {
+                    let some: [u32] = codes[g * 8..g * 8 + 8]
+                    for k in 0..8 { block[g * 8 + k] = dict[some[k].to_u64()] }
+                }
+                for i in n / 8 * 8..n { block[i] = dict[codes[i].to_u64()] }
                 grow_for(mut out, n)
                 push_block(block, n, mut out)
             },
@@ -437,7 +464,7 @@ priv fn decode_plain_byte_arrays(src: [u8], count: u64, max_bytes: u64, mut out:
     out.bytes.truncate(base + at)
 }
 
-/// Levels or booleans to collect before copying them out. Their blocks have room for 16 more.
+/// Levels or booleans to collect before copying them out. Their blocks have room for 64 or 16 more.
 priv const BITS_BLOCK: u64 = 1024
 
 /// Append levels of one bit from a hybrid stream, returning how many are 1.
@@ -447,12 +474,35 @@ priv fn decode_bit_levels(src: [u8], count: u64, mut out: Vec<u16>) -> u64 fails
     let bits = std.simd.u16x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768])
     let zeros = std.simd.u16x16.splat(0)
     let ones = std.simd.u16x16.splat(1)
-    let block: [u16; 1040] = [0; 1040]
+    let block: [u16; 1088] = [0; 1088]
     let at: u64 = 0
     let left: u64 = count
     let pos: u64 = 0
     let set: u64 = 0
     while left > 0 {
+        // Runs and packed groups of up to 64 levels follow each other unpredictably, so decode either kind
+        // without branching on which it is.
+        while pos + 9 <= src.len() {
+            let head: u64 = src[pos].to_u64()
+            let is_packed: bool = head & 1 == 1
+            let next: u64 = std.bytes.load_u64_le(src, pos + 1)
+            let n: u64 = if is_packed { (head >> 1) * 8 } else { head >> 1 }
+            let same: u64 = if next & 1 == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+            let is_valid: bool = is_packed || next & 255 <= 1
+            // A header from 128 up goes on in the next byte.
+            if head >= 128 || n > 64 || n == 0 || n > left || !is_valid { break }
+            let word: u64 = (if is_packed { next } else { same }) & (0xffff_ffff_ffff_ffff >> (64 - n))
+            set += word.popcount()
+            for part in 0..4 {
+                let v = std.simd.u16x16.splat((word >> (part * 16) & 65535).to_u16()) & bits
+                std.simd.u16x16.store_slice(std.simd.u16x16.select(v == zeros, zeros, ones), mut block, at + part * 16)
+            }
+            at += n
+            left -= n
+            pos += if is_packed { 1 + (head >> 1) } else { 2 }
+            if at >= BITS_BLOCK { flush_levels(mut block, mut at, mut out) }
+        }
+        if left == 0 { break }
         match read_rle_chunk(src, mut pos, 1, 1, left)? {
             .Run { take, val } => {
                 if val > 1 { fail .InvalidLevels }
@@ -494,9 +544,9 @@ priv fn decode_bit_levels(src: [u8], count: u64, mut out: Vec<u16>) -> u64 fails
 /// Append the first `BITS_BLOCK` levels and move the rest to the front.
 @inline(always)
 @overflow(wrap)
-priv fn flush_levels(mut block: [u16; 1040], mut at: u64, mut out: Vec<u16>) {
+priv fn flush_levels(mut block: [u16; 1088], mut at: u64, mut out: Vec<u16>) {
     push_block(block, BITS_BLOCK, mut out)
-    std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(block, BITS_BLOCK), mut block, 0)
+    for part in 0..4 { std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(block, BITS_BLOCK + part * 16), mut block, part * 16) }
     at -= BITS_BLOCK
 }
 

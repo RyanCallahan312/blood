@@ -52,7 +52,16 @@ pub fn copy_in(at: u64, n: u64) -> std.bytes.Bytes needs { Memory, std.Unsafe } 
 pub fn text_in(at: u64) -> Option<str> needs { Memory, std.Unsafe } {
     if at == 0 { return .None }
     let p = std.ffi.Ptr.from_raw<u8>(at)
+    // Arrow formats and short names fit in an inline string. Read them once
+    // without allocating a temporary Bytes. Never read past the first NUL.
+    let short: [u8; 23] = [0u8; 23]
     let n: u64 = 0
-    while p.read_at(n) != 0 { n += 1 }
+    loop {
+        let byte: u8 = p.read_at(n)
+        if byte == 0 { break }
+        if n < short.len() { short[n] = byte }
+        n += 1
+    }
+    if n <= short.len() { return .Some(std.text.from_utf8_lossy(short[..n])) }
     .Some(copy_in(at, n).into_str_lossy())
 }

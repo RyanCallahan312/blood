@@ -89,6 +89,51 @@ general client that returns rows of values and serves `sql.Db`.
 
 ## Speed
 
+### Less work per batch and lookup
+
+- **Reserve once and append.** Fixed-width columns used to be zeroed in full, then
+  overwritten by index. Append each decoded value, writing zeroes only for NULLs.
+  Repeated text offsets preserve empty and NULL slots. A short final batch scales its
+  text reservation to the number of buffered rows. On the two-million-row read, cutting
+  the spare text space from 1/8 to 1/16 saved 4.3 MiB with no extra growth. A second
+  million-row mix of varying widths and sparse strings saved 4.7 MiB. At 1/24 both
+  workloads started regrowing buffers more often.
+- **Read a row from the front.** Check the NULL map once for all-present rows. Take
+  short lengths from the first byte and use the full length reader for longer ones.
+  For decimal128, read up to 19 digits directly when precision, scale and punctuation
+  match. The general path still handles padding, extra leading zeroes, wide numbers
+  and invalid input. Both date directions use the standard calendar.
+- **Size short results from the inbox.** Once the first row arrives, walk only the
+  packet headers already buffered, stopping at a batch, a split packet or an end
+  marker. An end marker can reduce the reservation but cannot finish the result.
+  In a 16-row profile the 13 fixed buffers fell from 976.7 to 1.7 KiB. For plain
+  sockets, count the retained packet prefix against the next read's space; otherwise
+  a single leftover byte could double the 256 KiB receive buffer.
+- **Reuse space, not answers.** Write commands into the connection's send buffer,
+  filling the packet header last. Commands at least 16,777,215 bytes still go through
+  the multi-packet writer. Clear and refill the field and decoder vectors on every
+  execution. Even identical SQL can return different columns or use different decimal
+  options. No previous value, type, NULL map or size estimate crosses that boundary.
+- **Pay for compression only when used.** Keep the selected codec's scratch outside
+  the session and allocate it on the first compressed frame. The in-tree connection
+  shrank from 8,248 to 2,168 bytes on arm64. Compressed control reads also start at
+  4 KiB. The fixed-size handshake scramble stays inline, and the proof goes straight
+  into the reply buffer.
+- **One C block per lent batch.** The same walk measures and then writes the pointer
+  lists, array structs and realigned bitmaps. The last release frees that block and
+  the batch, including when a consumer moves children to other threads. A single
+  slot vector holds each loan, its reference count and the free list. Schema fields
+  are written into their parent's final storage; their own allocations still outlive
+  a moved field's parent. Import moves the parsed fields into the schema and reads
+  short C strings without a temporary heap buffer.
+
+On the same 13-column, two-million-row projection, the in-tree `blood profile` run
+went from 3.998 to 2.982 billion instructions (median of three after one warm-up).
+This measured the protocol client consuming Arrow batches, before C export. Separately,
+100,000 synthetic 13-field schema exports and releases fell from 300,000 temporary
+Blood allocations to zero; imports fell from 33 to one per schema. The C blocks
+are counted separately in the driver probes.
+
 ### Timings and allocation counts after the dev sync
 
 The [in-tree library](https://github.com/RyanCallahan312/blood/tree/635f410d0a83be413c8fff59b95ffe31d75195e0), [standalone library](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/6fc650927887731dded816aee3d1d0e5be738d9d) and
@@ -202,20 +247,20 @@ against 1.141 s**. The initial reversal illustrates the variability of parallel 
 
 [Builds, commands and raw observations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65384d1242258ede7b5fb957c2323e4a8ff97de8/bench/README.md#other-measurements).
 
-### Connection and Arrow allocation
+### Earlier connection and Arrow allocation changes
 
 `blood profile mysql_adbc.example.main --alloc` on a single plain TCP `SELECT 1` traced a
 256 KiB allocation to the receive buffer. The socket reserves the whole request even if the
 read would block. Read the greeting and control replies in 4 KiB chunks, then request 256 KiB
 when a result needs more data while streaming. These are read sizes, not packet limits. TLS
-still reads through its stream and compressed frames keep the larger read size. The same
+still reads through its stream. At this stage compressed frames kept the larger read size. The same
 profile fell from 262.9 KiB to 10.9 KiB allocated. The four pointers returned by `dladdr`
 now live on the stack.
 
 A 13-column batch exported to C used to repeat the same lender handle, slot and zero buffer
-in 14 blocks. Keep one header in the first block and save all block addresses with the batch
-until the last release. This saves 424 bytes per such batch, including unused end padding.
-A consumer that moves out one column now keeps its siblings' small C descriptors alive too;
+in 14 blocks. The first change kept one header and saved all block addresses with the batch
+until the last release. This saved 424 bytes per such batch, including unused end padding.
+A consumer that moves out one column keeps its siblings' small C descriptors alive too;
 the Arrow buffers already stayed alive together. An independently owned parent must call
 each child's release callback: a moved child can still belong to a loan.
 

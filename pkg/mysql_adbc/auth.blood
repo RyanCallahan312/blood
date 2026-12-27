@@ -7,9 +7,8 @@ priv const FULL_AUTH: u8 = 0x04
 
 /// The fast proof: SHA256(password) xor SHA256(SHA256(SHA256(password)) + scramble). Empty for an
 /// empty password. The server can check it only if it has cached this account.
-priv fn sha2_proof(password: str, scramble: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
-    if password.len() == 0 { return out }
+priv fn push_sha2_proof(mut out: std.bytes.Bytes, password: str, scramble: [u8]) {
+    if password.len() == 0 { return }
     let stage1: [u8; 32] = std.crypto.sha256(password)
     defer std.mem.volatile_zero(mut stage1)
     let stage2: [u8; 32] = std.crypto.sha256(stage1)
@@ -17,8 +16,7 @@ priv fn sha2_proof(password: str, scramble: [u8]) -> Vec<u8> {
     h.update(stage2)
     h.update(scramble)
     let mix: [u8; 32] = h.finish()
-    for i in 0..32u64 { out.push(stage1[i] ^ mix[i]) }
-    out
+    for i in 0..32u64 { out.push_byte(stage1[i] ^ mix[i]) }
 }
 
 /// The NUL-terminated password xored with the repeating scramble, then RSA-OAEP encrypted: what

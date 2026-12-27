@@ -8,14 +8,15 @@ priv struct Squeeze {
     priv sequence: u8
     priv raw: std.bytes.Bytes
     priv opened: Vec<u8>
-    priv zlib: std.compress.deflate.InflateScratch
-    priv zstd: std.compress.zstd.DecompressScratch
+    /// Only the negotiated codec needs scratch, and only after its first compressed frame.
+    priv zlib: Vec<std.compress.deflate.InflateScratch>
+    priv zstd: Vec<std.compress.zstd.DecompressScratch>
 }
 
 priv fn squeeze_new(mode: Compression) -> Squeeze {
     Squeeze {
         mode, sequence: 0, raw: std.bytes.Bytes.new(), opened: [],
-        zlib: std.compress.deflate.InflateScratch.new(), zstd: std.compress.zstd.DecompressScratch.new(),
+        zlib: [], zstd: [],
     }
 }
 
@@ -61,10 +62,18 @@ priv fn squeeze_open(mut s: Squeeze, mut into: std.bytes.Bytes) -> bool fails { 
         }
         s.opened.clear()
         let size: u64 = if s.mode is .Zlib {
+            if s.zlib.len() == 0 {
+                s.zlib = Vec.with_capacity(1)
+                s.zlib.push(std.compress.deflate.InflateScratch.new())
+            }
             let options = std.compress.deflate.Options { max_out: plain, size_hint: plain }
-            try { std.compress.deflate.inflate_zlib_with_scratch_into(body, options, mut s.zlib, mut s.opened)? } catch { _ => fail damaged() }
+            try { std.compress.deflate.inflate_zlib_with_scratch_into(body, options, mut s.zlib[0], mut s.opened)? } catch { _ => fail damaged() }
         } else {
-            try { std.compress.zstd.decompress_with_scratch_into(body, plain, mut s.zstd, mut s.opened)? } catch { _ => fail damaged() }
+            if s.zstd.len() == 0 {
+                s.zstd = Vec.with_capacity(1)
+                s.zstd.push(std.compress.zstd.DecompressScratch.new())
+            }
+            try { std.compress.zstd.decompress_with_scratch_into(body, plain, mut s.zstd[0], mut s.opened)? } catch { _ => fail damaged() }
         }
         if size != plain { fail damaged() }
         into.push_bytes(s.opened)

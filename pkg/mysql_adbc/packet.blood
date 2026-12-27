@@ -63,10 +63,21 @@ priv fn inbox_view(p: Inbox, at: Payload) -> [u8] from { p } {
     if at.joined { p.joined.view_range(at.from, at.to) } else { p.bytes.view_range(at.from, at.to) }
 }
 
-/// A look ahead at the next packet after a whole payload, for sizing buffers only.
-/// The normal pop still checks the length, sequence and payload before accepting it.
-priv fn inbox_next_is_end(p: Inbox) -> bool {
-    p.bytes.len() - p.at >= 5 && p.bytes.byte(p.at + 4) == HEAD_EOF
+/// The first row is in hand. If the end marker is already buffered, reserve
+/// only the rows up to it. Never cross a continuation packet. This lookahead
+/// consumes nothing: inbox_pop and check_end still validate every packet.
+priv fn inbox_batch_rows(p: Inbox, batch: u64) -> u64 {
+    let bytes: [u8] = p.bytes.view_of()
+    let at: u64 = p.at
+    let rows: u64 = 1
+    while rows < batch && bytes.len() - at >= 5 {
+        if bytes[at + 4] == HEAD_EOF { return rows }
+        let len: u64 = (std.bytes.load_u32_le(bytes, at) & 0xff_ffff).to_u64()
+        if len == 0 || len == MAX_CHUNK || len > bytes.len() - at - 4 { break }
+        at += 4 + len
+        rows += 1
+    }
+    batch
 }
 
 /// Drops consumed bytes so that a read has room without growing the buffer.
@@ -81,8 +92,30 @@ priv fn inbox_begin(mut p: Inbox) { p.sequence = 1 }
 /// Whether every received byte has been used.
 priv fn inbox_is_drained(p: Inbox) -> bool { p.at == p.bytes.len() && !p.joining }
 
+/// Room for the header of the packet a command starts with.
+priv const HEADER: u64 = 4
+
+/// Empties `out` for a command, whose payload follows the room left for its header.
+priv fn command_begin(mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u32_le(0)
+}
+
+/// Makes packets of the command in `out`, and answers the sequence number of the reply.
+priv fn command_end(mut out: std.bytes.Bytes) -> u8 {
+    let len: u64 = out.len() - HEADER
+    if len < MAX_CHUNK {
+        out.put_u24_le(0, len.to_u32())
+        return 1
+    }
+    let large = std.mem.replace<std.bytes.Bytes>(mut out, std.bytes.Bytes.new())
+    push_packets(mut out, large.view_range(HEADER, large.len()), 0)
+}
+
 /// Appends `payload` as packets numbered from `sequence`, and answers the next number.
 priv fn push_packets(mut out: std.bytes.Bytes, payload: [u8], sequence: u8) -> u8 {
+    // Include the final packet, even when it is the empty terminator.
+    out.reserve(payload.len() + 4 * (1 + payload.len() / MAX_CHUNK))
     let next: u8 = sequence
     let at: u64 = 0
     while true {

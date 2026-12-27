@@ -28,7 +28,7 @@ pub fn import_batch(array: u64, schema: u64) -> arrow.RecordBatch needs { Memory
         let nulls: arrow.NullBuffer = import_nulls(a, a.offset.to_u64(), a.length.to_u64())?
         if nulls.null_count() > 0 { fail .Arrow(.NullabilityViolation) }
     }
-    let columns: Vec<arrow.Array> = []
+    let columns: Vec<arrow.Array> = Vec.with_capacity(shape.num_fields())
     for i in 0..shape.num_fields() {
         columns.push(import_child(a, s, i, shape.fields[i].data_type, a.offset.to_u64(), a.length.to_u64())?)
     }
@@ -88,7 +88,7 @@ priv fn import_array(a: ArrowArray, s: ArrowSchema, t: arrow.DataType, from: u64
         }
         .Utf8 | .Binary => {
             let kind: arrow.BinaryKind = if t is .Utf8 { .Utf8 } else { .Binary }
-            let (offsets, data) = if (text_in(s.format) ?? "").starts_with("v") { import_views(a, nulls, from, len)? } else { import_spans(a, false, from, len)? }
+            let (offsets, data) = if get<u8>(s.format) == 'v' { import_views(a, nulls, from, len)? } else { import_spans(a, false, from, len)? }
             .Binary(known(try arrow.BinaryArray.from_parts(kind, arrow.Buffer.from_bytes(offsets), arrow.Buffer.from_bytes(data), move nulls, 0, len))?)
         }
         .LargeUtf8 | .LargeBinary => {
@@ -112,7 +112,7 @@ priv fn import_array(a: ArrowArray, s: ArrowSchema, t: arrow.DataType, from: u64
             .FixedSizeList(known(try arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move values, move nulls, 0, len))?)
         }
         .Struct { fields } => {
-            let columns: Vec<arrow.Array> = []
+            let columns: Vec<arrow.Array> = Vec.with_capacity(fields.len())
             for i in 0..fields.len() { columns.push(import_child(a, s, i, fields[i].data_type, from, len)?) }
             .Struct(known(try arrow.StructArray.from_parts(fields.clone(), move columns, move nulls, len))?)
         }

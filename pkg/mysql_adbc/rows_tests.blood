@@ -30,6 +30,14 @@ priv fn recorded_defs() -> Vec<ColumnDef> fails { Error, std.Malformed } {
     defs
 }
 
+priv fn rows_new(defs: [ColumnDef], batch: u64, dates: InvalidDates, decimals: Decimals) -> Rows fails { Error } {
+    let rows = rows_none()
+    rows_reset(mut rows, batch, dates)
+    rows_reserve(mut rows, defs.len())
+    for d in defs { rows_add(mut rows, d.clone(), decimals)? }
+    rows
+}
+
 /// Runs `bytes` through a fresh result `step` bytes at a time. Answers the batches, and whether
 /// the result ended.
 priv fn feed(defs: [ColumnDef], bytes: [u8], step: u64, batch: u64) -> (Vec<arrow.RecordBatch>, bool) fails { Error } {
@@ -127,6 +135,21 @@ test "a buffered end marker is only a size hint, not proof of success" {
     assert done
     assert as_i64(complete[0], 0, 0) == .Some(1)
     bytes.set(bytes.len() - end.len() + 3, 15)
+    assert (try feed(defs, bytes.view_of(), bytes.len(), 10_000)) is .Err(.Protocol(_))
+}
+
+test "a short buffered result sizes all its columns from the remaining rows" {
+    let defs = recorded_defs()?
+    let bytes = hex("$ROW1$ROW2$ROW3$FINISH")?
+    let p: Inbox = inbox_with(13, bytes.view_of())
+    let rows: Rows = rows_new(defs, 10_000, .Error, .Float64)?
+    let before: u64 = std.perf.heap_bytes()
+    assert rows_pull(mut rows, mut p, false)? == .End
+    // Reserving even one 10,000-value column would spend at least 40 KiB.
+    assert std.perf.heap_bytes() - before < 40_000
+    let b = rows_take(mut rows)?
+    assert b.num_rows() == 3 && as_i64(b, 0, 2) == .Some(-3)
+    bytes.set(bytes.len() - 8, 7)
     assert (try feed(defs, bytes.view_of(), bytes.len(), 10_000)) is .Err(.Protocol(_))
 }
 
@@ -264,6 +287,21 @@ test "text must be UTF-8 and binary need not be" {
     assert (try decode_one(def(0x77, 0, 63), b"\x00", .Error)) is .Err(.Unsupported(_))
 }
 
+test "a command written in place is packed like any other payload" {
+    for len in [1u64, 5, MAX_CHUNK - 1, MAX_CHUNK, MAX_CHUNK + 1] {
+        let payload = std.bytes.Bytes.zeroed(len)
+        payload.set(len - 1, 9)
+        let want = std.bytes.Bytes.new()
+        let next: u8 = push_packets(mut want, payload.view_of(), 0)
+        let out = std.bytes.Bytes.new()
+        out.push_str("left over")
+        command_begin(mut out)
+        out.push_bytes(payload.view_of())
+        assert command_end(mut out) == next
+        assert out.view_of().eq(want.view_of())
+    }
+}
+
 test "a payload of 16 MB or more spans packets and comes back whole" {
     for len in [MAX_CHUNK - 1, MAX_CHUNK, MAX_CHUNK + 1, 2 * MAX_CHUNK] {
         let payload = std.bytes.Bytes.zeroed(len)
@@ -326,4 +364,83 @@ test "a decimal parameter is sent as written, and a time one as the server would
     let more = std.bytes.Bytes.new()
     let refused: Result<(), Error> = try { push_param(mut more, .Time(MAX_TIME_US + 1))? }
     assert refused is .Err(.Value(_))
+}
+
+/// The packets of a result with one row for each of `rows`, each its NULL bitmap and values.
+priv fn result_of(rows: [std.bytes.Bytes]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let sequence: u8 = 13
+    for i in 0..rows.len() { sequence = push_packets(mut out, rows[i].view_of(), sequence) }
+    let _ = push_packets(mut out, b"\xfe\x00\x00\x02\x00\x00\x00", sequence)
+    out
+}
+
+test "a NULL keeps its place among the values of every kind of column" {
+    let defs: [ColumnDef; 6] = [
+        def(0x08, 0, 63), def(0x0a, 0, 63), ColumnDef { length: 12, decimals: 2, ..def(0xf6, 0, 63) },
+        def(0xfd, 0, 255), def(0x06, 0, 63), def(0x0c, 0, 63),
+    ]
+    // Row i is NULL in every column when bit i is set, so runs start, end and cross a validity byte.
+    for gone in [0u64, 1, 2, 0x155, 0x2aa, 0x180, 0x3ff] {
+        let packets: Vec<std.bytes.Bytes> = []
+        for i in 0..10u64 {
+            let row = std.bytes.Bytes.new()
+            row.push_byte(0)
+            if (gone >> i) & 1 != 0 {
+                row.push_byte(0xfc)
+            } else {
+                row.push_byte(0x40)
+                row.push_u64_le(i + 100)
+                row.push_bytes(b"\x04\xb2\x07\x01")
+                row.push_byte((i + 1).to_u8())
+                row.push_str("\x05-${i}.25")
+                row.push_byte(i.to_u8())
+                for _ in 0..i { row.push_byte('x') }
+                row.push_bytes(b"\x07\xb2\x07\x01\x01\x00\x00")
+                row.push_byte(i.to_u8())
+            }
+            packets.push(move row)
+        }
+        let rows: Rows = rows_new(defs, 10, .Error, .Decimal128)?
+        let p: Inbox = inbox_with(13, result_of(packets).view_of())
+        assert rows_pull(mut rows, mut p, false)? == .Full
+        let b = rows_take(mut rows)?
+        for c in 0..6u64 { assert b.column(c).null_count() == (if c == 4 { 10 } else { gone.popcount() }) }
+        let arrow.Array.Primitive(money) = b.column(2) else { fail Error.Protocol("not a decimal") }
+        let arrow.Array.Binary(words) = b.column(3) else { fail Error.Protocol("not text") }
+        for i in 0..10u64 {
+            let null: bool = (gone >> i) & 1 != 0
+            assert as_i64(b, 0, i) == (if null { .None } else { .Some(i.to_i64() + 100) })
+            assert as_i32(b, 1, i) == (if null { .None } else { .Some(i.to_i32()) })
+            assert as_i64(b, 5, i) == (if null { .None } else { .Some(i.to_i64() * 1_000_000) })
+            assert money.is_valid(i) != null && words.is_valid(i) != null
+            if !null { assert money.decimal128_at(i) == (0u64.wrapping_sub(i * 100 + 25), -1) }
+            assert words.bytes_at(i).len() == (if null { 0 } else { i })
+        }
+    }
+}
+
+test "text of any length keeps its bytes on both sides of the one-byte length" {
+    for n in [0u64, 1, 250, 251, 252, 65_535, 65_536] {
+        let value = std.bytes.Bytes.new()
+        push_lenenc(mut value, n)
+        value.resize(value.len() + n, 'x')
+        let b = decode_one(def(0xfd, 0, 255), value.view_of(), .Error)?
+        let arrow.Array.Binary(a) = b.column(0) else { fail Error.Protocol("not text") }
+        assert a.bytes_at(0).len() == n
+        if n > 0 {
+            assert (try decode_one(def(0xfd, 0, 255), value.view_range(0, value.len() - 1), .Error)) is .Err(.Protocol(_))
+        }
+    }
+}
+
+test "the short DECIMAL path takes only what the full one would read the same way" {
+    assert exact("-0.00", 5, 2)? == (0, 0) && exact("0.50", 2, 2)? == (50, 0)
+    assert exact("999999999999999999.9", 19, 1)? == (9_999_999_999_999_999_999, 0)
+    assert exact("-9999999999999999999", 19, 0)? == (0u64.wrapping_sub(9_999_999_999_999_999_999), -1)
+    assert exact("10000000000000000000", 20, 0)? == (10_000_000_000_000_000_000, 0)
+    for bad in ["1a.25", "1.2a", "1:25", "1.:5", "+1.25", "--1.25", "1.25-", "/.25", ".25", "1.2.5"] {
+        assert (try exact(bad, 10, 2)) is .Err(.Protocol(_))
+    }
+    for bad in ["12a", "1.0", "+12", "-1-"] { assert (try exact(bad, 10, 0)) is .Err(.Protocol(_)) }
 }

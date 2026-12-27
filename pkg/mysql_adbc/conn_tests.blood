@@ -62,18 +62,20 @@ priv fn Peer.leave(move p: Peer) needs { std.sys.Net } {
 }
 
 /// A one-column BIGINT definition.
-priv fn column() -> std.bytes.Bytes {
+priv fn column() -> std.bytes.Bytes { column_of("n", 8, 0) }
+
+priv fn column_of(name: str, kind: u8, decimals: u8) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
-    for part in ["def", "", "", "", "n", ""] {
+    for part in ["def", "", "", "", name.clone(), ""] {
         b.push_byte(part.len().to_u8())
         b.push_str(part)
     }
     b.push_byte(12)
     b.push_u16_le(63)
     b.push_u32_le(20)
-    b.push_byte(8)
+    b.push_byte(kind)
     b.push_u16_le(0)
-    b.push_byte(0)
+    b.push_byte(decimals)
     b.push_u16_le(0)
     b
 }
@@ -951,14 +953,89 @@ test "a full Unix backlog and a late name lookup both end in a timeout" {
     }
 }
 
-test "every date from year 0 on survives the round trip" {
-    assert days_from_civil(0, 1, 1) == -719_528
-    assert days_from_civil(1, 1, 1) == -719_162
-    assert days_from_civil(9999, 12, 31) == 2_932_896
-    for days in -719_528i64..-718_700 {
-        let b = std.bytes.Bytes.new()
+test "a repeated statement follows its columns when they change, and keeps nothing of old rows" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try changing_columns(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { changing_columns_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn changing_columns_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let options = QueryOptions { tag: 1, timeout_ms: 5000 }
+    let _ = c.describe("SELECT n", options)?
+    assert only(mut c, options)?.column(0).null_count() == 1
+    let second = only(mut c, options)?
+    assert second.column(0).null_count() == 0 && as_i64(second, 0, 0) == .Some(5)
+    let renamed = only(mut c, options)?
+    assert renamed.schema().fields[0].name == "m" && as_i64(renamed, 0, 0) == .Some(6)
+    // The same bytes mean another Arrow type when the option differs.
+    let rounded = only(mut c, options)?
+    assert rounded.schema().fields[0].data_type is .Float64 && as_f64(rounded, 0, 0) == .Some(1.5)
+    let exact = only(mut c, QueryOptions { decimals: .Decimal128, ..options })?
+    assert exact.schema().fields[0].data_type is .Decimal128 { scale: 1, .. }
+    match exact.column(0) { .Primitive(a) => assert a.decimal128_at(0) == (15, 0), _ => assert false }
+    // Nothing of a result with rows is left where one without has been.
+    assert c.run("SET a")? == 0
+    let again = only(mut c, options)?
+    assert again.schema().fields[0].data_type is .Float64
+}
+
+/// The one batch of the next run of `SELECT n`.
+priv fn only(mut c: Conn, options: QueryOptions) -> arrow.RecordBatch needs { mysql_adbc.Host } fails { Error } {
+    let _ = c.query("SELECT n", [], options)?
+    let .Some(batch) = c.next_batch()? else { fail .Protocol("no batch") }
+    assert batch.num_rows() == 1 && c.schema() == batch.schema()
+    assert c.next_batch()? is .None
+    batch
+}
+
+/// Hears an execute, and answers with one column and one row.
+priv fn Peer.serve_one(mut p: Peer, definition: std.bytes.Bytes, row: [u8]) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let run: Vec<u8> = p.hear()?
+    p.say(1, [1u8])?
+    p.say(2, definition.view_of())?
+    p.say(3, row)?
+    p.say_end(4)?
+    run.len() > 0 && run[0] == COM_STMT_EXECUTE
+}
+
+priv fn changing_columns(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    let _ = p.hear()?
+    p.say_prepared()?
+    // Bit 2 of the map after the marker says that the first column is NULL.
+    let ran: bool = p.serve_one(column(), b"\x00\x04")? && p.serve_one(column(), b"\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00")?
+        && p.serve_one(column_of("m", 8, 0), b"\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")?
+        && p.serve_one(column_of("m", 0xf6, 1), b"\x00\x00\x031.5")? && p.serve_one(column_of("m", 0xf6, 1), b"\x00\x00\x031.5")?
+    if !p.hears_close_statement()? || !p.hears(COM_QUERY, "SET a")? { return false }
+    p.say_ok(1)?
+    let _ = p.hear()?
+    p.say_prepared()?
+    ran && p.serve_one(column_of("m", 0xf6, 1), b"\x00\x00\x031.5")? && p.hears_close_statement()?
+}
+
+test "dates from year 0 to 9999 survive the round trip" {
+    assert read_date(b"\x00\x00\x01\x01")? == (-719_528, 0)
+    assert read_date(b"\x01\x00\x01\x01")? == (-719_162, 0)
+    assert read_date(b"\x0f\x27\x0c\x1f")? == (2_932_896, 0)
+    let b = std.bytes.Bytes.new()
+    // Exercise every day in a full Gregorian leap-year cycle.
+    for days in -719_528i64..-573_431 {
+        b.clear()
         push_ymd(mut b, days)?
-        let d: [u8] = b.view_of()
-        assert days_from_civil(d[0].to_i64() | (d[1].to_i64() << 8), d[2].to_i64(), d[3].to_i64()) == days
+        assert read_date(b.view_of())? == (days, 0)
+    }
+    for bad in [b"\xe8\x07\x00\x01", b"\xe8\x07\x01\x00", b"\xe8\x07\x01\x20", b"\xe8\x07\x01\xff", b"\x10\x27\x01\x01", b"\x6c\x07\x02\x1d", b"\xe8\x07\x04\x1f"] {
+        assert read_date(bad)?.0 == NOT_A_DATE
     }
 }

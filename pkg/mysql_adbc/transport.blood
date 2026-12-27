@@ -182,7 +182,11 @@ priv fn Link.try_read(mut l: Link, mut into: std.bytes.Bytes, chunk: u64, doing:
     let socket: Socket = move l.socket
     match socket {
         .Plain(fd) => {
-            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, chunk)
+            // A split packet stays in the buffer. Count its prefix against this read's
+            // room, or a single leftover byte makes recv_upto double the allocation.
+            let spare: u64 = std.num.max<u64>(chunk, into.cap()) - into.len()
+            let request: u64 = if spare == 0 { chunk } else { std.num.min<u64>(spare, chunk) }
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, request)
             l.socket = .Plain(fd)
             step_of(got, doing)
         }

@@ -16,7 +16,9 @@ priv struct Column {
     priv decimals: u8
     /// The digits an `Exact` column can hold.
     priv precision: u8
-    /// Fixed-width values, or 32-bit offsets for text and binary.
+    /// Rows reserved for this batch, at most 2^28.
+    priv rows: u32
+    /// One fixed-width value per row so far, NULLs included, or the 32-bit offsets of text and binary.
     priv fixed: std.bytes.Bytes
     priv data: std.bytes.Bytes
     priv data_capacity: u64
@@ -90,15 +92,19 @@ pub fn schema_of(defs: [ColumnDef], decimals: Decimals) -> arrow.Schema fails { 
 priv fn Column.new(d: ColumnDef, decimals: Decimals) -> Column fails { Error } {
     let op: Op = op_of(d, decimals)?
     Column {
-        op, decimals: d.decimals, precision: precision_of(d), fixed: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(),
+        op, decimals: d.decimals, precision: precision_of(d), rows: 0, fixed: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(),
         data_capacity: 0, validity: std.bytes.Bytes.new(), nulls: 0,
     }
 }
 
-priv fn Column.start(mut c: Column, rows: u64) {
+priv fn Column.start(mut c: Column, rows: u64, batch: u64) {
     let variable: bool = c.op is .Text | .Blob
-    c.fixed = std.bytes.Bytes.zeroed(width(c.op) * (if variable { rows + 1 } else { rows }))
-    if variable && rows > 1 { c.data = std.bytes.Bytes.with_capacity(c.data_capacity) }
+    c.rows = rows.to_u32()
+    c.fixed = std.bytes.Bytes.with_capacity(width(c.op) * (if variable { rows + 1 } else { rows }))
+    if variable {
+        c.fixed.push_u32_le(0)
+        if rows > 1 { c.data = std.bytes.Bytes.with_capacity(c.data_capacity * rows / batch) }
+    }
     c.nulls = 0
 }
 
@@ -112,10 +118,26 @@ priv struct Rows {
     priv dates: InvalidDates
 }
 
-priv fn rows_new(defs: [ColumnDef], batch: u64, dates: InvalidDates, decimals: Decimals) -> Rows fails { Error } {
-    let columns: Vec<Column> = Vec.with_capacity(defs.len())
-    for i in 0..defs.len() { columns.push(Column.new(defs[i], decimals)?) }
-    Rows { schema: schema_of(defs, decimals)?, columns, batch, filled: 0, dates }
+/// Keep only vector storage between executions. Names, types, data buffers and
+/// size hints all belong to the result that supplied them.
+priv fn rows_reset(mut r: Rows, batch: u64, dates: InvalidDates) {
+    r.schema.fields.clear()
+    r.columns.clear()
+    r.filled = 0
+    r.batch = batch
+    r.dates = dates
+}
+
+priv fn rows_reserve(mut r: Rows, count: u64) {
+    r.schema.fields.reserve(count)
+    r.columns.reserve(count)
+}
+
+/// Decode and describe a column together, using this execution's definition.
+priv fn rows_add(mut r: Rows, move d: ColumnDef, decimals: Decimals) fails { Error } {
+    let c = Column.new(d, decimals)?
+    r.schema.fields.push(arrow.Field { name: move d.name, data_type: arrow_type(c.op, c.precision, c.decimals) })
+    r.columns.push(move c)
 }
 
 /// The result of a statement that returns no rows.
@@ -133,11 +155,10 @@ priv fn rows_pull(mut r: Rows, mut inbox: Inbox, expose: bool) -> Pull fails { E
         let b: [u8] = inbox_view(inbox, at)
         if b.len() == 0 { fail .Protocol("a row is empty") }
         if b[0] == 0 {
-            // Allocate only once there is a row. A point lookup often already has its
-            // end packet in hand, so one row of storage is enough even for a large batch.
+            // Empty results never need column buffers.
             if r.filled == 0 {
-                let rows: u64 = if inbox_next_is_end(inbox) { 1 } else { r.batch }
-                for i in 0..r.columns.len() { r.columns[i].start(rows) }
+                let rows: u64 = inbox_batch_rows(inbox, r.batch)
+                for i in 0..r.columns.len() { r.columns[i].start(rows, r.batch) }
             }
             decode_row(mut r.columns, r.filled, b, r.dates)?
             r.filled += 1
@@ -163,99 +184,142 @@ priv fn decode_row(mut columns: Vec<Column>, row: u64, b: [u8], dates: InvalidDa
     let n: u64 = columns.len()
     let at: u64 = 1 + (n + 9) / 8
     if b.len() < at { fail cut_short() }
-    for i in 0..n {
-        let bit: u64 = i + 2
-        if (b[1 + bit / 8] >> (bit % 8).to_u8()) & 1 != 0 {
-            columns[i].set_null(row)
+    // Most rows hold no NULL, so test their bitmap once instead of once per column.
+    let nulls: u8 = 0
+    for x in b[1..at] { nulls |= x }
+    let bit: u64 = 2
+    for c in mut columns {
+        if nulls != 0 && (b[1 + bit / 8] >> (bit % 8).to_u8()) & 1 != 0 {
+            c.set_null(row)
         } else {
-            at = columns[i].decode(row, b, at, dates)?
+            at += c.decode(row, b[at..], dates)?
         }
+        bit += 1
     }
     if at != b.len() { fail .Protocol("a row is longer than its columns") }
 }
 
 @inline(always)
-priv fn need(b: [u8], at: u64, n: u64) fails { Error } {
-    if b.len() - at < n { fail cut_short() }
+priv fn need(b: [u8], n: u64) fails { Error } {
+    if b.len() < n { fail cut_short() }
 }
 
+/// Appends a NULL as `row`.
 priv fn Column.set_null(mut c: Column, row: u64) {
-    if c.validity.len() == 0 {
-        let rows: u64 = if c.op is .Text | .Blob { c.fixed.len() / 4 - 1 } else if c.op is .AlwaysNull { 0 } else { c.fixed.len() / width(c.op) }
-        c.validity.resize((rows + 7) / 8, 0xff)
-    }
     c.nulls += 1
     if c.op is .AlwaysNull { return }
+    if c.validity.len() == 0 { c.validity.resize((c.rows.to_u64() + 7) / 8, 0xff) }
     c.validity.set(row / 8, c.validity.byte(row / 8) & ~(1u8 << (row % 8).to_u8()))
-    if c.op is .Text | .Blob { c.fixed.put_u32_le((row + 1) * 4, c.data.len().to_u32()) }
+    if c.op is .Text | .Blob { c.fixed.push_u32_le(c.data.len().to_u32()) } else { c.fixed.resize(c.fixed.len() + width(c.op), 0) }
 }
 
-/// Reads this column's value at `at` into `row`, and answers where the next value starts.
+/// Appends the value `b` starts with as `row`, and answers how many bytes it took.
 @inline
-priv fn Column.decode(mut c: Column, row: u64, b: [u8], at: u64, dates: InvalidDates) -> u64 fails { Error } {
+priv fn Column.decode(mut c: Column, row: u64, b: [u8], dates: InvalidDates) -> u64 fails { Error } {
     match c.op {
-        .I64 => { need(b, at, 8)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u64_le(b, at)); at + 8 }
-        .Double => { need(b, at, 8)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u64_le(b, at)); at + 8 }
-        .I32 => { need(b, at, 4)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u32_le(b, at).to_i32().to_i64().to_u64()); at + 4 }
+        .I64 | .Double => { need(b, 8)?; c.fixed.push_u64_le(std.bytes.load_u64_le(b, 0)); 8 }
+        .I32 => { need(b, 4)?; c.fixed.push_u64_le(std.bytes.load_u32_le(b, 0).to_i32().to_i64().to_u64()); 4 }
         .Float => {
-            need(b, at, 4)?
-            let v: f64 = float_as_printed(std.f32.from_bits(std.bytes.load_u32_le(b, at)), c.decimals)
-            c.fixed.put_u64_le(row * 8, v.to_bits())
-            at + 4
+            need(b, 4)?
+            let v: f64 = float_as_printed(std.f32.from_bits(std.bytes.load_u32_le(b, 0)), c.decimals)
+            c.fixed.push_u64_le(v.to_bits())
+            4
         }
         .Text | .Blob | .Decimal | .Exact => {
-            let r = Reader { at }
-            let v = read_lenenc_bytes(mut r, b)?
+            // Nearly every value has a one-byte length, which needs no general reader.
+            let r = Reader {}
+            let v = if b.len() > 0 && b[0] < 0xfb { read_counted(b, mut r)? } else { read_lenenc_bytes(mut r, b)? }
             if c.op is .Exact {
                 let (low, high) = decimal_units(v, c.precision.to_u64(), c.decimals.to_u64())?
-                c.fixed.put_u64_le(row * 16, low)
-                c.fixed.put_u64_le(row * 16 + 8, high)
+                c.fixed.push_u64_le(low)
+                c.fixed.push_u64_le(high)
             } else if c.op is .Decimal {
                 let .Ok(x) = (try std.num.parse_f64_bytes(v)) else { fail .Protocol("a DECIMAL is not a number") }
-                c.fixed.put_u64_le(row * 8, x.to_bits())
+                c.fixed.push_u64_le(x.to_bits())
             } else {
                 if c.data.len() + v.len() > 0x7fff_ffff { fail .Value("a batch holds over 2 GiB of text in one column; use smaller batches") }
                 c.data.push_bytes(v)
-                c.fixed.put_u32_le((row + 1) * 4, c.data.len().to_u32())
+                c.fixed.push_u32_le(c.data.len().to_u32())
             }
             r.at
         }
         .U64 => {
-            need(b, at, 8)?
-            let v: u64 = std.bytes.load_u64_le(b, at)
+            need(b, 8)?
+            let v: u64 = std.bytes.load_u64_le(b, 0)
             if v > 0x7fff_ffff_ffff_ffff { fail .Value("a BIGINT UNSIGNED does not fit in Int64") }
-            c.fixed.put_u64_le(row * 8, v)
-            at + 8
+            c.fixed.push_u64_le(v)
+            8
         }
-        .U32 => { need(b, at, 4)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u32_le(b, at).to_u64()); at + 4 }
-        .I16 => { need(b, at, 2)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u16_le(b, at).to_i16().to_i64().to_u64()); at + 2 }
-        .U16 => { need(b, at, 2)?; c.fixed.put_u64_le(row * 8, std.bytes.load_u16_le(b, at).to_u64()); at + 2 }
-        .I8 => { need(b, at, 1)?; c.fixed.put_u64_le(row * 8, b[at].to_i8().to_i64().to_u64()); at + 1 }
-        .U8 => { need(b, at, 1)?; c.fixed.put_u64_le(row * 8, b[at].to_u64()); at + 1 }
+        .U32 => { need(b, 4)?; c.fixed.push_u64_le(std.bytes.load_u32_le(b, 0).to_u64()); 4 }
+        .I16 => { need(b, 2)?; c.fixed.push_u64_le(std.bytes.load_u16_le(b, 0).to_i16().to_i64().to_u64()); 2 }
+        .U16 => { need(b, 2)?; c.fixed.push_u64_le(std.bytes.load_u16_le(b, 0).to_u64()); 2 }
+        .I8 => { need(b, 1)?; c.fixed.push_u64_le(b[0].to_i8().to_i64().to_u64()); 1 }
+        .U8 => { need(b, 1)?; c.fixed.push_u64_le(b[0].to_u64()); 1 }
         .Date | .DateTime => {
-            let (days, micros, next) = read_date(b, at)?
+            let r = Reader {}
+            let v = read_counted(b, mut r)?
+            let (days, micros) = read_date(v)?
             if days == NOT_A_DATE {
                 if dates is .Error { fail .Value("a date is not on the calendar, such as 0000-00-00") }
                 c.set_null(row)
             } else if c.op is .Date {
-                c.fixed.put_u32_le(row * 4, days.to_i32().to_u32())
+                c.fixed.push_u32_le(days.to_i32().to_u32())
             } else {
-                c.fixed.put_u64_le(row * 8, (days * DAY_US + micros).to_u64())
+                c.fixed.push_u64_le((days * DAY_US + micros).to_u64())
             }
-            next
+            r.at
         }
         .Time => {
-            let (micros, next) = read_time(b, at)?
-            c.fixed.put_u64_le(row * 8, micros.to_u64())
-            next
+            let r = Reader {}
+            let v = read_counted(b, mut r)?
+            c.fixed.push_u64_le(read_time(v)?.to_u64())
+            r.at
         }
         .AlwaysNull => fail .Protocol("a NULL column has a value")
     }
 }
 
+/// The bytes after a first byte that counts them. Leaves `r` past them.
+@inline(always)
+priv fn read_counted(b: [u8], mut r: Reader) -> [u8] from { b } fails { Error } {
+    need(b, 1)?
+    let to: u64 = 1 + b[0].to_u64()
+    need(b, to)?
+    r.at = to
+    b[1..to]
+}
+
+/// The digits of an unsigned `DECIMAL` that is written as MySQL writes one, with all `scale` places, and
+/// whose digits fit one word. `None` leaves anything else, bad text included, to `decimal_units`.
+@inline
+priv fn short_decimal(text: [u8], precision: u64, scale: u64) -> Option<u64> {
+    let tail: u64 = if scale == 0 { 0 } else { scale + 1 }
+    if text.len() <= tail { return .None }
+    let point: u64 = text.len() - tail
+    if point + scale > std.num.min<u64>(precision, 19) { return .None }
+    let (units, wrong): (u64, bool) = (0, false)
+    for x in text[0..point] {
+        let digit: u8 = x.wrapping_sub('0')
+        wrong = wrong || digit > 9
+        units = units.wrapping_mul(10).wrapping_add(digit.to_u64())
+    }
+    if tail > 0 {
+        wrong = wrong || text[point] != '.'
+        for x in text[point + 1..] {
+            let digit: u8 = x.wrapping_sub('0')
+            wrong = wrong || digit > 9
+            units = units.wrapping_mul(10).wrapping_add(digit.to_u64())
+        }
+    }
+    if wrong { .None } else { .Some(units) }
+}
+
 /// A `DECIMAL`'s text as a count of its smallest unit: 128 bits in two's complement, low half first.
 priv fn decimal_units(text: [u8], precision: u64, scale: u64) -> (u64, u64) fails { Error } {
     let from: u64 = if text.len() > 0 && text[0] == '-' { 1 } else { 0 }
+    if short_decimal(text[from..], precision, scale) is .Some(units) {
+        return if from == 0 { (units, 0) } else { (0u64.wrapping_sub(units), if units == 0 { 0 } else { std.u64.MAX }) }
+    }
     let point: u64 = std.bytes.find_byte(text, from, text.len(), '.')
     let places: u64 = if point < text.len() { text.len() - point - 1 } else { 0 }
     if point == from || (point < text.len() && places == 0) || places > scale { fail .Protocol("a DECIMAL does not match its column") }
@@ -285,28 +349,20 @@ priv fn decimal_units(text: [u8], precision: u64, scale: u64) -> (u64, u64) fail
 
 priv const NOT_A_DATE: i64 = std.i64.MIN
 
-/// A date's days since 1970, its microseconds into the day, and where the next value starts.
+/// A date's days since 1970 and its microseconds into the day.
 @inline
-priv fn read_date(b: [u8], at: u64) -> (i64, i64, u64) fails { Error } {
-    need(b, at, 1)?
-    let len: u64 = b[at].to_u64()
-    let from: u64 = at + 1
-    need(b, from, len)?
-    if len == 0 { return (NOT_A_DATE, 0, from) }
+priv fn read_date(v: [u8]) -> (i64, i64) fails { Error } {
+    let len: u64 = v.len()
+    if len == 0 { return (NOT_A_DATE, 0) }
     if len != 4 && len != 7 && len != 11 { fail .Protocol("a date has an unknown length") }
-    let year: i64 = std.bytes.load_u16_le(b, from).to_i64()
-    let month: i64 = b[from + 2].to_i64()
-    let day: i64 = b[from + 3].to_i64()
+    let year: i32 = std.bytes.load_u16_le(v, 0).to_i32()
+    let (month, day): (u8, u8) = (v[2], v[3])
     let micros: i64 = 0
-    if len >= 7 { micros = clock_micros(b, from + 4)? }
-    if len == 11 { micros += fraction(b, from + 7)? }
-    if month < 1 || month > 12 || day < 1 || day > days_in(year, month) || year > 9999 { return (NOT_A_DATE, 0, from + len) }
-    (days_from_civil(year, month, day), micros, from + len)
-}
-
-priv fn days_in(year: i64, month: i64) -> i64 {
-    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
-    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+    if len >= 7 { micros = clock_micros(v, 4)? }
+    if len == 11 { micros += fraction(v, 7)? }
+    if month < 1 || month > 12 || day < 1 || day > 31 || year > 9999 { return (NOT_A_DATE, 0) }
+    if day > 28 && day > std.time.days_in_month(year, month) { return (NOT_A_DATE, 0) }
+    (std.time.days_from_civil(std.time.Date { year, month, day }), micros)
 }
 
 @inline
@@ -325,17 +381,15 @@ priv fn fraction(b: [u8], at: u64) -> i64 fails { Error } {
 
 /// A `TIME` as microseconds since midnight. MySQL's `TIME` is a duration from -838 to 838 hours;
 /// Arrow's is a time of day, so anything else fails.
-priv fn read_time(b: [u8], at: u64) -> (i64, u64) fails { Error } {
-    need(b, at, 1)?
-    let len: u64 = b[at].to_u64()
-    let from: u64 = at + 1
-    need(b, from, len)?
-    if len == 0 { return (0, from) }
+@inline
+priv fn read_time(v: [u8]) -> i64 fails { Error } {
+    let len: u64 = v.len()
+    if len == 0 { return 0 }
     if len != 8 && len != 12 { fail .Protocol("a time has an unknown length") }
-    if b[from] != 0 || std.bytes.load_u32_le(b, from + 1) != 0 { fail .Value("a TIME is outside 00:00:00 to 23:59:59.999999") }
-    let micros: i64 = clock_micros(b, from + 5)?
-    if len == 12 { micros += fraction(b, from + 8)? }
-    (micros, from + len)
+    if v[0] != 0 || std.bytes.load_u32_le(v, 1) != 0 { fail .Value("a TIME is outside 00:00:00 to 23:59:59.999999") }
+    let micros: i64 = clock_micros(v, 5)?
+    if len == 12 { micros += fraction(v, 8)? }
+    micros
 }
 
 /// Takes the rows decoded so far as a batch and starts the next.
@@ -354,10 +408,9 @@ priv fn Column.finish(mut c: Column, rows: u64) -> arrow.Array fails { Error } {
     let validity: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.validity, std.bytes.Bytes.new())
     let nulls: u64 = c.nulls
     // Leave a little room over the last batch, so that text rarely regrows its buffer.
-    c.data_capacity = used + used / 8
+    c.data_capacity = used + used / 16
     if c.op is .AlwaysNull { return .Null(arrow.NullArray.new(rows)) }
     let variable: bool = c.op is .Text | .Blob
-    fixed.truncate(width(c.op) * (if variable { rows + 1 } else { rows }))
     validity.truncate((rows + 7) / 8)
     try {
         let valid: arrow.NullBuffer = if nulls == 0 { arrow.NullBuffer.none(rows) } else {

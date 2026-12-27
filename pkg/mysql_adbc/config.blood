@@ -117,17 +117,12 @@ pub fn parse_count(value: str, name: str) -> u64 fails { Error } {
 pub fn Config.from_uri(uri: str) -> Config fails { Error } {
     let scheme: str = "mysql://"
     if !uri.starts_with(scheme) { fail .Config("the URI must start with mysql://") }
-    let rest: str = uri[scheme.len()..]
-    let query: str = ""
-    let q: u64 = std.bytes.find_byte(rest, 0, rest.len(), '?')
-    if q < rest.len() {
-        query = rest[q + 1..].clone()
-        rest = rest[..q]
-    }
+    let q: u64 = std.bytes.find_byte(uri, scheme.len(), uri.len(), '?')
+    let rest: view str = uri[scheme.len()..q]
     let c = Config { user: "" }
     let at: u64 = last_index(rest, '@')
     if at < rest.len() {
-        let who: str = rest[..at]
+        let who: view str = rest[..at]
         let colon: u64 = std.bytes.find_byte(who, 0, who.len(), ':')
         c.user = decoded(who[..colon])?
         if colon < who.len() { c.password = decoded(who[colon + 1..])? }
@@ -149,7 +144,11 @@ pub fn Config.from_uri(uri: str) -> Config fails { Error } {
     }
     if rest.len() > 1 { c.database = decoded(rest[1..])? }
     if c.socket.len() == 0 { set_address(mut c, address)? }
-    for pair in query.split("&") {
+    let start: u64 = q + 1
+    while start < uri.len() {
+        let end: u64 = std.bytes.find_byte(uri, start, uri.len(), '&')
+        let pair: view str = uri[start..end]
+        start = end + 1
         if pair.len() == 0 { continue }
         let eq: u64 = std.bytes.find_byte(pair, 0, pair.len(), '=')
         if eq == pair.len() { fail .Config("a URI option has no value") }

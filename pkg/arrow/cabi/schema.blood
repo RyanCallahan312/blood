@@ -50,34 +50,38 @@ priv fn format_of(t: arrow.DataType) -> str {
     }
 }
 
-/// One schema struct. It owns one block: its children's pointers and structs, its dictionary's
+/// Allocate the final storage first so child structs can be written in place.
+/// One schema struct owns one block: its children's pointers and structs, its dictionary's
 /// struct, its metadata, then its strings. C can move a child out by copying its struct, and the
-/// child's own block still stands. `dictionary` holds one struct or none.
-priv fn schema_node(format: str, name: str, flags: i64, metadata: [u8], children: [ArrowSchema], dictionary: [ArrowSchema]) -> ArrowSchema needs { Heap, Symbols, std.Unsafe } {
-    let n: u64 = children.len()
+/// child's own block still stands.
+priv fn schema_node(format: str, name: str, flags: i64, metadata: [u8], n: u64, dictionary: bool) -> ArrowSchema needs { Heap, Symbols, std.Unsafe } {
     let dictionary_at: u64 = n * (8 + SCHEMA_BYTES)
-    let metadata_at: u64 = dictionary_at + dictionary.len() * SCHEMA_BYTES
-    let texts_at: u64 = metadata_at + metadata.len() + 1
+    let metadata_at: u64 = if dictionary { dictionary_at + SCHEMA_BYTES } else { dictionary_at }
+    let texts_at: u64 = if metadata.len() == 0 { metadata_at } else { metadata_at + metadata.len() + 1 }
     let block: u64 = alloc(texts_at + format.len() + name.len() + 2)
-    for i in 0..n {
-        put<u64>(block + i * 8, block + n * 8 + i * SCHEMA_BYTES)
-        put<ArrowSchema>(block + n * 8 + i * SCHEMA_BYTES, children[i])
-    }
-    if dictionary.len() > 0 { put<ArrowSchema>(block + dictionary_at, dictionary[0]) }
-    let _ = put_text(block + metadata_at, metadata)
+    if metadata.len() > 0 { let _ = put_text(block + metadata_at, metadata) }
     let named: u64 = put_text(block + texts_at, format)
     let _ = put_text(named, name)
     ArrowSchema {
         format: block + texts_at, name: named, metadata: if metadata.len() > 0 { block + metadata_at } else { 0 }, flags, n_children: n.to_i64(),
-        children: if n > 0 { block } else { 0 }, dictionary: if dictionary.len() > 0 { block + dictionary_at } else { 0 },
+        children: if n > 0 { block } else { 0 }, dictionary: if dictionary { block + dictionary_at } else { 0 },
         release: Symbols.schema_release().raw(), private_data: block,
     }
+}
+
+/// The pointer table and child structs are adjacent in the parent's block.
+priv fn put_field(parent: ArrowSchema, i: u64, child: ArrowSchema) needs { std.Unsafe } {
+    let at: u64 = parent.children + parent.n_children.to_u64() * 8 + i * SCHEMA_BYTES
+    put<u64>(parent.children + i * 8, at)
+    put<ArrowSchema>(at, child)
 }
 
 /// A schema struct from its format string, for types `arrow` doesn't have, such as unions. It takes
 /// over `children`.
 pub fn schema_struct(format: str, name: str, nullable: bool, children: [ArrowSchema]) -> ArrowSchema needs { Heap, Symbols, std.Unsafe } {
-    schema_node(format, name, if nullable { FLAG_NULLABLE } else { 0 }, [], children, [])
+    let node = schema_node(format, name, if nullable { FLAG_NULLABLE } else { 0 }, [], children.len(), false)
+    for i in 0..children.len() { put_field(node, i, children[i]) }
+    node
 }
 
 /// Metadata as the interface wants it: a count, then each key and value with its length.
@@ -95,48 +99,61 @@ priv fn metadata_bytes(entries: [arrow.MetadataEntry]) -> std.bytes.Bytes {
 }
 
 priv fn type_struct(t: arrow.DataType, name: str, nullable: bool, metadata: [arrow.MetadataEntry]) -> ArrowSchema needs { Heap, Symbols, std.Unsafe } {
-    let children: Vec<ArrowSchema> = []
-    let dictionary: Vec<ArrowSchema> = []
+    let n: u64 = match t {
+        .List { .. } | .LargeList { .. } | .FixedSizeList { .. } => 1
+        .Struct { fields } => fields.len()
+        _ => 0
+    }
     let flags: i64 = if nullable { FLAG_NULLABLE } else { 0 }
+    let node = schema_node(format_of(t), name, flags, metadata_bytes(metadata).view_of(), n, t is .Dictionary { .. })
     match t {
-        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => children.push(field_struct(item.view()))
-        .Struct { fields } => { for f in fields { children.push(field_struct(f)) } }
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => put_field(node, 0, field_struct(item.view()))
+        .Struct { fields } => fill_fields(node, fields)
         .Dictionary { value_type, ordered, .. } => {
-            dictionary.push(type_struct(value_type.view(), "", true, []))
-            if ordered { flags = flags | FLAG_ORDERED }
+            put<ArrowSchema>(node.dictionary, type_struct(value_type.view(), "", true, []))
+            if ordered { node.flags = node.flags | FLAG_ORDERED }
         }
         _ => {}
     }
-    schema_node(format_of(t), name, flags, metadata_bytes(metadata).view_of(), children, dictionary)
+    node
 }
 
 priv fn field_struct(f: arrow.Field) -> ArrowSchema needs { Heap, Symbols, std.Unsafe } { type_struct(f.data_type, f.name, f.nullable, f.metadata) }
 
+priv fn fill_fields(parent: ArrowSchema, fields: [arrow.Field]) needs { Heap, Symbols, std.Unsafe } {
+    for i in 0..fields.len() { put_field(parent, i, field_struct(fields[i])) }
+}
+
 /// Fills the `ArrowSchema` at `out` with `schema`, as the struct of its fields.
 pub fn export_schema(schema: arrow.Schema, out: u64) needs { Heap, Symbols, std.Unsafe } {
-    let children: Vec<ArrowSchema> = []
-    for f in schema.fields { children.push(field_struct(f)) }
-    put<ArrowSchema>(out, schema_node("+s", "", 0, metadata_bytes(schema.metadata).view_of(), children, []))
+    let node = schema_node("+s", "", 0, metadata_bytes(schema.metadata).view_of(), schema.fields.len(), false)
+    fill_fields(node, schema.fields)
+    put<ArrowSchema>(out, node)
 }
 
 @c_fn("arrow_c_schema_release")
 pub fn schema_release(p: u64) {
-    provide { Heap, std.Unsafe } {
-        if p == 0 { return }
-        let s: ArrowSchema = get<ArrowSchema>(p)
-        if s.release == 0 { return }
-        for i in 0..s.n_children.to_u64() { schema_release(get<u64>(s.children + i * 8)) }
-        schema_release(s.dictionary)
-        release_memory(s.private_data)
-        put<ArrowSchema>(p, ArrowSchema { release: 0, private_data: 0, ..s })
-    }
+    provide { Heap, std.Unsafe } { release_node(p) }
+}
+
+priv fn release_node(p: u64) needs { Heap, std.Unsafe } {
+    if p == 0 { return }
+    let s: ArrowSchema = get<ArrowSchema>(p)
+    if s.release == 0 { return }
+    for i in 0..s.n_children.to_u64() { release_node(get<u64>(s.children + i * 8)) }
+    if s.dictionary != 0 { release_node(s.dictionary) }
+    release_memory(s.private_data)
+    put<u64>(p + SCHEMA_RELEASE_AT, 0)
+    put<u64>(p + SCHEMA_RELEASE_AT + 8, 0)
 }
 
 /// Reads the schema C put at `at`. It stays C's: release it with `release_schema`.
 pub fn import_schema(at: u64) -> arrow.Schema needs { Memory, std.Unsafe } fails { Error } {
     let f: arrow.Field = import_field(at, 0)?
-    let .Struct { fields } = f.data_type else { fail .Arrow(.TypeMismatch) }
-    arrow.Schema.with_metadata(fields.clone(), f.metadata.clone())
+    match move f.data_type {
+        .Struct { fields } => arrow.Schema.with_metadata(move fields, move f.metadata)
+        _ => fail .Arrow(.TypeMismatch)
+    }
 }
 
 /// A live schema struct whose children can be reached.
@@ -151,12 +168,12 @@ priv fn schema_at(at: u64) -> ArrowSchema needs { std.Unsafe } fails { Error } {
 priv fn import_field(at: u64, depth: u64) -> arrow.Field needs { Memory, std.Unsafe } fails { Error } {
     if depth > arrow.MAX_NESTING_DEPTH { fail .Arrow(.DepthLimit) }
     let s: ArrowSchema = schema_at(at)?
-    let children: Vec<arrow.Field> = []
+    let children: Vec<arrow.Field> = Vec.with_capacity(s.n_children.to_u64())
     for i in 0..s.n_children.to_u64() { children.push(import_field(get<u64>(s.children + i * 8), depth + 1)?) }
-    let t: arrow.DataType = type_of(text_in(s.format) ?? "", children)?
+    let t: arrow.DataType = type_of(text_in(s.format) ?? "", move children)?
     if s.dictionary != 0 {
         let values: arrow.Field = import_field(s.dictionary, depth + 1)?
-        t = .Dictionary { key_type: key_type_of(t)?, value_type: Box.new(values.data_type.clone()), ordered: s.flags & FLAG_ORDERED != 0 }
+        t = .Dictionary { key_type: key_type_of(t)?, value_type: Box.new(move values.data_type), ordered: s.flags & FLAG_ORDERED != 0 }
     }
     arrow.Field { name: text_in(s.name) ?? "", data_type: t, nullable: s.flags & FLAG_NULLABLE != 0, metadata: import_metadata(s.metadata)? }
 }
@@ -212,13 +229,28 @@ priv fn unit_of(letter: str) -> arrow.TimeUnit fails { Error } {
 priv fn number(s: str) -> i64 fails { Error } { try { std.num.parse_i64(s)? } catch { _ => fail .Malformed } }
 
 /// The type a format string names. A view type becomes the plain type of the same values.
-priv fn type_of(f: str, children: Vec<arrow.Field>) -> arrow.DataType fails { Error } {
-    let plain: [(str, arrow.DataType); 20] = [
-        ("n", .Null), ("b", .Boolean), ("c", .Int8), ("C", .UInt8), ("s", .Int16), ("S", .UInt16), ("i", .Int32), ("I", .UInt32),
-        ("l", .Int64), ("L", .UInt64), ("f", .Float32), ("g", .Float64), ("u", .Utf8), ("vu", .Utf8), ("U", .LargeUtf8),
-        ("z", .Binary), ("vz", .Binary), ("Z", .LargeBinary), ("tdD", .Date32), ("tdm", .Date64),
-    ]
-    for p in plain { if f == p.0 { return p.1.clone() } }
+priv fn type_of(f: str, move children: Vec<arrow.Field>) -> arrow.DataType fails { Error } {
+    match f {
+        "n" => return .Null
+        "b" => return .Boolean
+        "c" => return .Int8
+        "C" => return .UInt8
+        "s" => return .Int16
+        "S" => return .UInt16
+        "i" => return .Int32
+        "I" => return .UInt32
+        "l" => return .Int64
+        "L" => return .UInt64
+        "f" => return .Float32
+        "g" => return .Float64
+        "u" | "vu" => return .Utf8
+        "U" => return .LargeUtf8
+        "z" | "vz" => return .Binary
+        "Z" => return .LargeBinary
+        "tdD" => return .Date32
+        "tdm" => return .Date64
+        _ => {}
+    }
     if f == "tts" || f == "ttm" { return .Time32 { unit: unit_of(f[2..])? } }
     if f == "ttu" || f == "ttn" { return .Time64 { unit: unit_of(f[2..])? } }
     if f.starts_with("tD") { return .Duration { unit: unit_of(f[2..])? } }
@@ -227,18 +259,18 @@ priv fn type_of(f: str, children: Vec<arrow.Field>) -> arrow.DataType fails { Er
     }
     if f.starts_with("w:") { return .FixedSizeBinary { byte_width: count(number(f[2..])?)?.to_i32() } }
     if f.starts_with("d:") {
-        let shape: str = f[2..].clone()
-        let parts: Vec<str> = shape.split(",")
-        if parts.len() < 2 { fail .Malformed }
-        if parts.len() > 2 { if parts[2] != "128" { fail .Arrow(.UnsupportedType) } }
-        let (precision, scale): (i64, i64) = (number(parts[0])?, number(parts[1])?)
+        let at: u64 = 2
+        let digits: str = std.text.next_field(f, ",", mut at) ?? fail .Malformed
+        let places: str = std.text.next_field(f, ",", mut at) ?? fail .Malformed
+        if at <= f.len() && (std.text.next_field(f, ",", mut at) ?? "") != "128" { fail .Arrow(.UnsupportedType) }
+        let (precision, scale): (i64, i64) = (number(digits)?, number(places)?)
         if precision < 1 || precision > 38 || scale < -128 || scale > 127 { fail .Malformed }
         return .Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
     }
-    if f == "+s" { return .Struct { fields: children.clone() } }
+    if f == "+s" { return .Struct { fields: move children } }
     if f == "+l" || f == "+L" || f.starts_with("+w:") {
         if children.len() != 1 { fail .Malformed }
-        let item: Box<arrow.Field> = Box.new(children[0].clone())
+        let item: Box<arrow.Field> = Box.new(children.pop() ?? fail .Malformed)
         if f == "+l" { return .List { item } }
         if f == "+L" { return .LargeList { item } }
         return .FixedSizeList { item, list_size: count(number(f[3..])?)?.to_i32() }

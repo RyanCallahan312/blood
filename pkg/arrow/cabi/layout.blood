@@ -68,7 +68,7 @@ pub enum Error {
     Malformed
     /// A stream's callback answered this `errno`.
     Stream(i32)
-    /// No more handles can be allocated.
+    /// A handle or C storage for a batch could not be allocated.
     Capacity
     /// An object of this package is closed, or was in use on another thread for two seconds.
     Closed

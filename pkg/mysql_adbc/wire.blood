@@ -121,7 +121,7 @@ priv fn text(b: [u8]) -> str from {} { std.text.from_utf8_lossy(b) }
 priv struct Greeting {
     priv version: str
     priv connection_id: u32
-    priv scramble: std.bytes.Bytes
+    priv scramble: [u8; 20]
     priv capabilities: u32
     priv plugin: str
 }
@@ -133,9 +133,9 @@ priv fn parse_greeting(b: [u8], expose: bool) -> Greeting fails { Error } {
     if r.u8(b)? != 10 { fail .Unsupported("this handshake version") }
     let version: str = std.text.from_utf8_lossy(read_until_nul(mut r, b)?)
     let connection_id: u32 = r.u32(b)?
-    let scramble = std.bytes.Bytes.with_capacity(20)
+    let scramble: [u8; 20] = [0u8; 20]
     r.need(b, 8)?
-    scramble.push_bytes(b[r.at..r.at + 8])
+    let _ = std.slice.copy_bytes(mut scramble[..8], b[r.at..r.at + 8])
     r.skip(b, 9)?
     let low: u32 = r.u16(b)?.to_u32()
     r.skip(b, 3)?
@@ -146,7 +146,7 @@ priv fn parse_greeting(b: [u8], expose: bool) -> Greeting fails { Error } {
     let part2: u64 = std.num.max<u64>(13, auth_len.saturating_sub(8))
     r.need(b, part2)?
     if part2 < 13 || auth_len < 21 { fail .Protocol("the scramble is too short") }
-    scramble.push_bytes(b[r.at..r.at + 12])
+    let _ = std.slice.copy_bytes(mut scramble[8..], b[r.at..r.at + 12])
     r.skip(b, part2)?
     let plugin: str = text(read_until_nul(mut r, b)?)
     Greeting { version, connection_id, scramble, capabilities, plugin }
@@ -234,12 +234,15 @@ priv fn push_client_head(mut out: std.bytes.Bytes, capabilities: u32) {
     out.resize(out.len() + 23, 0)
 }
 
-priv fn push_handshake_response(mut out: std.bytes.Bytes, capabilities: u32, c: Config, proof: [u8]) {
+priv fn push_handshake_response(mut out: std.bytes.Bytes, capabilities: u32, c: Config, scramble: [u8]) {
+    let proof_len: u64 = if c.password.len() == 0 { 0 } else { 32 }
+    let db: u64 = if capabilities & CAP_CONNECT_WITH_DB != 0 { c.database.len() + 1 } else { 0 }
+    out.reserve(32 + c.user.len() + 2 + proof_len + db + CACHING_SHA2.len() + 1 + (if capabilities & CAP_ZSTD != 0 { 1 } else { 0 }))
     push_client_head(mut out, capabilities)
     out.push_str(c.user)
     out.push_byte(0)
-    push_lenenc(mut out, proof.len())
-    out.push_bytes(proof)
+    push_lenenc(mut out, proof_len)
+    push_sha2_proof(mut out, c.password, scramble)
     if capabilities & CAP_CONNECT_WITH_DB != 0 {
         out.push_str(c.database)
         out.push_byte(0)

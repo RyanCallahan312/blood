@@ -7,6 +7,7 @@ Package {
         symbols: ["malloc", "free", "memcpy", "memmove", "arrow_c_*", "@indirect"]
     }
     caps: [.Clock]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "arrow", caps: [] }
     ]

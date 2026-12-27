@@ -7,7 +7,8 @@ pub struct Array {
     /// Index into `SchemaTree.nodes`.
     pub node: u64,
     pub len: u64 = 0,
-    /// Whether each entry is present, or empty when all are.
+    /// Whether each entry is present, or empty when all are. A struct's fields have an entry for each of
+    /// the struct's entries, which is absent where the struct is null.
     pub validity: Vec<bool> = [],
     /// Entry `i` of a list or map covers items `offsets[i]..offsets[i + 1]` of its children.
     pub offsets: Vec<u64> = [],
@@ -73,7 +74,7 @@ priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
         let rep: u64 = if c.max_rep > 0 { c.rep_levels[i].to_u64() } else { 0 }
         if rep <= n.entry_rep && def >= n.entry_def {
             let present: bool = def >= n.def_level
-            if n.nullable { out.validity.push(present) }
+            out.validity.push(present)
             any_null = any_null || !present
             if is_list { out.offsets.push(items) }
             out.len += 1

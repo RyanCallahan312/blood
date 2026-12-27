@@ -1,0 +1,93 @@
+/// Split-block bloom filters.
+namespace parquet
+
+priv const BLOOM_SALT: [u32; 8] = [
+    0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d, 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
+]
+
+/// A bloom filter over a column chunk's values. It can say that a value is absent, never that one is
+/// present.
+@derive(Eq, Show)
+pub struct BloomFilter {
+    /// Blocks of eight 32-bit words.
+    priv words: Vec<u32>,
+}
+
+/// Hash of a value's PLAIN bytes, without the length prefix of a byte array.
+pub fn BloomFilter.hash(value: [u8]) -> u64 {
+    std.hash.xxh64(value, 0)
+}
+
+/// Empty filter sized for `distinct` values and a false positive rate `fpp`.
+pub fn BloomFilter.with_capacity(distinct: u64, fpp: f64) -> BloomFilter {
+    let rate: f64 = std.num.clamp(fpp, 0.000001, 0.5)
+    // Each value sets eight bits, one in each word of its block.
+    let per_bit: f64 = std.f64.sqrt(std.f64.sqrt(std.f64.sqrt(rate)))
+    let bits: f64 = -8.0 * distinct.to_f64() / std.f64.ln(1.0 - per_bit)
+    let bytes: u64 = 32
+    while bytes < 134217728 && (bytes * 8).to_f64() < bits { bytes *= 2 }
+    BloomFilter { words: Vec.filled(bytes / 4, 0) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn bloom_block(words: u64, hash: u64) -> u64 {
+    (((hash >> 32) * (words / 8)) >> 32) * 8
+}
+
+@overflow(wrap)
+pub fn BloomFilter.insert(mut f: BloomFilter, hash: u64) {
+    let at: u64 = bloom_block(f.words.len(), hash)
+    let key: u32 = hash.to_u32()
+    for k in 0..8u64 { f.words[at + k] |= 1u32 << ((key * BLOOM_SALT[k]) >> 27) }
+}
+
+/// Whether a value with this hash may be present.
+@overflow(wrap)
+pub fn BloomFilter.may_contain(f: BloomFilter, hash: u64) -> bool {
+    let at: u64 = bloom_block(f.words.len(), hash)
+    let key: u32 = hash.to_u32()
+    for k in 0..8u64 {
+        if f.words[at + k] & (1u32 << ((key * BLOOM_SALT[k]) >> 27)) == 0 { return false }
+    }
+    true
+}
+
+/// Parse a filter with its header from the start of `data`.
+pub fn BloomFilter.parse(data: [u8], limits: Limits) -> BloomFilter fails { Error } {
+    let (size, at) = read_bloom_header(data)?
+    if size > limits.max_bloom_bytes { fail .SizeLimit }
+    if size > data.len() - at { fail .Truncated }
+    BloomFilter { words: [std.bytes.load_u32_le(data, at + i * 4) for i in 0..size / 4] }
+}
+
+/// Append the filter with its header.
+pub fn BloomFilter.write_into(f: BloomFilter, mut out: Vec<u8>) {
+    write_bloom_header(mut out, f.words.len() * 4)
+    for w in f.words { out.push_u32_le(w) }
+}
+
+/// Hash of value `i`.
+priv fn hash_value(v: Values, i: u64, mut scratch: Vec<u8>) -> u64 {
+    match v.phys_type {
+        .ByteArray | .FixedLenByteArray | .Int96 => BloomFilter.hash(v.bytes_at(i)),
+        _ => {
+            scratch.clear()
+            encode_plain(v, i, i + 1, mut scratch)
+            BloomFilter.hash(scratch)
+        },
+    }
+}
+
+/// Filter over every value of a column chunk.
+priv fn build_bloom(v: Values, fpp: f64) -> BloomFilter {
+    let scratch: Vec<u8> = []
+    let hashes: Vec<u64> = []
+    hashes.reserve(v.len())
+    for i in 0..v.len() { hashes.push(hash_value(v, i, mut scratch)) }
+    hashes.sort_u64()
+    hashes.dedup()
+    let f = BloomFilter.with_capacity(hashes.len(), fpp)
+    for h in hashes { f.insert(h) }
+    f
+}

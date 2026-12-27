@@ -1,0 +1,202 @@
+/// Encoders for values and levels, the reverse of the decoders beside this file.
+namespace parquet
+
+/// Packs integers least significant bit first.
+@derive(Copy)
+priv struct BitWriter {
+    priv word: u64 = 0,
+    priv used: u64 = 0,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_bits(mut w: BitWriter, value: u64, width: u64, mut out: Vec<u8>) {
+    w.word |= value << w.used
+    let total: u64 = w.used + width
+    if total < 64 {
+        w.used = total
+        return
+    }
+    out.push_u64_le(w.word)
+    w.word = if w.used == 0 { 0 } else { value >> (64 - w.used) }
+    w.used = total - 64
+}
+
+@overflow(wrap)
+priv fn flush_bits(mut w: BitWriter, mut out: Vec<u8>) {
+    while w.used > 0 {
+        out.push_byte(w.word.to_u8())
+        w.word >>= 8
+        w.used = if w.used > 8 { w.used - 8 } else { 0 }
+    }
+    w.word = 0
+}
+
+priv fn bits_needed(x: u64) -> u64 {
+    64 - x.leading_zeros()
+}
+
+/// Append values as an RLE/bit-packed hybrid stream, using a run for every 8 or more equal values.
+priv fn encode_rle(values: [u32], width: u64, mut out: Vec<u8>) {
+    let n: u64 = values.len()
+    let packed_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let first: u32 = values[i]
+        let end: u64 = i + 1
+        while end < n && values[end] == first { end += 1 }
+        if end - i >= 8 {
+            encode_packed_groups(values[packed_from..i], width, mut out)
+            thrift_write_uvarint(mut out, (end - i) << 1)
+            let bytes: u64 = (width + 7) / 8
+            for k in 0..bytes { out.push_byte((first >> (k * 8).to_u32()).to_u8()) }
+            i = end
+            packed_from = end
+        } else {
+            // Packed groups hold 8 values, so look for runs only between groups.
+            i = std.num.min(i + 8, n)
+        }
+    }
+    encode_packed_groups(values[packed_from..n], width, mut out)
+}
+
+priv fn encode_packed_groups(values: [u32], width: u64, mut out: Vec<u8>) {
+    if values.is_empty() { return }
+    let groups: u64 = (values.len() + 7) / 8
+    thrift_write_uvarint(mut out, (groups << 1) | 1)
+    let w = BitWriter {}
+    for v in values { put_bits(mut w, v.to_u64(), width, mut out) }
+    for _ in values.len()..groups * 8 { put_bits(mut w, 0, width, mut out) }
+    flush_bits(mut w, mut out)
+}
+
+/// Append values `from..to` as PLAIN.
+priv fn encode_plain(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    match v.phys_type {
+        .Boolean => {
+            let w = BitWriter {}
+            for i in from..to { put_bits(mut w, if v.bools[i] { 1u64 } else { 0u64 }, 1, mut out) }
+            flush_bits(mut w, mut out)
+        },
+        .Int32 => {
+            out.reserve_u8((to - from) * 4)
+            for i in from..to { out.push_u32_le(v.i32s[i].to_u32()) }
+        },
+        .Int64 => {
+            out.reserve_u8((to - from) * 8)
+            for i in from..to { out.push_u64_le(v.i64s[i].to_u64()) }
+        },
+        .Float => {
+            out.reserve_u8((to - from) * 4)
+            for i in from..to { out.push_u32_le(v.f32s[i].to_bits()) }
+        },
+        .Double => {
+            out.reserve_u8((to - from) * 8)
+            for i in from..to { out.push_u64_le(v.f64s[i].to_bits()) }
+        },
+        .ByteArray => {
+            for i in from..to {
+                let x: [u8] = v.bytes_at(i)
+                out.push_u32_le(x.len().to_u32())
+                out.push_bytes(x)
+            }
+        },
+        .FixedLenByteArray | .Int96 => out.push_bytes(v.bytes.view_of()[from * v.width..to * v.width]),
+    }
+}
+
+/// Append integers as DELTA_BINARY_PACKED, in blocks of 128 with four miniblocks.
+@overflow(wrap)
+priv fn encode_delta(ints: [i64], is_i32: bool, mut out: Vec<u8>) {
+    out.push_bytes([128u8, 1, 4])
+    thrift_write_uvarint(mut out, ints.len())
+    if ints.is_empty() {
+        out.push_byte(0)
+        return
+    }
+    thrift_write_uvarint(mut out, zigzag_from_i64(ints[0]))
+    let deltas: [u64; 128] = [0; 128]
+    let at: u64 = 1
+    while at < ints.len() {
+        let n: u64 = std.num.min(128, ints.len() - at)
+        let min_delta: i64 = std.i64.MAX
+        for k in 0..n {
+            let d: i64 = ints[at + k] - ints[at + k - 1]
+            // INT32 deltas wrap at 32 bits, so that they never need more than 32 to store.
+            if is_i32 { d = d.to_i32().to_i64() }
+            deltas[k] = d.to_u64()
+            if d < min_delta { min_delta = d }
+        }
+        thrift_write_uvarint(mut out, zigzag_from_i64(min_delta))
+        let widths: [u64; 4] = [0; 4]
+        for k in 0..n {
+            deltas[k] -= min_delta.to_u64()
+            if is_i32 { deltas[k] &= 0xffffffff }
+            widths[k / 32] |= deltas[k]
+        }
+        for k in n..128 { deltas[k] = 0 }
+        for m in 0..4u64 {
+            widths[m] = bits_needed(widths[m])
+            out.push_byte(widths[m].to_u8())
+        }
+        for m in 0..(n + 31) / 32 {
+            let w = BitWriter {}
+            for k in 0..32u64 { put_bits(mut w, deltas[m * 32 + k], widths[m], mut out) }
+            flush_bits(mut w, mut out)
+        }
+        at += n
+    }
+}
+
+priv fn encode_delta_ints(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    if v.phys_type == .Int64 {
+        encode_delta(v.i64s.view_of()[from..to], false, mut out)
+        return
+    }
+    let wide: Vec<i64> = [v.i32s[i].to_i64() for i in from..to]
+    encode_delta(wide, true, mut out)
+}
+
+priv fn encode_delta_length(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    let lengths: Vec<i64> = [v.bytes_at(i).len().to_i64() for i in from..to]
+    encode_delta(lengths, true, mut out)
+    if from < to { out.push_bytes(v.bytes.view_of()[v.offsets[from]..v.offsets[to]]) }
+}
+
+priv fn encode_delta_byte_array(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    let prefixes: Vec<i64> = []
+    let suffixes: Vec<i64> = []
+    for i in from..to {
+        let x: [u8] = v.bytes_at(i)
+        let shared: u64 = if i == from { 0 } else { std.bytes.common_prefix_len(v.bytes_at(i - 1), x) }
+        prefixes.push(shared.to_i64())
+        suffixes.push((x.len() - shared).to_i64())
+    }
+    encode_delta(prefixes, true, mut out)
+    encode_delta(suffixes, true, mut out)
+    for i in from..to {
+        let x: [u8] = v.bytes_at(i)
+        out.push_bytes(x[prefixes[i - from].to_u64()..x.len()])
+    }
+}
+
+/// Append values with byte 0 of each first, then byte 1 of each, and so on.
+priv fn encode_byte_stream_split(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    let plain: Vec<u8> = []
+    encode_plain(v, from, to, mut plain)
+    let n: u64 = to - from
+    if n == 0 { return }
+    let width: u64 = plain.len() / n
+    out.reserve_u8(plain.len())
+    for k in 0..width {
+        for i in 0..n { out.push_byte(plain[i * width + k]) }
+    }
+}
+
+priv fn encode_rle_bools(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    let bits: Vec<u32> = [if v.bools[i] { 1u32 } else { 0u32 } for i in from..to]
+    let at: u64 = out.len()
+    out.push_u32_le(0)
+    encode_rle(bits, 1, mut out)
+    out.put_u32_le(at, (out.len() - at - 4).to_u32())
+}

@@ -1,0 +1,308 @@
+/// Sort orders for column bounds, and the minimum and maximum of a run of values.
+namespace parquet
+
+/// How a column's values compare, given their PLAIN bytes without a length prefix.
+@derive(Copy, Eq, Show)
+pub enum SortOrder {
+    Boolean,
+    /// Little-endian two's complement of 4, 8 or 12 bytes.
+    Signed,
+    Unsigned,
+    /// IEEE 754 numbers of 2, 4 or 8 bytes, with -0 below +0 and NaN outside the numbers.
+    Float,
+    /// Big-endian two's complement of any length, as decimals use.
+    BigEndian,
+    /// Unsigned bytes, first difference first.
+    Bytes,
+    /// `INT96` timestamps: days, then nanoseconds.
+    Int96,
+    /// The format defines no order.
+    Undefined,
+}
+
+/// Order that a physical type and its annotation define.
+pub fn SortOrder.of(pt: PhysicalType, logical: Option<LogicalType>) -> SortOrder {
+    if logical is .Some(lt) {
+        match lt {
+            .Interval | .Null | .Geometry(_) | .Geography { .. } | .Unrecognized => return .Undefined,
+            .Variant(_) | .File | .List | .Map | .FiniteVector(_) => return .Undefined,
+            .Integer { signed, .. } => return if signed { .Signed } else { .Unsigned },
+            .Float16 => return .Float,
+            .Decimal { .. } => return if pt == .Int32 || pt == .Int64 { .Signed } else { .BigEndian },
+            .Timestamp { .. } => return .Signed,
+            _ => {},
+        }
+    }
+    match pt {
+        .Boolean => .Boolean,
+        .Int32 | .Int64 => .Signed,
+        .Int96 => .Int96,
+        .Float | .Double => .Float,
+        .ByteArray | .FixedLenByteArray => .Bytes,
+    }
+}
+
+/// Little-endian bits of a 2, 4 or 8 byte float.
+priv fn float_bits(b: [u8]) -> u64 {
+    if b.len() == 2 { return std.bytes.load_u16_le(b, 0).to_u64() }
+    if b.len() == 4 { return std.bytes.load_u32_le(b, 0).to_u64() }
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// Bits of positive infinity. Anything above it, ignoring the sign, is NaN.
+priv fn infinity_bits(width: u64) -> u64 {
+    if width == 2 { 0x7c00 } else if width == 4 { 0x7f800000 } else { 0x7ff0000000000000 }
+}
+
+@inline
+@overflow(wrap)
+priv fn is_nan_bits(bits: u64, width: u64) -> bool {
+    bits & ((1u64 << (width * 8 - 1)) - 1) > infinity_bits(width)
+}
+
+/// Integer that sorts as IEEE 754 totalOrder does.
+@inline
+@overflow(wrap)
+priv fn total_order_key(bits: u64, width: u64) -> i64 {
+    let sign: u64 = 1u64 << (width * 8 - 1)
+    if bits & sign != 0 { 0 - (bits & (sign - 1)).to_i64() - 1 } else { bits.to_i64() }
+}
+
+/// Compare two bounds. Both need a length that `fits` accepts.
+pub fn SortOrder.compare(order: SortOrder, a: [u8], b: [u8]) -> Ordering {
+    match order {
+        .Boolean | .Bytes | .Undefined => std.bytes.cmp(a, b),
+        .Signed => {
+            if a.len() == 4 { return std.bytes.load_i32_le(a, 0).cmp(std.bytes.load_i32_le(b, 0)) }
+            if a.len() == 8 { return std.bytes.load_i64_le(a, 0).cmp(std.bytes.load_i64_le(b, 0)) }
+            let high = std.bytes.load_i32_le(a, 8).cmp(std.bytes.load_i32_le(b, 8))
+            if high != .Equal { return high }
+            std.bytes.load_u64_le(a, 0).cmp(std.bytes.load_u64_le(b, 0))
+        },
+        .Unsigned => {
+            if a.len() == 4 { return std.bytes.load_u32_le(a, 0).cmp(std.bytes.load_u32_le(b, 0)) }
+            std.bytes.load_u64_le(a, 0).cmp(std.bytes.load_u64_le(b, 0))
+        },
+        .Float => total_order_key(float_bits(a), a.len()).cmp(total_order_key(float_bits(b), b.len())),
+        .BigEndian => compare_big_endian(a, b),
+        .Int96 => {
+            let days = std.bytes.load_i32_le(a, 8).cmp(std.bytes.load_i32_le(b, 8))
+            if days != .Equal { return days }
+            std.bytes.load_i64_le(a, 0).cmp(std.bytes.load_i64_le(b, 0))
+        },
+    }
+}
+
+/// Compare signed big-endian integers of any lengths. An empty one is zero.
+priv fn compare_big_endian(a: [u8], b: [u8]) -> Ordering {
+    let a_fill: u8 = if a.len() > 0 && a[0] >= 0x80 { 0xff } else { 0 }
+    let b_fill: u8 = if b.len() > 0 && b[0] >= 0x80 { 0xff } else { 0 }
+    if a_fill != b_fill { return if a_fill == 0xff { .Less } else { .Greater } }
+    let n: u64 = std.num.max(a.len(), b.len())
+    for i in 0..n {
+        let x: u8 = if i + a.len() < n { a_fill } else { a[i + a.len() - n] }
+        let y: u8 = if i + b.len() < n { b_fill } else { b[i + b.len() - n] }
+        if x != y { return x.cmp(y) }
+    }
+    .Equal
+}
+
+/// Whether a stored bound has a length this order can compare for the column's type.
+pub fn SortOrder.fits(order: SortOrder, bound: [u8], pt: PhysicalType, width: u64) -> bool {
+    if order == .Undefined { return false }
+    match pt {
+        .Boolean => bound.len() == 1,
+        .Int32 | .Float => bound.len() == 4,
+        .Int64 | .Double => bound.len() == 8,
+        .Int96 => bound.len() == 12,
+        .ByteArray => true,
+        // A shortened bound is fine for bytes, but not for a number.
+        .FixedLenByteArray => bound.len() == width || order == .Bytes,
+    }
+}
+
+/// Smallest and largest of a run of values.
+@derive(Eq, Show)
+pub struct Bounds {
+    /// PLAIN bytes without a length prefix. `.None` when there are no values to compare.
+    pub min: Option<Vec<u8>> = .None,
+    pub max: Option<Vec<u8>> = .None,
+    pub nan_count: u64 = 0,
+}
+
+/// Bounds of values `from..to`. With `total_order`, an all-NaN run has NaN bounds. Without it, such
+/// a run has none, and a zero bound is widened to cover both zeros.
+pub fn Values.bounds(v: Values, from: u64, to: u64, order: SortOrder, total_order: bool) -> Bounds {
+    let out = Bounds {}
+    if from >= to || order == .Undefined { return out }
+    match v.phys_type {
+        .Boolean => {
+            let any_true: bool = false
+            let any_false: bool = false
+            for i in from..to {
+                if v.bools[i] { any_true = true } else { any_false = true }
+            }
+            out.min = .Some([if any_false { 0u8 } else { 1u8 }])
+            out.max = .Some([if any_true { 1u8 } else { 0u8 }])
+        },
+        .Int32 => {
+            let flip: i32 = if order == .Unsigned { std.i32.MIN } else { 0 }
+            let low: i32 = v.i32s[from] ^ flip
+            let high: i32 = low
+            for i in from..to {
+                let x: i32 = v.i32s[i] ^ flip
+                if x < low { low = x }
+                if x > high { high = x }
+            }
+            let min: Vec<u8> = []
+            let max: Vec<u8> = []
+            min.push_u32_le((low ^ flip).to_u32())
+            max.push_u32_le((high ^ flip).to_u32())
+            out.min = .Some(move min)
+            out.max = .Some(move max)
+        },
+        .Int64 => {
+            let flip: i64 = if order == .Unsigned { std.i64.MIN } else { 0 }
+            let low: i64 = v.i64s[from] ^ flip
+            let high: i64 = low
+            for i in from..to {
+                let x: i64 = v.i64s[i] ^ flip
+                if x < low { low = x }
+                if x > high { high = x }
+            }
+            let min: Vec<u8> = []
+            let max: Vec<u8> = []
+            min.push_u64_le((low ^ flip).to_u64())
+            max.push_u64_le((high ^ flip).to_u64())
+            out.min = .Some(move min)
+            out.max = .Some(move max)
+        },
+        .Float => float_bounds(from, to, 4, total_order, mut out) { i => v.f32s[i].to_bits().to_u64() },
+        .Double => float_bounds(from, to, 8, total_order, mut out) { i => v.f64s[i].to_bits() },
+        .ByteArray | .FixedLenByteArray | .Int96 => {
+            if order == .Float {
+                float_bounds(from, to, 2, total_order, mut out) { i => std.bytes.load_u16_le(v.bytes_at(i), 0).to_u64() }
+                return out
+            }
+            let low: u64 = from
+            let high: u64 = from
+            for i in from..to {
+                let x: [u8] = v.bytes_at(i)
+                if order.compare(x, v.bytes_at(low)) == .Less { low = i }
+                if order.compare(x, v.bytes_at(high)) == .Greater { high = i }
+            }
+            let min: Vec<u8> = []
+            let max: Vec<u8> = []
+            min.push_bytes(v.bytes_at(low))
+            max.push_bytes(v.bytes_at(high))
+            out.min = .Some(move min)
+            out.max = .Some(move max)
+        },
+    }
+    out
+}
+
+@inline(always)
+priv fn float_bounds(from: u64, to: u64, width: u64, total_order: bool, mut out: Bounds, bits_at: u64 -> u64) {
+    // One range for numbers and one for NaNs, as sort keys.
+    let low: i64 = std.i64.MAX
+    let high: i64 = std.i64.MIN
+    let nan_low: i64 = std.i64.MAX
+    let nan_high: i64 = std.i64.MIN
+    let nans: u64 = 0
+    for i in from..to {
+        let bits: u64 = bits_at(i)
+        let key: i64 = total_order_key(bits, width)
+        if is_nan_bits(bits, width) {
+            nans += 1
+            if key < nan_low { nan_low = key }
+            if key > nan_high { nan_high = key }
+        } else {
+            if key < low { low = key }
+            if key > high { high = key }
+        }
+    }
+    out.nan_count = nans
+    if nans == to - from {
+        if !total_order { return }
+        low = nan_low
+        high = nan_high
+    } else if !total_order {
+        // -0 has key -1 and +0 has key 0.
+        if low == 0 { low = -1 }
+        if high == -1 { high = 0 }
+    }
+    out.min = .Some(key_bytes(low, width))
+    out.max = .Some(key_bytes(high, width))
+}
+
+/// Bytes of the float whose `total_order_key` is `key`.
+@overflow(wrap)
+priv fn key_bytes(key: i64, width: u64) -> Vec<u8> {
+    let sign: u64 = 1u64 << (width * 8 - 1)
+    let bits: u64 = if key < 0 { (0 - (key + 1)).to_u64() | sign } else { key.to_u64() }
+    let out: Vec<u8> = []
+    for k in 0..width { out.push_byte((bits >> (k * 8)).to_u8()) }
+    out
+}
+
+/// Widen `into` to cover `more`.
+priv fn merge_bounds(mut into: Bounds, more: Bounds, order: SortOrder, width: u64) {
+    into.nan_count += more.nan_count
+    let .Some(min) = more.min else { return }
+    let .Some(max) = more.max else { return }
+    let replace_min: bool = true
+    let replace_max: bool = true
+    if into.min is .Some(old) {
+        let old_nan: bool = order == .Float && is_nan_bits(float_bits(old), width)
+        let new_nan: bool = order == .Float && is_nan_bits(float_bits(min), width)
+        // Numbers win over NaN bounds, which only an all-NaN run has.
+        if old_nan == new_nan {
+            replace_min = order.compare(min, old) == .Less
+            if into.max is .Some(old_max) { replace_max = order.compare(max, old_max) == .Greater }
+        } else {
+            replace_min = old_nan
+            replace_max = old_nan
+        }
+    }
+    if replace_min { into.min = .Some(min.clone()) }
+    if replace_max { into.max = .Some(max.clone()) }
+}
+
+/// Shorten a lower bound of byte strings to at most `limit` bytes. `text` keeps it valid UTF-8.
+priv fn shorten_min(bound: [u8], limit: u64, text: bool) -> Option<Vec<u8>> {
+    if bound.len() <= limit { return .None }
+    let n: u64 = if text { std.bytes.utf8_safe_prefix_len(bound, limit) } else { limit }
+    let out: Vec<u8> = []
+    out.push_bytes(bound[0..n])
+    .Some(move out)
+}
+
+/// Shorten an upper bound, raising its last byte or character so that it stays above the original.
+priv fn shorten_max(bound: [u8], limit: u64, text: bool) -> Option<Vec<u8>> {
+    let cut = shorten_min(bound, limit, text)?
+    if !text {
+        while cut.len() > 0 {
+            let last: u64 = cut.len() - 1
+            if cut[last] < 0xff {
+                cut[last] += 1
+                return .Some(move cut)
+            }
+            cut.truncate(last)
+        }
+        return .None
+    }
+    while cut.len() > 0 {
+        let start: u64 = cut.len() - 1
+        while start > 0 && cut[start] & 0xc0 == 0x80 { start -= 1 }
+        let decoded = std.bytes.decode_utf8_at(cut, start) catch { std.Malformed { .. } => return .None }
+        let code: u32 = decoded.c
+        let next: u32 = if code == 0xd7ff { 0xe000 } else { code + 1 }
+        cut.truncate(start)
+        if next <= 0x10ffff {
+            let _ = cut.push_scalar(next)
+            return .Some(move cut)
+        }
+    }
+    .None
+}

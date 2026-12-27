@@ -135,6 +135,28 @@ test "a child moved out keeps the batch alive on its own" {
     } }
 }
 
+test "a moved sibling still returns its loan through a new parent" {
+    provide { std.Unsafe } { provide { Everything } {
+        let schema = arrow.Schema.new([nested_field("n", .Int64), nested_field("s", .Utf8)])
+        let batch = arrow.RecordBatch.new(move schema, [arrow.Array.from_i64s([7]), arrow.Array.from_strs([""])?])?
+        let at: u64 = alloc(ARRAY_BYTES)
+        let lender = Lender.new()?
+        lender.lend(move batch, at)?
+        let second: u64 = get<u64>(get<ArrowArray>(at).children + 8)
+        let child: ArrowArray = get<ArrowArray>(second)
+        put<ArrowArray>(second, ArrowArray { release: 0, ..child })
+        release_array(at)
+        lender.close()?
+        // The first sibling is gone, but the empty string still needs a valid buffer.
+        let data: u64 = get<u64>(child.buffers + 16)
+        assert data != 0 && get<u8>(data) == 0
+        put<ArrowArray>(at, owned_array(1, true, [], [child]))
+        release_array(at)
+        assert std.hot.try_box_claim<Loans>(lender.handle) is .Invalid
+        release_memory(at)
+    } }
+}
+
 test "a stream gives its batches in order, then ends" {
     provide { std.Unsafe } { provide { Everything } {
         let schema = arrow.Schema.new([nested_field("n", .Int64)])

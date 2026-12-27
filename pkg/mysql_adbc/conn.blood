@@ -108,7 +108,7 @@ priv fn greet(mut link: Link, mut inbox: Inbox, c: Config, deadline: u64) -> Gre
             if !inbox_is_drained(inbox) { fail .Protocol("the server spoke before it was asked") }
             return parse_greeting(inbox_view(inbox, at), c.expose_server_messages)?
         }
-        link_read(mut link, mut inbox.bytes, deadline, "connecting")?
+        link_read(mut link, mut inbox.bytes, CONTROL_READ, deadline, "connecting")?
     }
 }
 
@@ -203,11 +203,13 @@ priv fn fill(mut c: Conn, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys
     let _ = time_left(c.deadline, doing)?
     inbox_compact(mut c.inbox)
     if !c.squeezing {
-        link_read(mut c.link, mut c.inbox.bytes, c.deadline, doing)?
+        // A greeting, acknowledgement or short result need not reserve a scan buffer.
+        let chunk: u64 = if c.state is .Streaming { READ_CHUNK } else { CONTROL_READ }
+        link_read(mut c.link, mut c.inbox.bytes, chunk, c.deadline, doing)?
         return
     }
     while !squeeze_open(mut c.squeeze, mut c.inbox.bytes)? {
-        link_read(mut c.link, mut c.squeeze.raw, c.deadline, doing)?
+        link_read(mut c.link, mut c.squeeze.raw, READ_CHUNK, c.deadline, doing)?
     }
 }
 

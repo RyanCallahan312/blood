@@ -8,6 +8,8 @@ pub bundle mysql_adbc.Host = {
     std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemFs,
 }
 
+// recv_upto reserves the whole request before reading, even on WouldBlock.
+priv const CONTROL_READ: u64 = 4096
 priv const READ_CHUNK: u64 = 262_144
 priv const TLS_WRITE_CHUNK: u64 = 16_384
 priv const NEVER: u64 = std.u64.MAX
@@ -176,11 +178,11 @@ priv fn tls_error(e: tls.Error, doing: str) -> Error {
     }
 }
 
-priv fn Link.try_read(mut l: Link, mut into: std.bytes.Bytes, doing: str) -> Step needs { std.sys.Net } {
+priv fn Link.try_read(mut l: Link, mut into: std.bytes.Bytes, chunk: u64, doing: str) -> Step needs { std.sys.Net } {
     let socket: Socket = move l.socket
     match socket {
         .Plain(fd) => {
-            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, READ_CHUNK)
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut into, chunk)
             l.socket = .Plain(fd)
             step_of(got, doing)
         }
@@ -193,9 +195,9 @@ priv fn Link.try_read(mut l: Link, mut into: std.bytes.Bytes, doing: str) -> Ste
 }
 
 /// Appends what the server has sent to `into`. Fails when the server has closed the connection.
-priv fn link_read(mut l: Link, mut into: std.bytes.Bytes, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn link_read(mut l: Link, mut into: std.bytes.Bytes, chunk: u64, deadline: u64, doing: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     while true {
-        match l.try_read(mut into, doing) {
+        match l.try_read(mut into, chunk, doing) {
             .Moved(n) => { if n > 0 { return } }
             .Ended => fail .Io("the server closed the connection while $doing")
             .Failed(e) => fail e

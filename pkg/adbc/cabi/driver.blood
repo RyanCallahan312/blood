@@ -544,7 +544,7 @@ priv fn fill_1_1(driver: u64) needs { Table, std.Unsafe } {
 pub fn driver_init(version: i32, driver: u64, error: u64) -> u8 {
     if driver == 0 { return adbc.Status.InvalidArgument.code() }
     if version != 1_000_000 && version != 1_001_000 { return provide { Inner } { refuse(error) } }
-    provide { Table, Loader, arrow.cabi.Heap, std.Unsafe } {
+    provide { Table, Loader, std.Unsafe } {
         if !stay_loaded() { return adbc.Status.Internal.code() }
         fill_1_0(driver)
         if version == 1_001_000 { fill_1_1(driver) }

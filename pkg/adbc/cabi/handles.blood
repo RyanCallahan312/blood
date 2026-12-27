@@ -80,20 +80,16 @@ priv fn session_lose(handle: u64, life: Lifeline) -> bool needs { mysql_adbc.Hos
 }
 
 priv shareable extern service Loader {
-    fn find(address: u64, info: u64) -> i32 = "dladdr";
+    fn find(address: u64, @ptr mut info: [u64]) -> i32 = "dladdr";
     fn open(path: u64, flags: i32) -> u64 = "dlopen";
 }
 
 /// Keeps this library loaded until the process ends. Blood leaves a function here for every thread that
 /// has used it to call as it exits, so unloading the library first would crash that thread.
-priv fn stay_loaded() -> bool needs { Loader, Table, arrow.cabi.Heap, std.Unsafe } {
+priv fn stay_loaded() -> bool needs { Loader, Table } {
     // `Dl_info` is four pointers, the first of them the library's path.
-    let info: u64 = arrow.cabi.alloc(32)
-    if info == 0 { return false }
-    let loaded: bool = if Loader.find(Table.driver_release().raw(), info) != 0 {
-        // RTLD_LAZY, RTLD_NOLOAD and RTLD_NODELETE.
-        Loader.open(arrow.cabi.get<u64>(info), if std.os.linux() { 0x1005 } else { 0x91 }) != 0
-    } else { false }
-    arrow.cabi.release_memory(info)
-    loaded
+    let info: [u64; 4] = [0; 4]
+    if Loader.find(Table.driver_release().raw(), mut info) == 0 { return false }
+    // RTLD_LAZY, RTLD_NOLOAD and RTLD_NODELETE.
+    Loader.open(info[0], if std.os.linux() { 0x1005 } else { 0x91 }) != 0
 }

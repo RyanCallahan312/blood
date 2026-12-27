@@ -139,6 +139,23 @@ against 1.141 s**. The initial reversal illustrates the variability of parallel 
 
 [Builds, commands and raw observations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/65384d1242258ede7b5fb957c2323e4a8ff97de8/bench/README.md#other-measurements).
 
+### Connection and Arrow allocation
+
+`blood profile mysql_adbc.example.main --alloc` on a single plain TCP `SELECT 1` traced a
+256 KiB allocation to the receive buffer. The socket reserves the whole request even if the
+read would block. Read the greeting and control replies in 4 KiB chunks, then request 256 KiB
+when a result needs more data while streaming. These are read sizes, not packet limits. TLS
+still reads through its stream and compressed frames keep the larger read size. The same
+profile fell from 262.9 KiB to 10.9 KiB allocated. The four pointers returned by `dladdr`
+now live on the stack.
+
+A 13-column batch exported to C used to repeat the same lender handle, slot and zero buffer
+in 14 blocks. Keep one header in the first block and save all block addresses with the batch
+until the last release. This saves 424 bytes per such batch, including unused end padding.
+A consumer that moves out one column now keeps its siblings' small C descriptors alive too;
+the Arrow buffers already stayed alive together. An independently owned parent must call
+each child's release callback: a moved child can still belong to a loan.
+
 ### Reusing a prepared statement
 
 A typical ADBC client prepares a statement for its schema before binding it. The driver used to

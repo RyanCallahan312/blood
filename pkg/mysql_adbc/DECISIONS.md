@@ -106,14 +106,21 @@ general client that returns rows of values and serves `sql.Db`.
 - **Size short results from the inbox.** Once the first row arrives, walk only the
   packet headers already buffered, stopping at a batch, a split packet or an end
   marker. An end marker can reduce the reservation but cannot finish the result.
-  In a 16-row profile the 13 fixed buffers fell from 976.7 to 1.7 KiB. For plain
-  sockets, count the retained packet prefix against the next read's space; otherwise
-  a single leftover byte could double the 256 KiB receive buffer.
+  In a 16-row profile, total allocation fell from 997.9 to 19.5 KiB. The 13 fixed
+  buffers alone fell from 976.7 to 1.7 KiB. On plain sockets, count the retained
+  packet prefix against the next read's space; otherwise a single leftover byte
+  could double the 256 KiB receive buffer.
 - **Reuse space, not answers.** Write commands into the connection's send buffer,
   filling the packet header last. Commands at least 16,777,215 bytes still go through
   the multi-packet writer. Clear and refill the field and decoder vectors on every
   execution. Even identical SQL can return different columns or use different decimal
   options. No previous value, type, NULL map or size estimate crosses that boundary.
+- **Move streamed parameters.** Append each batch's converted parameter rows by
+  moving the vector contents instead of cloning every row and its variable-width
+  values. With two 5,000-row Arrow batches of integers and non-inline text, a
+  standalone bind went from 40,028 requests and 4,208,290 bytes to 20,016 requests
+  and 2,301,858 bytes. That probe covers binding only. Execution still snapshots
+  the statement so cancellation and later binds don't wait for a network round trip.
 - **Pay for compression only when used.** Keep the selected codec's scratch outside
   the session and allocate it on the first compressed frame. The in-tree connection
   shrank from 8,248 to 2,168 bytes on arm64. Compressed control reads also start at
@@ -124,17 +131,120 @@ general client that returns rows of values and serves `sql.Db`.
   the batch, including when a consumer moves children to other threads. A single
   slot vector holds each loan, its reference count and the free list. Schema fields
   are written into their parent's final storage; their own allocations still outlive
-  a moved field's parent. Import moves the parsed fields into the schema and reads
-  short C strings without a temporary heap buffer.
+  a moved field's parent. A failed loan fails the stream, including the next read.
+  Import moves parsed fields into the schema and reads short C strings without
+  a temporary heap buffer.
+
+Compared with keeping separate vectors for batches, reference counts and free
+slots, the single vector saves two heap requests on the first loan and needs no
+allocation when returning a batch. The tradeoff is space for a free-list link in
+each slot. Growing to 1,024 simultaneous loans took 245,832 versus 229,192 bytes
+of cumulative Blood allocations in a synthetic test. Slots are reusable until
+the lender closes. We kept a lender per stream so one large result doesn't set
+the high-water mark for the whole connection.
 
 On the same 13-column, two-million-row projection, the in-tree `blood profile` run
-went from 3.998 to 2.982 billion instructions (median of three after one warm-up).
-This measured the protocol client consuming Arrow batches, before C export. Separately,
-100,000 synthetic 13-field schema exports and releases fell from 300,000 temporary
-Blood allocations to zero; imports fell from 33 to one per schema. The C blocks
-are counted separately in the driver probes.
+went from 3.998 to 2.796 billion instructions (median of three after one warm-up).
+This measures the protocol client consuming Arrow batches, before C export. Inlining
+the column decoder at its single call site accounted for the last 186 million instructions
+saved. In a separate replay it reduced instructions by 6% both with and without NULLs.
+Splitting the all-present and nullable loops instead cost extra instructions.
 
-### Timings and allocation counts after the dev sync
+Separately, 100,000 synthetic 13-field schema exports and releases went from
+300,000 temporary Blood allocations to zero; imports fell from 33 to one per
+schema. The driver probes count the C blocks separately.
+
+### Layout changes against the previous builds and Go
+
+We ran the [in-tree driver](https://github.com/RyanCallahan312/blood/tree/e18665e2bb8c0ea2a3c50a61db9589967b4f947f),
+the [standalone driver](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/48f390776b333fcfb869ff075d993162dd4ce4a4),
+their previous builds from the comparison below, and
+[Go v0.9.0](https://github.com/adbc-drivers/mysql/tree/daa1ac20d1708b24d892051a032671e3d379fb39/go)
+on the same 18-core arm64 Mac. Before both measurements, all five matched on every Arrow
+column's type, values and nulls for two million ordered synthetic rows × 13 columns,
+including decimal128. Declared nullability and metadata can differ. MySQL 8.4.10, plain TCP,
+10,000-row batches, ADBC driver manager 1.13.0 and PyArrow 27.0.0.
+
+**Allocation requests.** Previous → new medians of four separate probe rounds, rounded to
+whole numbers. Both Blood builds had the same request counts. Bytes are cumulative, not
+peak memory. Totals include direct C requests plus runtime counters on the synchronous
+caller threads for Blood and across the Go runtime for Go. The runtimes account for reuse
+and small objects differently. These counts exclude Python, the driver manager and PyArrow.
+
+| Workload | Blood requests | Go requests | In-tree bytes | Standalone bytes | Go bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open | 35 → 22 | 154 | 16,814 → 9,547 | 16,782 → 9,515 | 21,336 |
+| 200 lookups | 17,620 → 9,220 | 147,354 | 5,474,240 → 2,722,640 | 5,167,040 → 2,517,840 | 11,827,928 |
+| stream ×1 | 9,502 → 3,878 | 67,783,755 | 285,631,486 → 279,969,572 | 285,527,518 → 279,865,604 | 2,408,724,900 |
+| stream ×8 | 10,223 → 4,431 | 67,788,888 | 295,853,730 → 288,435,914 | 295,738,786 → 288,320,970 | 2,409,225,532 |
+| stream ×32 | 13,824 → 6,783 | 67,813,420 | 365,325,748 → 350,976,496 | 365,160,884 → 350,811,632 | 2,413,732,900 |
+| table ×1 | 9,514 → 3,884 | 67,783,932 | 285,692,958 → 280,030,548 | 285,588,990 → 279,926,580 | 2,408,758,048 |
+| table ×8 | 10,271 → 4,455 | 67,789,132 | 295,915,042 → 288,493,450 | 295,800,098 → 288,378,506 | 2,409,273,992 |
+| table ×32 | 13,856 → 6,815 | 67,813,724 | 365,358,772 → 351,009,520 | 365,193,908 → 350,844,656 | 2,413,786,020 |
+
+**Client work.** Previous → new, ten fresh-process rounds in rotating order, with
+uninstrumented libraries. Median client CPU fell 18–22% in-tree and 19–23%
+standalone. All clients shared the database and host.
+
+| Workload | In-tree wall s | Standalone wall s | In-tree CPU s | Standalone CPU s |
+| --- | ---: | ---: | ---: | ---: |
+| stream ×1 | 1.120 → 1.107 | 1.094 → 1.078 | 0.296 → 0.231 | 0.291 → 0.225 |
+| stream ×8 | 1.000 → 1.009 | 0.997 → 1.006 | 0.303 → 0.236 | 0.303 → 0.233 |
+| stream ×32 | 0.964 → 0.963 | 0.968 → 0.974 | 0.338 → 0.270 | 0.340 → 0.267 |
+| table ×1 | 1.093 → 1.103 | 1.117 → 1.086 | 0.311 → 0.252 | 0.313 → 0.247 |
+| table ×8 | 1.015 → 1.016 | 1.012 → 1.016 | 0.322 → 0.259 | 0.322 → 0.255 |
+| table ×32 | 0.971 → 1.002 | 0.994 → 0.970 | 0.351 → 0.289 | 0.354 → 0.287 |
+
+Both builds used less CPU than their predecessors in all 60 paired scans. That did not
+consistently shorten the wait for results: the in-tree build finished 31 of 60 sooner,
+standalone 34 of 60. Median wall times ranged from 2.7% faster to 3.1% slower across
+the two builds. Median peak RSS changed by at most 2%. Most allocated bytes still
+hold the values themselves; removing bookkeeping saves more requests than bytes.
+
+**Lookups.** The table pools all 50 fresh-process rounds: the ten above plus
+[40 lookup-only rounds](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/88654f96141cb952181eb5aec96d9200ceae86ed/bench/layout-lookups.jsonl).
+As with the scan comparison, arrows show previous → new.
+
+| Single connection | In-tree | Standalone | Go |
+| --- | ---: | ---: | ---: |
+| First open, ms | 2.47 → 2.47 | 2.48 → 2.49 | 7.34 |
+| Lookup p50, µs | 287 → 279 | 277 → 275 | 705 |
+| Lookup p95, µs | 467 → 515 | 396 → 424 | 1,233 |
+| Lookup p99, µs | 1,658 → 1,592 | 1,193 → 1,472 | 2,164 |
+| CPU for 200 lookups, ms | 16.4 → 15.8 | 15.3 → 15.0 | 232.7 |
+
+Each process warmed up with 20 parameterized primary-key lookups, then ran 200 more.
+The table gives medians of the per-process percentiles. The first open is timed separately.
+
+The first ten rounds showed a higher p95 and p99 on both new builds. In the next
+40 rounds both percentiles fell in-tree and rose standalone, relative to the previous
+builds. Across all 50 rounds standalone p99 was higher even though it won 25 of 50
+pairs. To compare requests closer together in time, we also rotated all five drivers
+on **each key** with the connections open. Across 20 windows of 1,000 measured
+lookups per driver, median p99 went from 1,820 to 1,859 µs in-tree and 1,863 to
+1,816 µs standalone. These trials don't show a consistent tail-latency improvement.
+[Interleaved observations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/88654f96141cb952181eb5aec96d9200ceae86ed/bench/layout-interleaved.jsonl)
+
+**Current in-tree / standalone / Go.** Throughput is rows divided by median wall time.
+Peak RSS covers the client process. First batch includes setup and is the first worker
+to return rows. Streaming releases batches as it goes; table mode retains the full result.
+
+| Workload | M rows/s | Wall s | CPU s | Peak MiB | First batch ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| stream ×1 | 1.81 / 1.86 / 1.03 | 1.107 / 1.078 / 1.933 | 0.231 / 0.225 / 2.365 | 78 / 78 / 105 | 9.8 / 9.1 / 19.2 |
+| stream ×8 | 1.98 / 1.99 / 1.72 | 1.009 / 1.006 / 1.161 | 0.236 / 0.233 / 2.568 | 105 / 106 / 164 | 36.1 / 33.9 / 52.1 |
+| stream ×32 | 2.08 / 2.05 / 1.76 | 0.963 / 0.974 / 1.138 | 0.270 / 0.267 / 2.863 | 187 / 187 / 353 | 81.0 / 89.2 / 142.6 |
+| table ×1 | 1.81 / 1.84 / 1.09 | 1.103 / 1.086 / 1.841 | 0.252 / 0.247 / 1.950 | 354 / 354 / 770 | 9.6 / 8.6 / 18.5 |
+| table ×8 | 1.97 / 1.97 / 1.71 | 1.016 / 1.016 / 1.172 | 0.259 / 0.255 / 2.619 | 356 / 355 / 749 | 37.0 / 40.0 / 47.3 |
+| table ×32 | 2.00 / 2.06 / 1.68 | 1.002 / 0.970 / 1.192 | 0.289 / 0.287 / 3.177 | 375 / 374 / 718 | 86.3 / 77.0 / 145.8 |
+
+The in-tree build read at 1.15–1.75× Go's median throughput and finished 60/60
+paired scans faster. Standalone read at 1.15–1.79× and finished 60/60 faster.
+These results describe this read workload. Other queries, TLS and writes can differ.
+
+[Method and revisions](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/88654f96141cb952181eb5aec96d9200ceae86ed/bench/README.md#comparing-layout-changes) · [Timings](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/88654f96141cb952181eb5aec96d9200ceae86ed/bench/layout-timings.jsonl) · [Allocations](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/88654f96141cb952181eb5aec96d9200ceae86ed/bench/layout-allocations.jsonl)
+
+### Earlier timings and allocation counts after the dev sync
 
 The [in-tree library](https://github.com/RyanCallahan312/blood/tree/635f410d0a83be413c8fff59b95ffe31d75195e0), [standalone library](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/6fc650927887731dded816aee3d1d0e5be738d9d) and
 [Go v0.9.0](https://github.com/adbc-drivers/mysql/tree/daa1ac20d1708b24d892051a032671e3d379fb39/go)

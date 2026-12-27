@@ -274,7 +274,7 @@ test "AES-GCM rejects non-12-byte nonces and invalid key lengths without touchin
         assert std.enc.hex_str(o.view_of()) == "cafe"
     }
     ak.wipe()
-    for klen in [0u64, 1, 15, 17, 24, 31, 33] {
+    for klen in [0u64, 1, 15, 17, 23, 25, 31, 33] {
         let bk: Vec<u8> = Vec.filled(klen, 0x01u8)
         let o = gcmt_hex_bytes("dead")
         assert try { aes_gcm_seal(bk.view_of(), n12, b"a", b"m", mut o)?; false } catch { AeadError.InvalidKeyLength => true, err => fail err }

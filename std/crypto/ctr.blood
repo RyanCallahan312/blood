@@ -1,0 +1,61 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// AES in counter mode (NIST SP 800-38A §6.5) for AES-128, AES-192 and AES-256. Counter mode hides
+/// data but doesn't detect changes to it: prefer [[aes_gcm_seal]] unless a file format asks for this.
+///
+/// Uses AES instructions where the target has them, and otherwise the bit-sliced code in `aes.blood`.
+/// Key schedules and keystream are wiped before returning.
+namespace std.crypto;
+
+/// XOR `src` with the AES-CTR keystream into `dst[0..src.len]`. The same call encrypts and decrypts.
+/// `iv` is the first counter block, counted up as one 128-bit big-endian number. Fails
+/// [[AeadError.InvalidKeyLength]] unless `key` is 16, 24 or 32 bytes. Never encrypt two messages with
+/// the same key and overlapping counter blocks.
+pub fn aes_ctr_xor(key: [u8], iv: [u8; 16], src: [u8], mut dst: [u8]) fails { AeadError } requires dst.len >= src.len {
+    if !aes_key_len_ok(key.len) { fail AeadError.InvalidKeyLength }
+    let rk: [u8; 240] = [0; 240]
+    defer std.mem.volatile_zero(mut rk)
+    let rounds: u64 = gcm_expand_rk(key, mut rk)
+    let ctr: [u8; 16] = iv
+    let at: u64 = 0
+    while at < src.len {
+        // The hardware counter wraps at 32 bits, so stop there and carry by hand.
+        let low: u64 = std.bytes.load_u32_be(ctr, 12).to_u64()
+        let n: u64 = std.num.min<u64>(src.len - at, (0x1_0000_0000u64 - low) * 16)
+        if !gcm_hw_ctr(mut dst[at..at + n], rk[0..16 * (rounds + 1)], ctr, src[at..at + n]) {
+            ctr_xor_soft(rk, rounds, ctr, src[at..at + n], mut dst[at..at + n])
+        }
+        at += n
+        let i: u64 = 12
+        std.bytes.store_u32_be_slice(mut ctr, 12, 0u32)
+        while i > 0 {
+            i -= 1
+            ctr[i] = ctr[i].wrapping_add(1)
+            if ctr[i] != 0 { break }
+        }
+    }
+}
+
+/// Bit-sliced keystream for a span whose low 32 counter bits don't wrap.
+@overflow(wrap)
+priv fn ctr_xor_soft(rk: [u8; 240], rounds: u64, iv: [u8; 16], src: [u8], mut dst: [u8])
+    requires aes_rounds_ok(rounds) && dst.len >= src.len {
+    let planes: [u8; 3840] = [0; 3840]
+    let batch: [u8; 256] = [0; 256]
+    aes_rk_to_planes(rk, rounds, mut planes)
+    let first: u32 = std.bytes.load_u32_be(iv, 12)
+    let at: u64 = 0
+    while at < src.len {
+        for i in 0..16u64 {
+            for k in 0..12u64 { batch[16 * i + k] = iv[k] }
+            std.bytes.store_u32_be_slice(mut batch, 16 * i + 12, first + (at / 16 + i).to_u32())
+        }
+        aes_encrypt(planes, rounds, mut batch)
+        let n: u64 = std.num.min<u64>(256, src.len - at)
+        for k in 0..n { dst[at + k] = src[at + k] ^ batch[k] }
+        at += n
+    }
+    std.mem.volatile_zero(mut batch)
+    std.mem.volatile_zero(mut planes)
+}

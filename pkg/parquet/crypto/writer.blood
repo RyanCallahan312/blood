@@ -1,0 +1,150 @@
+/// Writing encrypted files.
+namespace parquet
+
+/// Encryption of one column.
+@derive(Eq, Show)
+pub struct ColumnEncryption {
+    /// Dotted column path, such as `tags.list.element`.
+    pub path: str,
+    /// The column's own key, or `.None` to use the footer key.
+    pub key: Option<Key> = .None,
+    /// Stored in the file so that readers can find the key. Don't put the key itself here.
+    pub key_metadata: Option<Vec<u8>> = .None,
+}
+
+/// How to encrypt a file.
+@derive(Eq, Show)
+pub struct EncryptionOptions {
+    /// 32 random bytes, which must be new for every file: `std.sys.Random.bytes(32)` gives them. Nonces
+    /// come from this seed, and writing two files with one seed and one key exposes both.
+    pub seed: Key,
+    pub footer_key: Key,
+    /// Stored in the file so that readers can find the footer key.
+    pub footer_key_metadata: Option<Vec<u8>> = .None,
+    /// Sign the footer instead of encrypting it, so that readers without keys can read plaintext columns.
+    pub plaintext_footer: bool = false,
+    /// Encrypt pages with AES-CTR, which is faster but doesn't detect changes to them.
+    pub ctr_pages: bool = false,
+    /// Name for this file, such as its table and partition. Readers can check it to notice a swapped file.
+    pub aad_prefix: Option<Vec<u8>> = .None,
+    /// Without this, every reader has to supply the prefix.
+    pub store_aad_prefix: bool = true,
+    /// Columns to encrypt, leaving the others in plaintext. When empty, every column uses the footer key.
+    pub columns: Vec<ColumnEncryption> = [],
+}
+
+/// The writer's side of an encrypted file.
+priv struct FileEncryptor {
+    priv algorithm: EncryptionAlgorithm,
+    /// AAD prefix followed by the file's own identifier.
+    priv aad: Vec<u8>,
+    priv footer: ModuleCipher,
+}
+
+priv fn new_encryptor(o: EncryptionOptions, leaves: [LeafColumn]) -> FileEncryptor fails { Error } {
+    if o.seed.bytes.len() != 32 { fail .InvalidArgument { msg: "the seed needs 32 random bytes" } }
+    if leaves.len > 32767 { fail .InvalidArgument { msg: "encryption allows at most 32767 columns" } }
+    for c in o.columns {
+        if leaves.find_index({ l => l.dotted_path() == c.path }) is .None { fail .ColumnNotFound { name: c.path.clone() } }
+    }
+    let unique: Vec<u8> = []
+    let mac = std.crypto.hmac_sha256(o.seed.bytes, b"parquet file identifier")
+    unique.push_bytes(mac[0..8])
+    let aad: Vec<u8> = []
+    if o.aad_prefix is .Some(p) { aad.push_bytes(p) }
+    aad.push_bytes(unique)
+    let algorithm = EncryptionAlgorithm {
+        ctr_pages: o.ctr_pages,
+        aad_prefix: if o.store_aad_prefix { o.aad_prefix.clone() } else { .None },
+        aad_file_unique: move unique,
+        supply_aad_prefix: o.aad_prefix.is_some() && !o.store_aad_prefix,
+    }
+    let footer = new_cipher(o.footer_key, aad, o.ctr_pages, 0, 0)?
+    FileEncryptor { algorithm: move algorithm, aad: move aad, footer: move footer }
+}
+
+/// Crypto metadata of a column, or `.None` when it stays in plaintext.
+priv fn column_crypto(o: EncryptionOptions, leaf: LeafColumn) -> Option<ColumnCryptoMetaData> {
+    if o.columns.is_empty() { return .Some(.FooterKey) }
+    let path: str = leaf.dotted_path()
+    for c in o.columns {
+        if c.path != path { continue }
+        if c.key is .None { return .Some(.FooterKey) }
+        return .Some(.ColumnKey { path_in_schema: leaf.path.clone(), key_metadata: c.key_metadata.clone() })
+    }
+    .None
+}
+
+priv fn column_key(o: EncryptionOptions, leaf: LeafColumn) -> Key {
+    let path: str = leaf.dotted_path()
+    for c in o.columns {
+        if c.path == path && c.key is .Some(k) { return k.clone() }
+    }
+    o.footer_key.clone()
+}
+
+/// Cipher for one chunk, or `.None` when the column stays in plaintext.
+priv fn writer_cipher(w: FileWriter, row_group: u64, column: u64) -> Option<ModuleCipher> fails { Error } {
+    let .Some(o) = w.options.encryption else { return .None }
+    let .Some(e) = w.encryptor else { return .None }
+    let leaf = w.meta.leaves[column]
+    if column_crypto(o, leaf) is .None { return .None }
+    .Some(new_cipher(column_key(o, leaf), e.aad, o.ctr_pages, row_group, column)?)
+}
+
+/// Append `plain`, encrypted when there is a cipher.
+priv fn push_part(cipher: Option<ModuleCipher>, mut nonces: Nonces, module: u8, plain: [u8], mut out: Vec<u8>) fails { Error } {
+    if cipher is .Some(c) { seal_module(c, mut nonces, module, 0, plain, mut out)? } else { out.push_bytes(plain) }
+}
+
+/// Append the footer with its length and magic. Metadata of encrypted columns goes into it encrypted.
+priv fn write_encrypted_footer(mut w: FileWriter) fails { Error } {
+    let .Some(o) = w.options.encryption else { return }
+    let .Some(e) = w.encryptor else { return }
+    let shown = w.meta.clone()
+    for g in 0..shown.row_groups.len() {
+        for i in 0..shown.leaves.len() {
+            let .Some(kind) = shown.row_groups[g].columns[i].crypto_metadata else { continue }
+            // An encrypted footer already protects the columns that share its key.
+            if kind == .FooterKey && !o.plaintext_footer { continue }
+            let taken = std.mem.take(mut shown.row_groups[g].columns[i].meta_data)
+            let .Some(m) = move taken else { continue }
+            let plain: Vec<u8> = []
+            write_column_metadata(mut plain, m)
+            let sealed: Vec<u8> = []
+            let cipher = new_cipher(column_key(o, shown.leaves[i]), e.aad, o.ctr_pages, g, i)?
+            seal_module(cipher, mut w.nonces, MODULE_COLUMN_META, 0, plain, mut sealed)?
+            shown.row_groups[g].columns[i].encrypted_column_metadata = .Some(move sealed)
+            if o.plaintext_footer {
+                // Readers without the key still need the chunk's position, but no values may leak.
+                shown.row_groups[g].columns[i].meta_data = .Some(ColumnMetaData {
+                    statistics: .None, size_statistics: .None, geospatial_statistics: .None, key_value_metadata: [], ..move m
+                })
+            }
+        }
+    }
+    let at: u64 = w.out.len()
+    if o.plaintext_footer {
+        shown.encryption_algorithm = .Some(e.algorithm.clone())
+        shown.footer_signing_key_metadata = o.footer_key_metadata.clone()
+        shown.write_into(mut w.out)
+        let nonce = next_nonce(mut w.nonces)?
+        let tag = footer_tag(e.footer, nonce, w.out.view_of()[at..w.out.len()])?
+        w.out.push_bytes(nonce)
+        w.out.push_bytes(tag)
+        return finish_footer(mut w.out, at, "PAR1")?
+    }
+    write_file_crypto(mut w.out, FileCryptoMetaData { algorithm: e.algorithm.clone(), key_metadata: o.footer_key_metadata.clone() })
+    let plain: Vec<u8> = []
+    shown.write_into(mut plain)
+    seal_module(e.footer, mut w.nonces, MODULE_FOOTER, 0, plain, mut w.out)?
+    finish_footer(mut w.out, at, "PARE")?
+}
+
+/// Append the length of the footer that starts at `from`, and the magic.
+priv fn finish_footer(mut out: Vec<u8>, from: u64, magic: str) fails { Error } {
+    let length: u64 = out.len() - from
+    if length > 2147483647 { fail .InvalidArgument { msg: "the footer would exceed 2 GiB" } }
+    out.push_u32_le(length.to_u32())
+    out.push_bytes(magic)
+}

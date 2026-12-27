@@ -1,0 +1,111 @@
+/// Opening the footer and column chunks of encrypted files.
+namespace parquet
+
+/// AAD prefix and file identifier, once the prefix matches what the caller expects.
+priv fn file_aad(alg: EncryptionAlgorithm, keys: DecryptionKeys) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    if alg.aad_prefix is .Some(stored) {
+        if keys.aad_prefix is .Some(expected) && expected != stored { fail .AuthenticationFailed }
+        out.push_bytes(stored)
+    } else if keys.aad_prefix is .Some(expected) {
+        // A file written without a prefix can't prove that it's the one the caller named.
+        if !alg.supply_aad_prefix { fail .AuthenticationFailed }
+        out.push_bytes(expected)
+    } else if alg.supply_aad_prefix {
+        fail .InvalidArgument { msg: "the file was written with an AAD prefix that the reader has to supply" }
+    }
+    out.push_bytes(alg.aad_file_unique)
+    out
+}
+
+/// Decode the footer. `footer` is everything before the final length and magic, and `sealed` says that
+/// the magic was `PARE`.
+priv fn decode_footer(footer: [u8], sealed: bool, keys: Option<DecryptionKeys>) -> FileMetaData fails { Error } {
+    if !sealed {
+        let meta = decode_file_metadata(footer, false)?
+        let .Some(k) = keys else { return meta }
+        let .Some(alg) = meta.encryption_algorithm else { return meta }
+        let aad = file_aad(alg, k)?
+        let ctr: bool = alg.ctr_pages
+        let key: Option<Key> = if k.footer.is_some() { k.footer.clone() } else { key_by_name(k, meta.footer_signing_key_metadata) }
+        if k.verify_plaintext_footer {
+            let .Some(signer) = key else { fail .MissingKey { column: "" } }
+            if footer.len < 28 { fail .Truncated }
+            let end: u64 = footer.len - 28
+            let tag = footer_tag(new_cipher(signer, aad, ctr, 0, 0)?, footer[end..end + 12], footer[0..end])?
+            if !std.crypto.ct_eq(tag, footer[end + 12..footer.len]) { fail .AuthenticationFailed }
+        }
+        meta.decryptor = .Some(FileDecryptor { ctr_pages: ctr, aad: move aad, keys: k.clone(), footer_key: move key })
+        open_column_metadata(mut meta)?
+        return meta
+    }
+    let .Some(k) = keys else { fail .MissingKey { column: "" } }
+    let (fc, used) = decode_file_crypto(footer)?
+    let key: Option<Key> = if k.footer.is_some() { k.footer.clone() } else { key_by_name(k, fc.key_metadata) }
+    let .Some(opener) = key else { fail .MissingKey { column: "" } }
+    let aad = file_aad(fc.algorithm, k)?
+    let ctr: bool = fc.algorithm.ctr_pages
+    let plain: Vec<u8> = []
+    let _ = open_module(new_cipher(opener, aad, ctr, 0, 0)?, MODULE_FOOTER, 0, footer[used..footer.len], mut plain)?
+    let meta = decode_file_metadata(plain, false)?
+    meta.decryptor = .Some(FileDecryptor { ctr_pages: ctr, aad: move aad, keys: k.clone(), footer_key: .Some(opener.clone()) })
+    open_column_metadata(mut meta)?
+    meta
+}
+
+/// Decrypt the metadata of every column chunk whose key is known.
+priv fn open_column_metadata(mut meta: FileMetaData) fails { Error } {
+    for g in 0..meta.row_groups.len() {
+        for i in 0..meta.leaves.len() {
+            let .Some(sealed) = meta.row_groups[g].columns[i].encrypted_column_metadata else { continue }
+            if find_chunk_key(meta, g, i) is .None { continue }
+            let .Some(c) = chunk_cipher(meta, g, i)? else { continue }
+            let plain: Vec<u8> = []
+            let _ = open_module(c, MODULE_COLUMN_META, 0, sealed, mut plain)?
+            let cur = ThriftCursor.new(0, plain.len())
+            let decoded = decode_column_metadata(plain, mut cur, 1)?
+            meta.row_groups[g].columns[i].meta_data = .Some(move decoded)
+        }
+    }
+}
+
+priv fn find_chunk_key(meta: FileMetaData, row_group: u64, column: u64) -> Option<Key> {
+    let .Some(d) = meta.decryptor else { return .None }
+    let .Some(cc) = meta.row_groups[row_group].columns[column].crypto_metadata else { return .None }
+    match cc {
+        .FooterKey => d.footer_key.clone(),
+        .ColumnKey { key_metadata, .. } => {
+            let path: str = meta.leaves[column].dotted_path()
+            for entry in d.keys.columns {
+                if entry.0 == path { return .Some(entry.1.clone()) }
+            }
+            key_by_name(d.keys, key_metadata)
+        },
+    }
+}
+
+/// Cipher for a column chunk, or `.None` when it isn't encrypted.
+priv fn chunk_cipher(meta: FileMetaData, row_group: u64, column: u64) -> Option<ModuleCipher> fails { Error } {
+    if meta.row_groups[row_group].columns[column].crypto_metadata is .None { return .None }
+    let .Some(key) = find_chunk_key(meta, row_group, column) else { fail .MissingKey { column: meta.leaves[column].dotted_path() } }
+    let .Some(d) = meta.decryptor else { fail .MissingKey { column: meta.leaves[column].dotted_path() } }
+    let ordinal: u64 = row_group
+    if meta.row_groups[row_group].ordinal is .Some(n) {
+        if n < 0 { fail .InvalidThrift }
+        ordinal = n.to_u64()
+    }
+    .Some(new_cipher(key, d.aad, d.ctr_pages, ordinal, column)?)
+}
+
+/// Decrypt a page body.
+priv fn open_page(c: ModuleCipher, hdr: PageHeader, module: u8, page: u64, body: [u8], mut out: Vec<u8>) fails { Error } {
+    if hdr.data_v2 is .Some(h) && module == MODULE_DATA_PAGE && (body.len < 4 || module_length(body)? != body.len) {
+        // parquet-java up to 1.18.0 left the levels of a V2 page in plaintext.
+        let levels: u64 = h.rep_levels_byte_length.to_u64() + h.def_levels_byte_length.to_u64()
+        if levels > body.len { fail .InvalidPage }
+        out.push_bytes(body[0..levels])
+        if open_module(c, module, page, body[levels..body.len], mut out)? != body.len - levels { fail .InvalidPage }
+        return
+    }
+    if open_module(c, module, page, body, mut out)? != body.len { fail .InvalidPage }
+}

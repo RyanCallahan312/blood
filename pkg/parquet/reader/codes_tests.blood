@@ -1,0 +1,73 @@
+namespace parquet
+
+/// Put the values back in place of their codes.
+priv fn decoded(c: CodedColumn) -> Column {
+    let out = Column {
+        values: Values.new(c.dictionary.phys_type, c.dictionary.width.to_i32()),
+        def_levels: c.codes.def_levels.clone(), rep_levels: c.codes.rep_levels.clone(),
+        max_def: c.codes.max_def, max_rep: c.codes.max_rep, num_rows: c.codes.num_rows,
+    }
+    for code in c.codes.values.i32s { append_values(c.dictionary, code.to_u64(), code.to_u64() + 1, mut out.values) }
+    out
+}
+
+/// Whether no two entries are the same.
+priv fn is_distinct(v: Values) -> bool {
+    let d = new_dictionary(v.phys_type, v.width)
+    let indices: Vec<u32> = []
+    intern_values(mut d, v, 0, v.len(), std.u64.MAX, mut indices) && d.keys.len() == v.len()
+}
+
+test "codes stand for the same values in every test file" {
+    provide { std.sys.SystemFs } {
+        let coded: u64 = 0
+        for entry in DIGESTS {
+            let file = std.sys.Fs.read("pkg/parquet/testdata/${entry.0}")?
+            let meta = read_metadata(file, Limits.default())?
+            for rg in 0..meta.row_groups.len() {
+                let rows: u64 = meta.row_groups[rg].num_rows.to_u64()
+                for i in 0..meta.leaves.len() {
+                    let options = ReadOptions { verify_crc: false }
+                    if rows > 4 { options.rows = .Some([RowRange { start: 1, end: 2 }, RowRange { start: rows / 2, end: rows }]) }
+                    for part in [ReadOptions { verify_crc: false }, move options] {
+                        let whole = try read_column(file, meta, rg, i, part.clone())
+                        let codes = try read_column_codes(file, meta, rg, i, part.clone())
+                        if move whole is .Ok(want) {
+                            let .Ok(got) = move codes else { fail Error.InvalidPage }
+                            assert text_of(decoded(got)).view_of().eq(text_of(want).view_of())
+                            assert is_distinct(got.dictionary)
+                            coded += 1
+                        } else {
+                            assert codes is .Err(_)
+                        }
+                    }
+                }
+            }
+        }
+        assert coded > 300
+    }
+}
+
+test "codes cover values outside the dictionary and dictionaries that repeat an entry" {
+    // The dictionary fills up part way, and the pages after it are PLAIN.
+    let values = sample_values(.Int32, 0, 5000)
+    let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", .Required, .Int32)],
+        WriteOptions { max_page_rows: 500, max_dictionary_bytes: 8000, column: ColumnOptions { encoding: .Some(.RleDictionary) } })?
+    w.write_row_group([Column { values: values.clone(), num_rows: 5000 }])?
+    let (file, meta) = FileWriter.finish(move w)?
+    let .Some(m) = meta.row_groups[0].columns[0].meta_data else { fail Error.InvalidPage }
+    assert m.encodings.contains(.RleDictionary) && !is_dictionary_only(m)
+    let got = read_column_codes(file, meta, 0, 0, ReadOptions {})?
+    assert decoded(got).values == values && is_distinct(got.dictionary)
+
+    // Entries 0 and 2 of this dictionary are the same.
+    let k = new_coder(meta.leaves[0])
+    let repeated = Values.new(.Int32, 0)
+    repeated.i32s = [7, 8, 7, 9]
+    load_entries(mut k, repeated, 1000)?
+    let codes: Vec<i32> = []
+    push_codes([3, 0b11100100, 0], 2, 4, 4, k.renumbered, mut codes)?
+    assert codes == [0, 1, 0, 2]
+    assert dictionary_values(move k.entries).i32s == [7, 8, 9]
+    assert (try push_codes([3, 0b11100100, 0], 2, 4, 3, [], mut codes)) is .Err(.InvalidDictionary)
+}

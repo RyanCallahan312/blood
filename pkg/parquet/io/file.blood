@@ -53,38 +53,56 @@ pub fn FileReader.read_column(
     column: u64,
     rows: Option<Vec<parquet.RowRange>>,
 ) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
-    let options = r.options.clone()
-    if rows is .Some(asked) { options.rows = .Some(asked.clone()) }
-    if row_group < r.meta.row_groups.len() && column < r.meta.leaves.len() {
-        if r.meta.row_groups[row_group].columns[column].file_path is .Some(other) {
-            return r.read_external(other, row_group, column, move options)?
-        }
-    }
-    read_chunk(r.fd, r.len, r.meta, row_group, column, move options)?
+    let options = r.options_for(rows)
+    r.with_chunk(row_group, column) { fd, len =>
+        let index = index_for(fd, len, r.meta, row_group, column, options)?
+        parquet.fetch_column(len, r.meta, row_group, column, options.clone(), index) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+    }?
 }
 
-priv fn read_chunk(
+/// Read a leaf column as distinct values and codes. It takes the same arguments as `read_column`.
+pub fn FileReader.read_column_codes(
+    r: FileReader,
+    row_group: u64,
+    column: u64,
+    rows: Option<Vec<parquet.RowRange>>,
+) -> parquet.CodedColumn needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let options = r.options_for(rows)
+    r.with_chunk(row_group, column) { fd, len =>
+        let index = index_for(fd, len, r.meta, row_group, column, options)?
+        parquet.fetch_column_codes(len, r.meta, row_group, column, options.clone(), index) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+    }?
+}
+
+/// The reader's options, with `rows` in place of its own when there are any.
+priv fn FileReader.options_for(r: FileReader, rows: Option<Vec<parquet.RowRange>>) -> parquet.ReadOptions {
+    let options = r.options.clone()
+    if rows is .Some(asked) { options.rows = .Some(asked.clone()) }
+    options
+}
+
+/// The chunk's offset index, if only some of its rows are wanted.
+priv fn index_for(
     fd: std.os.Fd,
     len: u64,
     meta: parquet.FileMetaData,
     row_group: u64,
     column: u64,
-    move options: parquet.ReadOptions,
-) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
-    let index: Option<parquet.OffsetIndex> = .None
-    if options.rows.is_some() {
-        index = parquet.fetch_offset_index(len, meta, row_group, column) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
-    }
-    parquet.fetch_column(len, meta, row_group, column, move options, index) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
+    options: parquet.ReadOptions,
+) -> Option<parquet.OffsetIndex> needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    if options.rows is .None { return .None }
+    parquet.fetch_offset_index(len, meta, row_group, column) { at, n => std.sys.Fs.read_exact_at(fd, at, n)? }?
 }
 
-priv fn FileReader.read_external(
+/// Call `body` with the file that holds a chunk, and its length.
+priv fn FileReader.with_chunk<T>(
     r: FileReader,
-    other: str,
     row_group: u64,
     column: u64,
-    move options: parquet.ReadOptions,
-) -> parquet.Column needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    body: |std.os.Fd, u64| -> T fails E,
+) -> T needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error, E } {
+    if row_group >= r.meta.row_groups.len() || column >= r.meta.leaves.len() { return body(r.fd, r.len)? }
+    let .Some(other) = r.meta.row_groups[row_group].columns[column].file_path else { return body(r.fd, r.len)? }
     parquet.check_relative_path(other)?
     let flavor = std.path.host_flavor()
     let dir: str = std.path.parent_in(flavor, r.path) ?? ""
@@ -92,7 +110,7 @@ priv fn FileReader.read_external(
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let len: u64 = std.sys.Fs.size(fd)?
-    read_chunk(fd, len, r.meta, row_group, column, move options)?
+    body(fd, len)?
 }
 
 /// Read top-level fields of a row group as nested arrays, or only `rows` of them. An empty `fields`

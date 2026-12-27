@@ -193,7 +193,7 @@ test "statistics count NaNs and distinct values, and follow the order asked for"
         let ix = column_index(file, meta, 0)?
         assert ix.nan_counts == [1, 1]
         // Type-defined order can't tell the zeros apart, so it always stores the lower one.
-        assert ix.min_values[0] == (if total { zero.clone() } else { minus_zero.clone() })
+        if total { assert ix.min_values[0] == zero } else { assert ix.min_values[0] == minus_zero }
     }
     // INTERVAL has no order, so it gets no bounds.
     let field = SchemaElement.column("c", .Required, .FixedLenByteArray).with_length(12).with_logical(.Interval)
@@ -247,4 +247,24 @@ test "deprecated level and dictionary encodings are written on request" {
     let .Some(h) = pages[1].header.data_v1 else { fail Error.InvalidPage }
     assert h.encoding == .PlainDictionary && h.def_level_encoding == .BitPacked && h.rep_level_encoding == .BitPacked
     assert column_bits(read_column(file, meta, 0, 0, ReadOptions {})?) == column_bits(c)
+}
+
+test "a schema keeps the deprecated MAP_KEY_VALUE annotation" {
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1)]
+    schema.append_move(schema_map("m", true, [SchemaElement.column("", .Required, .Int32)], [SchemaElement.column("", .Optional, .Int32)]))
+    schema[2].converted_type = .Some(2)
+    let w = FileWriter.new(move schema, WriteOptions {})?
+    let columns: Vec<Column> = [Column.for_leaf(w.leaves()[0]), Column.for_leaf(w.leaves()[1])]
+    for i in 0..2u64 {
+        columns[i].values.i32s = [7]
+        columns[i].def_levels = [columns[i].max_def.to_u16()]
+        columns[i].rep_levels = [0]
+        columns[i].num_rows = 1
+    }
+    w.write_row_group(columns)?
+    let (file, _) = FileWriter.finish(move w)?
+    let meta = read_metadata(file, Limits.default())?
+    assert meta.schema[2].converted_type == .Some(2)
+    let t = read_table(file, meta, 0, [], ReadOptions {})?
+    assert t.tree.nodes[t.tree.roots[0]].kind == .Map && t.columns[0].offsets == [0, 1]
 }

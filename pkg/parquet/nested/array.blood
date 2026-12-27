@@ -59,7 +59,13 @@ priv fn assemble_node(tree: SchemaTree, node: u64, num_rows: u64, mut columns: V
     out
 }
 
+@inline(always)
+priv fn one_if(x: bool) -> u64 {
+    if x { 1 } else { 0 }
+}
+
 /// Read a node's validity and offsets from the levels of any column under it.
+@overflow(wrap)
 priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
     let is_list: bool = n.kind is .List | .Map
     if c.max_def == 0 && c.max_rep == 0 {
@@ -67,22 +73,55 @@ priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
         return
     }
     let slots: u64 = c.num_slots()
-    let items: u64 = 0
-    let any_null: bool = false
-    for i in 0..slots {
-        let def: u64 = if c.max_def > 0 { c.def_levels[i].to_u64() } else { 0 }
-        let rep: u64 = if c.max_rep > 0 { c.rep_levels[i].to_u64() } else { 0 }
-        if rep <= n.entry_rep && def >= n.entry_def {
-            let present: bool = def >= n.def_level
-            out.validity.push(present)
-            any_null = any_null || !present
-            if is_list { out.offsets.push(items) }
-            out.len += 1
-        }
-        if is_list && rep <= n.item_rep && def >= n.item_def { items += 1 }
+    if n.kind is .Leaf(_) && c.values.len() == slots {
+        out.len = slots
+        return
     }
-    if is_list { out.offsets.push(items) }
-    if !any_null { out.validity.clear() }
+    let zeros: Vec<u16> = if c.max_def == 0 || c.max_rep == 0 { Vec.filled(slots, 0) } else { [] }
+    let defs: [u16] = if c.max_def == 0 { zeros } else { c.def_levels }
+    let reps: [u16] = if c.max_rep == 0 { zeros } else { c.rep_levels }
+    let entry_rep: u16 = n.entry_rep.to_u16()
+    let entry_def: u16 = n.entry_def.to_u16()
+    let item_rep: u16 = n.item_rep.to_u16()
+    let item_def: u16 = n.item_def.to_u16()
+    let valid_def: u16 = n.def_level.to_u16()
+    let validity: [bool; 512] = [false; 512]
+    let offsets: [u64; 512] = [0; 512]
+    let at: u64 = 0
+    let items: u64 = 0
+    let valid: u64 = 0
+    grow_for(mut out.validity, std.num.min(num_rows, slots))
+    if is_list { grow_for(mut out.offsets, std.num.min(num_rows, slots) + 1) }
+    for i in 0..slots {
+        // Write an entry whether or not a new one starts here, and keep it only if so. Lists have
+        // unpredictable lengths, so a branch would often go the wrong way.
+        let def: u16 = defs[i]
+        let rep: u16 = reps[i]
+        validity[at & 511] = def >= valid_def
+        offsets[at & 511] = items
+        let entry: u64 = one_if(rep <= entry_rep) & one_if(def >= entry_def)
+        at += entry
+        valid += entry & one_if(def >= valid_def)
+        items += one_if(rep <= item_rep) & one_if(def >= item_def)
+        if at == BLOCK {
+            grow_for(mut out.validity, BLOCK)
+            push_block(validity, BLOCK, mut out.validity)
+            if is_list {
+                grow_for(mut out.offsets, BLOCK)
+                push_block(offsets, BLOCK, mut out.offsets)
+            }
+            at = 0
+        }
+    }
+    grow_for(mut out.validity, at)
+    push_block(validity, at, mut out.validity)
+    if is_list {
+        grow_for(mut out.offsets, at + 1)
+        push_block(offsets, at, mut out.offsets)
+        out.offsets.push(items)
+    }
+    out.len = out.validity.len()
+    if valid == out.len { out.validity.clear() }
 }
 
 /// Assemble top-level fields from their leaf columns, indexed by leaf number. A field is left out

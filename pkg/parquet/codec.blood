@@ -10,17 +10,21 @@ priv fn decompress_page(
     mut zstd: std.compress.zstd.DecompressScratch,
     mut out: Vec<u8>,
 ) fails { Error } {
-    out.clear()
     errdefer out.clear()
+    // Snappy writes over the last page, which saves clearing the buffer first.
+    if codec != .Snappy { out.clear() }
     if expected > max_bytes { fail .SizeLimit }
     // Some writers store an empty stream for a page without values.
-    if expected == 0 && src.is_empty() { return }
+    if expected == 0 && src.is_empty() {
+        out.clear()
+        return
+    }
     match codec {
         .Uncompressed => out.push_bytes(src),
         .Snappy => {
             let size = snappy.uncompressed_length(src) catch { _ => fail .InvalidSnappy }
             if size != expected || size > std.u64.saturating_mul(src.len(), 22) + 64 { fail .InvalidSnappy }
-            out.resize_u8(size, 0)
+            if out.len() < size { out.resize_u8(size, 0) } else { out.truncate(size) }
             let dst: [u8] = out.slice_mut(0, size)
             let _ = snappy.decompress_slice(src, mut dst) catch { _ => fail .InvalidSnappy }
         },

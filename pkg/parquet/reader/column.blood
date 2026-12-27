@@ -54,6 +54,9 @@ pub struct ColumnReader {
     /// The next page is a dictionary, which an encrypted chunk can't tell before decrypting its header.
     priv expects_dictionary: bool = false,
     priv data_pages: u64 = 0,
+    /// Text bytes the footer promises, or 0.
+    priv text_bytes: u64 = 0,
+    priv has_room: bool = false,
     /// Decrypted page body.
     priv plain: Vec<u8> = [],
 }
@@ -95,6 +98,44 @@ pub fn ColumnReader.new(
         pending: Column.for_leaf(leaf),
         cipher: chunk_cipher(meta, row_group, column)?,
         expects_dictionary: (cm.dictionary_page_offset ?? 0) > 0,
+        text_bytes: promised_text(cm),
+    }
+}
+
+priv fn promised_text(cm: ColumnMetaData) -> u64 {
+    let .Some(sizes) = cm.size_statistics else { return 0 }
+    let .Some(n) = sizes.unencoded_byte_array_data_bytes else { return 0 }
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Most memory to set aside on the footer's word alone, since a damaged file can promise anything.
+priv const MAX_EARLY_ROOM: u64 = 268435456
+
+/// Make room for the whole chunk, so that adding pages doesn't move what's already there.
+priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
+    r.has_room = true
+    let slots: u64 = r.slots_left
+    // Even the best run-length encoding needs a few bytes for each page.
+    if slots > std.u64.saturating_mul(r.end - r.pos, 4096) { return }
+    if slots <= MAX_EARLY_ROOM / 2 {
+        if r.leaf.max_def > 0 { grow_for(mut out.def_levels, slots) }
+        if r.leaf.max_rep > 0 { grow_for(mut out.rep_levels, slots) }
+    }
+    if slots > MAX_EARLY_ROOM / 8 { return }
+    match r.leaf.phys_type {
+        .Boolean => grow_for(mut out.values.bools, slots),
+        .Int32 => grow_for(mut out.values.i32s, slots),
+        .Float => grow_for(mut out.values.f32s, slots),
+        .Int64 => grow_for(mut out.values.i64s, slots),
+        .Double => grow_for(mut out.values.f64s, slots),
+        .ByteArray => {
+            grow_for(mut out.values.offsets, slots)
+            grow_for(mut out.values.bytes, std.num.min(r.text_bytes, MAX_EARLY_ROOM) + WIDE)
+        },
+        .Int96 | .FixedLenByteArray => {
+            let size: u64 = std.u64.saturating_mul(slots, out.values.width)
+            grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM) + WIDE)
+        },
     }
 }
 
@@ -293,8 +334,9 @@ priv fn data_page_shape(hdr: PageHeader, max_rep: u64) -> (u64, Option<u64>) fai
 priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8], ordinal: u64, mut out: Column) fails { Error } {
     let (slots, known_rows) = data_page_shape(hdr, r.leaf.max_rep)?
     if slots > r.slots_left { fail .InvalidPage }
-    r.slots_left -= slots
     let whole: bool = r.options.rows is .None
+    if whole && !r.has_room { r.make_room(mut out) }
+    r.slots_left -= slots
     if !whole && known_rows is .Some(n) {
         let last: u64 = r.rows_done + n
         let wanted: bool = match r.options.rows {
@@ -377,13 +419,13 @@ priv fn decode_data_page(
     let def_len: u64 = h.def_levels_byte_length.to_u64()
     if rep_len > body.len() || def_len > body.len() - rep_len || rep_len + def_len > size { fail .InvalidPage }
     if out.max_rep > 0 {
-        let _ = decode_levels_rle(body[0..rep_len], out.max_rep, slots, mut scratch.levels, mut out.rep_levels)?
+        let _ = decode_levels_rle(body[0..rep_len], out.max_rep, slots, mut out.rep_levels)?
     }
     if out.max_def > 0 {
         if def_len == 0 && h.num_nulls == 0 {
-            for _ in 0..slots { out.def_levels.push(out.max_def.to_u16()) }
+            push_repeated(out.max_def.to_u16(), slots, mut out.def_levels)
         } else {
-            present = decode_levels_rle(body[rep_len..rep_len + def_len], out.max_def, slots, mut scratch.levels, mut out.def_levels)?
+            present = decode_levels_rle(body[rep_len..rep_len + def_len], out.max_def, slots, mut out.def_levels)?
         }
     }
     if h.num_nulls.to_u64() != slots - present { fail .InvalidLevels }
@@ -427,7 +469,7 @@ priv fn decode_v1_levels(
             if src.len() < 4 { fail .Truncated }
             let n: u64 = std.bytes.load_u32_le(src, 0).to_u64()
             if n > src.len() - 4 { fail .Truncated }
-            (n + 4, decode_levels_rle(src[4..4 + n], max_level, count, mut scratch, mut out)?)
+            (n + 4, decode_levels_rle(src[4..4 + n], max_level, count, mut out)?)
         },
         .BitPacked => {
             let n: u64 = (count * level_bit_width(max_level) + 7) / 8
@@ -450,15 +492,22 @@ priv fn decode_values(
 ) fails { Error } {
     if count == 0 { return }
     let max_bytes: u64 = limits.max_column_bytes
+    // The decoders bound byte columns themselves, where the size depends on the data.
+    let native: u64 = match out.phys_type {
+        .Boolean => 1,
+        .Int32 | .Float => 4,
+        .Int64 | .Double => 8,
+        .ByteArray | .Int96 | .FixedLenByteArray => 0,
+    }
+    if native > 0 && count > max_bytes / native - std.num.min(max_bytes / native, out.len()) { fail .SizeLimit }
     match encoding {
         .Plain => decode_plain(src, count, max_bytes, mut out)?,
         .PlainDictionary | .RleDictionary => {
             if !has_dictionary { fail .InvalidDictionary }
             if src.is_empty() { fail .Truncated }
-            let _ = decode_rle_limited(src[1..src.len()], src[0].to_u64(), count, count, mut scratch.levels)?
-            decode_dictionary(dictionary, scratch.levels, max_bytes, mut out)?
+            decode_dictionary_page(dictionary, src[1..src.len()], src[0].to_u64(), count, max_bytes, mut out)?
         },
-        .Rle => decode_rle_bools(src, count, mut scratch.levels, mut out)?,
+        .Rle => decode_rle_bools(src, count, mut out)?,
         .DeltaBinaryPacked => decode_delta_ints(src, count, mut scratch.ints, mut out)?,
         .DeltaLengthByteArray => decode_delta_length(src, count, max_bytes, mut scratch.ints, mut out)?,
         .DeltaByteArray => decode_delta_byte_array(src, count, max_bytes, mut scratch.ints, mut scratch.more_ints, mut out)?,

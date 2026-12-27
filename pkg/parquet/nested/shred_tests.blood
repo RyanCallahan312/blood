@@ -97,3 +97,35 @@ test "arrays that contradict the schema are refused" {
     assert (try w.write_table([], 2)) is .Err(.InvalidArgument(_))
     w.write_table([move good], 2)?
 }
+
+test "lists longer than a block of entries round-trip" {
+    let seed: u64 = 11
+    for rows in [511u64, 512, 513, 2000] {
+        let offsets: Vec<u64> = [0]
+        let list_valid: Vec<bool> = []
+        for _ in 0..rows {
+            let r: u64 = next_random(mut seed) % 8
+            list_valid.push(r > 0)
+            offsets.push(offsets[offsets.len() - 1] + if r > 1 { r - 1 } else { 0 })
+        }
+        let items: u64 = offsets[rows]
+        let struct_valid: Vec<bool> = [next_random(mut seed) % 5 > 0 for _ in 0..items]
+        let int_valid: Vec<bool> = [ok && next_random(mut seed) % 3 > 0 for ok in struct_valid]
+        let v = Values.new(.Int32, 0)
+        for ok in int_valid { if ok { v.i32s.push(next_random(mut seed).to_i32()) } }
+        let schema = schema_struct("root", false, [schema_list("l", true, schema_struct("s", true, [[SchemaElement.column("a", .Optional, .Int32)]]))])
+        schema[0].repetition = .None
+        let tree = SchemaTree.from_metadata(FileWriter.new(schema.clone(), WriteOptions {})?.meta)?
+        let list_node: u64 = tree.roots[0]
+        let struct_node: u64 = tree.nodes[list_node].children[0]
+        let ints = Array { node: tree.nodes[struct_node].children[0], len: items, validity: move int_valid, values: .Some(move v) }
+        let s = Array { node: struct_node, len: items, validity: move struct_valid, children: [move ints] }
+        let columns: Vec<Array> = [Array { node: list_node, len: rows, validity: move list_valid, offsets: move offsets, children: [move s] }]
+        let w = FileWriter.new(move schema, WriteOptions { max_page_rows: 700 })?
+        w.write_table(columns.clone(), rows)?
+        let (file, _) = FileWriter.finish(move w)?
+        let back = read_table(file, read_metadata(file, Limits.default())?, 0, [], ReadOptions {})?
+        assert back.num_rows == rows
+        assert back.columns == columns
+    }
+}

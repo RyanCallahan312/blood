@@ -1,0 +1,397 @@
+/// `LogicalType` annotations, their Thrift form, and the mapping to and from `ConvertedType`.
+namespace parquet
+
+/// Unit of a `TIME` or `TIMESTAMP` value.
+@derive(Copy, Eq, Show)
+pub enum TimeUnit {
+    Millis,
+    Micros,
+    Nanos,
+}
+
+/// How edges between `GEOGRAPHY` vertices are interpolated.
+@derive(Copy, Eq, Show)
+pub enum EdgeInterpolation {
+    Spherical,
+    Vincenty,
+    Thomas,
+    Andoyer,
+    Karney,
+}
+
+/// Meaning of a column or group beyond its physical type (`parquet.thrift` `LogicalType`).
+@derive(Eq, Show)
+pub enum LogicalType {
+    String,
+    Map,
+    List,
+    Enum,
+    Decimal { precision: i32, scale: i32 },
+    Date,
+    Time { utc: bool, unit: TimeUnit },
+    Timestamp { utc: bool, unit: TimeUnit },
+    Integer { bit_width: u8, signed: bool },
+    /// `UNKNOWN`: the column holds only nulls.
+    Null,
+    Json,
+    Bson,
+    Uuid,
+    Float16,
+    Variant { version: Option<i8> },
+    Geometry { crs: Option<str> },
+    Geography { crs: Option<str>, algorithm: Option<EdgeInterpolation> },
+    File,
+    FiniteVector { num_elements: i32 },
+    /// Only a `ConvertedType` exists for this one.
+    Interval,
+    /// An annotation this package doesn't know. Read the column by its physical type and ignore its
+    /// statistics.
+    Unrecognized,
+}
+
+// ConvertedType codes.
+priv const CONV_UTF8: i32 = 0
+priv const CONV_MAP: i32 = 1
+priv const CONV_MAP_KEY_VALUE: i32 = 2
+priv const CONV_LIST: i32 = 3
+priv const CONV_ENUM: i32 = 4
+priv const CONV_DECIMAL: i32 = 5
+priv const CONV_DATE: i32 = 6
+priv const CONV_TIME_MILLIS: i32 = 7
+priv const CONV_TIME_MICROS: i32 = 8
+priv const CONV_TIMESTAMP_MILLIS: i32 = 9
+priv const CONV_TIMESTAMP_MICROS: i32 = 10
+priv const CONV_UINT_8: i32 = 11
+priv const CONV_INT_8: i32 = 15
+priv const CONV_JSON: i32 = 19
+priv const CONV_BSON: i32 = 20
+priv const CONV_INTERVAL: i32 = 21
+
+/// Logical type for a legacy annotation, used when `logicalType` is absent.
+pub fn LogicalType.from_converted(code: i32, precision: Option<i32>, scale: Option<i32>) -> Option<LogicalType> {
+    if code == CONV_UTF8 { return .Some(.String) }
+    if code == CONV_MAP || code == CONV_MAP_KEY_VALUE { return .Some(.Map) }
+    if code == CONV_LIST { return .Some(.List) }
+    if code == CONV_ENUM { return .Some(.Enum) }
+    if code == CONV_DECIMAL {
+        return .Some(.Decimal { precision: precision ?? 0, scale: scale ?? 0 })
+    }
+    if code == CONV_DATE { return .Some(.Date) }
+    if code == CONV_TIME_MILLIS { return .Some(.Time { utc: true, unit: .Millis }) }
+    if code == CONV_TIME_MICROS { return .Some(.Time { utc: true, unit: .Micros }) }
+    if code == CONV_TIMESTAMP_MILLIS { return .Some(.Timestamp { utc: true, unit: .Millis }) }
+    if code == CONV_TIMESTAMP_MICROS { return .Some(.Timestamp { utc: true, unit: .Micros }) }
+    if code >= CONV_UINT_8 && code < CONV_INT_8 {
+        return .Some(.Integer { bit_width: 8u8 << (code - CONV_UINT_8).to_u8(), signed: false })
+    }
+    if code >= CONV_INT_8 && code < CONV_JSON {
+        return .Some(.Integer { bit_width: 8u8 << (code - CONV_INT_8).to_u8(), signed: true })
+    }
+    if code == CONV_JSON { return .Some(.Json) }
+    if code == CONV_BSON { return .Some(.Bson) }
+    if code == CONV_INTERVAL { return .Some(.Interval) }
+    .None
+}
+
+/// Legacy annotation to write beside a logical type, so that older readers understand the column.
+pub fn LogicalType.to_converted(lt: LogicalType) -> Option<i32> {
+    match lt {
+        .String => .Some(CONV_UTF8),
+        .Map => .Some(CONV_MAP),
+        .List | .FiniteVector { .. } => .Some(CONV_LIST),
+        .Enum => .Some(CONV_ENUM),
+        .Decimal { .. } => .Some(CONV_DECIMAL),
+        .Date => .Some(CONV_DATE),
+        .Time { unit, .. } => match unit {
+            .Millis => .Some(CONV_TIME_MILLIS),
+            .Micros => .Some(CONV_TIME_MICROS),
+            .Nanos => .None,
+        },
+        .Timestamp { unit, .. } => match unit {
+            .Millis => .Some(CONV_TIMESTAMP_MILLIS),
+            .Micros => .Some(CONV_TIMESTAMP_MICROS),
+            .Nanos => .None,
+        },
+        .Integer { bit_width, signed } => {
+            let base: i32 = if signed { CONV_INT_8 } else { CONV_UINT_8 }
+            if bit_width == 8 { .Some(base) }
+            else if bit_width == 16 { .Some(base + 1) }
+            else if bit_width == 32 { .Some(base + 2) }
+            else if bit_width == 64 { .Some(base + 3) }
+            else { .None }
+        },
+        .Json => .Some(CONV_JSON),
+        .Bson => .Some(CONV_BSON),
+        .Interval => .Some(CONV_INTERVAL),
+        .Null | .Uuid | .Float16 | .Variant { .. } | .Geometry { .. } | .Geography { .. } | .File | .Unrecognized => .None,
+    }
+}
+
+/// Whether the annotation may sit on a leaf of this physical type. `false` also covers annotations
+/// that belong on a group.
+pub fn LogicalType.fits(lt: LogicalType, pt: PhysicalType, type_length: i32) -> bool {
+    match lt {
+        .String | .Enum | .Json | .Bson | .Geometry { .. } | .Geography { .. } => pt == .ByteArray,
+        .Decimal { precision, scale } => {
+            if precision <= 0 || scale < 0 || scale > precision { return false }
+            match pt {
+                .Int32 => precision <= 9,
+                .Int64 => precision <= 18,
+                .ByteArray => true,
+                .FixedLenByteArray => type_length > 0 && precision.to_u64() <= max_decimal_digits(type_length.to_u64()),
+                _ => false,
+            }
+        },
+        .Date => pt == .Int32,
+        .Time { unit, .. } => if unit is .Millis { pt == .Int32 } else { pt == .Int64 },
+        .Timestamp { .. } => pt == .Int64 || (pt == .FixedLenByteArray && type_length == 12),
+        .Integer { bit_width, .. } => {
+            if bit_width == 64 { pt == .Int64 }
+            else { pt == .Int32 && (bit_width == 8 || bit_width == 16 || bit_width == 32) }
+        },
+        .Null => true,
+        .Uuid => pt == .FixedLenByteArray && type_length == 16,
+        .Float16 => pt == .FixedLenByteArray && type_length == 2,
+        .Interval => pt == .FixedLenByteArray && type_length == 12,
+        .Map | .List | .Variant { .. } | .File | .FiniteVector { .. } | .Unrecognized => false,
+    }
+}
+
+/// Decimal digits an `n`-byte two's-complement integer can always hold:
+/// `floor(log10(2^(8n - 1) - 1))`.
+priv fn max_decimal_digits(n: u64) -> u64 {
+    // log10(2) as a fraction, exact enough for every array length below 2^27 bytes.
+    let bits: u64 = std.num.min(n, 134217728) * 8 - 1
+    bits * 30102999566 / 100000000000
+}
+
+priv fn read_time_unit(data: [u8], mut cur: ThriftCursor, depth: u64) -> Option<TimeUnit> fails { Error } {
+    let unit: Option<TimeUnit> = .None
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return unit
+        }
+        if fh.field_id == 1 { unit = .Some(.Millis) }
+        else if fh.field_id == 2 { unit = .Some(.Micros) }
+        else if fh.field_id == 3 { unit = .Some(.Nanos) }
+        thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+    }
+}
+
+/// Fields any logical type struct can carry. Each type uses the ones it declares.
+priv struct LogicalFields {
+    priv first_i32: Option<i32> = .None,
+    priv second_i32: Option<i32> = .None,
+    priv first_i8: Option<i8> = .None,
+    priv first_bool: Option<bool> = .None,
+    priv second_bool: Option<bool> = .None,
+    priv text: Option<str> = .None,
+    priv unit: Option<TimeUnit> = .None,
+}
+
+priv fn read_logical_fields(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalFields fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let f = LogicalFields {}
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        let wt = fh.wire_type
+        if wt == CT_STOP {
+            return f
+        }
+        let is_bool: bool = wt == CT_BOOL_TRUE || wt == CT_BOOL_FALSE
+        if fh.field_id == 1 && wt == CT_I32 {
+            f.first_i32 = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 1 && wt == CT_BYTE {
+            f.first_i8 = .Some(thrift_read_u8(data, mut cur)?.to_i8())
+        } else if fh.field_id == 1 && is_bool {
+            f.first_bool = .Some(wt == CT_BOOL_TRUE)
+        } else if fh.field_id == 1 && wt == CT_BINARY {
+            f.text = .Some(thrift_read_str(data, mut cur)?)
+        } else if fh.field_id == 2 && wt == CT_I32 {
+            f.second_i32 = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 2 && is_bool {
+            f.second_bool = .Some(wt == CT_BOOL_TRUE)
+        } else if fh.field_id == 2 && wt == CT_STRUCT {
+            f.unit = read_time_unit(data, mut cur, depth + 1)?
+        } else {
+            thrift_skip_field(data, mut cur, wt, depth + 1)?
+        }
+    }
+}
+
+priv fn edge_interpolation_from_i32(code: i32) -> Option<EdgeInterpolation> {
+    if code == 0 { return .Some(.Spherical) }
+    if code == 1 { return .Some(.Vincenty) }
+    if code == 2 { return .Some(.Thomas) }
+    if code == 3 { return .Some(.Andoyer) }
+    if code == 4 { return .Some(.Karney) }
+    .None
+}
+
+priv fn edge_interpolation_code(e: EdgeInterpolation) -> i32 {
+    match e {
+        .Spherical => 0,
+        .Vincenty => 1,
+        .Thomas => 2,
+        .Andoyer => 3,
+        .Karney => 4,
+    }
+}
+
+/// Build the logical type for union member `id`. Missing required fields and unknown members give
+/// `Unrecognized`, because the spec asks readers to fall back to the physical type.
+priv fn logical_from_fields(id: i16, move f: LogicalFields) -> LogicalType {
+    if id == 1 { return .String }
+    if id == 2 { return .Map }
+    if id == 3 { return .List }
+    if id == 4 { return .Enum }
+    if id == 5 {
+        let .Some(precision) = f.second_i32 else { return .Unrecognized }
+        return .Decimal { precision, scale: f.first_i32 ?? 0 }
+    }
+    if id == 6 { return .Date }
+    if id == 7 || id == 8 {
+        let .Some(utc) = f.first_bool else { return .Unrecognized }
+        let .Some(unit) = f.unit else { return .Unrecognized }
+        return if id == 7 { .Time { utc, unit } } else { .Timestamp { utc, unit } }
+    }
+    if id == 10 {
+        let .Some(width) = f.first_i8 else { return .Unrecognized }
+        let .Some(signed) = f.second_bool else { return .Unrecognized }
+        return .Integer { bit_width: width.to_u8(), signed }
+    }
+    if id == 11 { return .Null }
+    if id == 12 { return .Json }
+    if id == 13 { return .Bson }
+    if id == 14 { return .Uuid }
+    if id == 15 { return .Float16 }
+    if id == 16 { return .Variant { version: f.first_i8 } }
+    if id == 17 { return .Geometry { crs: f.text.clone() } }
+    if id == 18 {
+        let algorithm: Option<EdgeInterpolation> = match f.second_i32 {
+            .Some(code) => {
+                let .Some(known) = edge_interpolation_from_i32(code) else { return .Unrecognized }
+                .Some(known)
+            },
+            .None => .None,
+        }
+        return .Geography { crs: f.text.clone(), algorithm }
+    }
+    if id == 19 { return .File }
+    if id == 20 {
+        let .Some(n) = f.first_i32 else { return .Unrecognized }
+        return .FiniteVector { num_elements: n }
+    }
+    .Unrecognized
+}
+
+/// Decode the `LogicalType` union after its field header.
+priv fn read_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalType fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let lt: LogicalType = .Unrecognized
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return lt
+        }
+        if fh.wire_type == CT_STRUCT {
+            lt = logical_from_fields(fh.field_id, read_logical_fields(data, mut cur, depth + 1)?)
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
+priv fn write_time_type(mut out: Vec<u8>, mut last_id: i16, id: i16, utc: bool, unit: TimeUnit) {
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    let inner: i16 = 0
+    thrift_write_bool(mut out, mut inner, 1, utc)
+    thrift_write_field(mut out, mut inner, 2, CT_STRUCT)
+    let member: i16 = 0
+    let unit_id: i16 = match unit { .Millis => 1, .Micros => 2, .Nanos => 3 }
+    thrift_write_empty_struct(mut out, mut member, unit_id)
+    thrift_write_stop(mut out)
+    thrift_write_stop(mut out)
+}
+
+/// Append the `LogicalType` union as field `id`. `Interval` and `Unrecognized` have no Thrift form,
+/// so nothing is written for them.
+priv fn write_logical_type(mut out: Vec<u8>, mut last_id: i16, id: i16, lt: LogicalType) {
+    if lt is .Interval | .Unrecognized {
+        return
+    }
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    let u: i16 = 0
+    match lt {
+        .String => thrift_write_empty_struct(mut out, mut u, 1),
+        .Map => thrift_write_empty_struct(mut out, mut u, 2),
+        .List => thrift_write_empty_struct(mut out, mut u, 3),
+        .Enum => thrift_write_empty_struct(mut out, mut u, 4),
+        .Decimal { precision, scale } => {
+            thrift_write_field(mut out, mut u, 5, CT_STRUCT)
+            let f: i16 = 0
+            thrift_write_i32(mut out, mut f, 1, scale)
+            thrift_write_i32(mut out, mut f, 2, precision)
+            thrift_write_stop(mut out)
+        },
+        .Date => thrift_write_empty_struct(mut out, mut u, 6),
+        .Time { utc, unit } => write_time_type(mut out, mut u, 7, utc, unit),
+        .Timestamp { utc, unit } => write_time_type(mut out, mut u, 8, utc, unit),
+        .Integer { bit_width, signed } => {
+            thrift_write_field(mut out, mut u, 10, CT_STRUCT)
+            let f: i16 = 0
+            thrift_write_i8(mut out, mut f, 1, bit_width.to_i8())
+            thrift_write_bool(mut out, mut f, 2, signed)
+            thrift_write_stop(mut out)
+        },
+        .Null => thrift_write_empty_struct(mut out, mut u, 11),
+        .Json => thrift_write_empty_struct(mut out, mut u, 12),
+        .Bson => thrift_write_empty_struct(mut out, mut u, 13),
+        .Uuid => thrift_write_empty_struct(mut out, mut u, 14),
+        .Float16 => thrift_write_empty_struct(mut out, mut u, 15),
+        .Variant { version } => {
+            thrift_write_field(mut out, mut u, 16, CT_STRUCT)
+            let f: i16 = 0
+            if version is .Some(v) {
+                thrift_write_i8(mut out, mut f, 1, v)
+            }
+            thrift_write_stop(mut out)
+        },
+        .Geometry { crs } => {
+            thrift_write_field(mut out, mut u, 17, CT_STRUCT)
+            let f: i16 = 0
+            if crs is .Some(text) {
+                thrift_write_bytes(mut out, mut f, 1, text)
+            }
+            thrift_write_stop(mut out)
+        },
+        .Geography { crs, algorithm } => {
+            thrift_write_field(mut out, mut u, 18, CT_STRUCT)
+            let f: i16 = 0
+            if crs is .Some(text) {
+                thrift_write_bytes(mut out, mut f, 1, text)
+            }
+            if algorithm is .Some(a) {
+                thrift_write_i32(mut out, mut f, 2, edge_interpolation_code(a))
+            }
+            thrift_write_stop(mut out)
+        },
+        .File => thrift_write_empty_struct(mut out, mut u, 19),
+        .FiniteVector { num_elements } => {
+            thrift_write_field(mut out, mut u, 20, CT_STRUCT)
+            let f: i16 = 0
+            thrift_write_i32(mut out, mut f, 1, num_elements)
+            thrift_write_stop(mut out)
+        },
+        .Interval | .Unrecognized => {},
+    }
+    thrift_write_stop(mut out)
+}

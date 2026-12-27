@@ -1,0 +1,37 @@
+/// Text form of decoded columns, for tests and for comparison with other readers.
+namespace parquet
+
+priv fn push_value_text(v: Values, i: u64, mut out: std.bytes.Bytes) {
+    match v.phys_type {
+        .Boolean => out.push_byte(if v.bools[i] { '1' } else { '0' }),
+        .Int32 => out.push_i64(v.i32s[i].to_i64()),
+        .Int64 => out.push_i64(v.i64s[i]),
+        .Float => out.push_hex(v.f32s[i].to_bits().to_u64(), 8, .Lower),
+        .Double => out.push_hex(v.f64s[i].to_bits(), 16, .Lower),
+        .ByteArray | .FixedLenByteArray | .Int96 => {
+            out.push_byte('x')
+            for b in v.bytes_at(i) { out.push_hex(b.to_u64(), 2, .Lower) }
+        },
+    }
+}
+
+/// Append each slot after a space. Integers are decimal, floats are their bits in hex, and byte
+/// strings are `x` and hex. A null is `n` and its definition level. A repeated column puts the
+/// repetition level and `/` first.
+pub fn Column.push_text(c: Column, mut out: std.bytes.Bytes) {
+    let value: u64 = 0
+    for i in 0..c.num_slots() {
+        out.push_byte(' ')
+        if c.max_rep > 0 {
+            out.push_u64(c.rep_levels[i].to_u64())
+            out.push_byte('/')
+        }
+        if c.max_def > 0 && c.def_levels[i].to_u64() != c.max_def {
+            out.push_byte('n')
+            out.push_u64(c.def_levels[i].to_u64())
+        } else {
+            push_value_text(c.values, value, mut out)
+            value += 1
+        }
+    }
+}

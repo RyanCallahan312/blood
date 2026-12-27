@@ -1,0 +1,126 @@
+/// Apache Thrift TCompactProtocol encoder for Parquet metadata, page headers and indexes.
+namespace parquet
+
+/// Append an unsigned LEB128 varint.
+@inline
+@overflow(wrap)
+priv fn thrift_write_uvarint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 0x80 {
+        out.push_byte((v & 0x7f).to_u8() | 0x80)
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Map a signed integer to the unsigned ZigZag form.
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_from_i64(n: i64) -> u64 {
+    (n.to_u64() << 1) ^ (n >> 63).to_u64()
+}
+
+/// Append a field header for `id`, using the one-byte delta form when it fits.
+priv fn thrift_write_field(mut out: Vec<u8>, mut last_id: i16, id: i16, wire_type: u8) {
+    let delta: i32 = id.to_i32() - last_id.to_i32()
+    if delta > 0 && delta <= 15 {
+        out.push_byte((delta.to_u8() << 4) | wire_type)
+    } else {
+        out.push_byte(wire_type)
+        thrift_write_uvarint(mut out, zigzag_from_i64(id.to_i64()))
+    }
+    last_id = id
+}
+
+priv fn thrift_write_i32(mut out: Vec<u8>, mut last_id: i16, id: i16, value: i32) {
+    thrift_write_field(mut out, mut last_id, id, CT_I32)
+    thrift_write_uvarint(mut out, zigzag_from_i64(value.to_i64()))
+}
+
+priv fn thrift_write_i64(mut out: Vec<u8>, mut last_id: i16, id: i16, value: i64) {
+    thrift_write_field(mut out, mut last_id, id, CT_I64)
+    thrift_write_uvarint(mut out, zigzag_from_i64(value))
+}
+
+priv fn thrift_write_i16(mut out: Vec<u8>, mut last_id: i16, id: i16, value: i16) {
+    thrift_write_field(mut out, mut last_id, id, CT_I16)
+    thrift_write_uvarint(mut out, zigzag_from_i64(value.to_i64()))
+}
+
+priv fn thrift_write_i8(mut out: Vec<u8>, mut last_id: i16, id: i16, value: i8) {
+    thrift_write_field(mut out, mut last_id, id, CT_BYTE)
+    out.push_byte(value.to_u8())
+}
+
+priv fn thrift_write_f64(mut out: Vec<u8>, mut last_id: i16, id: i16, value: f64) {
+    thrift_write_field(mut out, mut last_id, id, CT_DOUBLE)
+    out.push_u64_le(value.to_bits())
+}
+
+priv fn thrift_write_bool(mut out: Vec<u8>, mut last_id: i16, id: i16, value: bool) {
+    thrift_write_field(mut out, mut last_id, id, if value { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+/// Append a length-prefixed byte string without a field header, as list elements are written.
+priv fn thrift_write_raw_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    thrift_write_uvarint(mut out, bytes.len())
+    out.push_bytes(bytes)
+}
+
+priv fn thrift_write_bytes(mut out: Vec<u8>, mut last_id: i16, id: i16, bytes: [u8]) {
+    thrift_write_field(mut out, mut last_id, id, CT_BINARY)
+    thrift_write_raw_bytes(mut out, bytes)
+}
+
+/// Append a list field header. The caller writes the elements.
+priv fn thrift_write_list(mut out: Vec<u8>, mut last_id: i16, id: i16, elem_type: u8, count: u64) {
+    thrift_write_field(mut out, mut last_id, id, CT_LIST)
+    if count < 15 {
+        out.push_byte((count.to_u8() << 4) | elem_type)
+    } else {
+        out.push_byte(0xf0 | elem_type)
+        thrift_write_uvarint(mut out, count)
+    }
+}
+
+priv fn thrift_write_i64_list(mut out: Vec<u8>, mut last_id: i16, id: i16, values: [i64]) {
+    thrift_write_list(mut out, mut last_id, id, CT_I64, values.len())
+    for v in values {
+        thrift_write_uvarint(mut out, zigzag_from_i64(v))
+    }
+}
+
+/// End the current struct.
+@inline
+priv fn thrift_write_stop(mut out: Vec<u8>) {
+    out.push_byte(CT_STOP)
+}
+
+/// Append an empty struct field, the form of every marker type in `parquet.thrift`.
+priv fn thrift_write_empty_struct(mut out: Vec<u8>, mut last_id: i16, id: i16) {
+    thrift_write_field(mut out, mut last_id, id, CT_STRUCT)
+    thrift_write_stop(mut out)
+}
+
+/// Read a `list<i64>` body after its field header.
+priv fn thrift_read_i64_list(data: [u8], mut cur: ThriftCursor) -> Vec<i64> fails { Error } {
+    let (et, cnt) = thrift_read_list_header(data, mut cur)?
+    if cnt > 0 && et != CT_I64 {
+        fail .InvalidThrift
+    }
+    let out: Vec<i64> = Vec.with_capacity(capped_reserve(cnt))
+    for _ in 0..cnt {
+        out.push(thrift_read_i64(data, mut cur)?)
+    }
+    out
+}
+
+/// Read a little-endian IEEE 754 double field.
+priv fn thrift_read_f64(data: [u8], mut cur: ThriftCursor) -> f64 fails { Error } {
+    if cur.pos > cur.end || cur.end - cur.pos < 8 || cur.pos + 8 > data.len() {
+        fail .Truncated
+    }
+    let v = std.f64.from_bits(std.bytes.load_u64_le(data, cur.pos))
+    cur.pos += 8
+    v
+}

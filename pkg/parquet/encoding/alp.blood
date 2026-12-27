@@ -1,0 +1,105 @@
+/// ALP: floating-point values stored as scaled decimal integers, with exceptions kept verbatim.
+namespace parquet
+
+// Correctly rounded powers of ten. The format forbids computing them at runtime.
+priv const POW10_F64: [u64; 19] = [0x3ff0000000000000, 0x4024000000000000, 0x4059000000000000, 0x408f400000000000, 0x40c3880000000000, 0x40f86a0000000000, 0x412e848000000000, 0x416312d000000000, 0x4197d78400000000, 0x41cdcd6500000000, 0x4202a05f20000000, 0x42374876e8000000, 0x426d1a94a2000000, 0x42a2309ce5400000, 0x42d6bcc41e900000, 0x430c6bf526340000, 0x4341c37937e08000, 0x4376345785d8a000, 0x43abc16d674ec800]
+priv const NEG_POW10_F64: [u64; 19] = [0x3ff0000000000000, 0x3fb999999999999a, 0x3f847ae147ae147b, 0x3f50624dd2f1a9fc, 0x3f1a36e2eb1c432d, 0x3ee4f8b588e368f1, 0x3eb0c6f7a0b5ed8d, 0x3e7ad7f29abcaf48, 0x3e45798ee2308c3a, 0x3e112e0be826d695, 0x3ddb7cdfd9d7bdbb, 0x3da5fd7fe1796495, 0x3d719799812dea11, 0x3d3c25c268497682, 0x3d06849b86a12b9b, 0x3cd203af9ee75616, 0x3c9cd2b297d889bc, 0x3c670ef54646d497, 0x3c32725dd1d243ac]
+priv const POW10_F32: [u32; 11] = [0x3f800000, 0x41200000, 0x42c80000, 0x447a0000, 0x461c4000, 0x47c35000, 0x49742400, 0x4b189680, 0x4cbebc20, 0x4e6e6b28, 0x501502f9]
+priv const NEG_POW10_F32: [u32; 11] = [0x3f800000, 0x3dcccccd, 0x3c23d70a, 0x3a83126f, 0x38d1b717, 0x3727c5ac, 0x358637bd, 0x33d6bf95, 0x322bcc77, 0x3089705f, 0x2edbe6ff]
+
+/// Read `width` bits (0 to 64) starting at `bit`, least significant bit first. The caller checks that
+/// they lie inside `src`.
+@inline(always)
+@overflow(wrap)
+priv fn read_bits(src: [u8], bit: u64, width: u64) -> u64 {
+    if width == 0 { return 0 }
+    let at: u64 = bit >> 3
+    let shift: u64 = bit & 7
+    let mask: u64 = if width == 64 { std.u64.MAX } else { (1u64 << width) - 1 }
+    if src.len() - at >= 9 {
+        let low: u64 = std.bytes.load_u64_le(src, at) >> shift
+        if shift + width <= 64 { return low & mask }
+        return (low | (src[at + 8].to_u64() << (64 - shift))) & mask
+    }
+    let value: u64 = 0
+    let got: u64 = 0
+    let p: u64 = at
+    while got < shift + width {
+        let b: u64 = src[p].to_u64()
+        if got >= shift { value |= b << (got - shift) } else { value |= b >> shift }
+        got += 8
+        p += 1
+    }
+    value & mask
+}
+
+/// Append `count` FLOAT or DOUBLE values.
+@overflow(wrap)
+priv fn decode_alp(src: [u8], count: u64, mut out: Values) fails { Error } {
+    let is_f32: bool = out.phys_type == .Float
+    if !is_f32 && out.phys_type != .Double { fail .UnsupportedEncoding { code: 10 } }
+    if src.len() < 7 { fail .Truncated }
+    // Mode 0 is ALP, and integer encoding 0 is frame of reference with bit packing.
+    if src[0] != 0 || src[1] != 0 || src[2] < 3 || src[2] > 15 { fail .InvalidEncoding { encoding: .Alp } }
+    if std.bytes.load_u32_le(src, 3).to_u64() != count { fail .InvalidEncoding { encoding: .Alp } }
+    let vector_size: u64 = 1u64 << src[2].to_u64()
+    let num_vectors: u64 = (count + vector_size - 1) / vector_size
+    let body: [u8] = src[7..src.len()]
+    if num_vectors > body.len() / 4 { fail .Truncated }
+    let value_size: u64 = if is_f32 { 4 } else { 8 }
+    let header_size: u64 = 5 + value_size
+    let max_exponent: u8 = if is_f32 { 10 } else { 18 }
+    let expected: u64 = num_vectors * 4
+    for v in 0..num_vectors {
+        let start: u64 = std.bytes.load_u32_le(body, v * 4).to_u64()
+        if start != expected { fail .InvalidEncoding { encoding: .Alp } }
+        if start > body.len() || header_size > body.len() - start { fail .Truncated }
+        let head: [u8] = body[start..body.len()]
+        let n: u64 = std.num.min(vector_size, count - v * vector_size)
+        let exponent: u8 = head[0]
+        let factor: u8 = head[1]
+        let exceptions: u64 = std.bytes.load_u16_le(head, 2).to_u64()
+        let width: u64 = head[4 + value_size].to_u64()
+        if exponent > max_exponent || factor > exponent || width > value_size * 8 || exceptions > n {
+            fail .InvalidEncoding { encoding: .Alp }
+        }
+        let packed: u64 = (n * width + 7) / 8
+        let size: u64 = header_size + packed + exceptions * (2 + value_size)
+        if size > head.len() { fail .Truncated }
+        expected = start + size
+        let bits: [u8] = head[header_size..header_size + packed]
+        let positions: u64 = header_size + packed
+        let originals: u64 = positions + exceptions * 2
+        if is_f32 {
+            let frame: i32 = std.bytes.load_i32_le(head, 4)
+            let up: f32 = std.f32.from_bits(POW10_F32[factor.to_u64()])
+            let down: f32 = std.f32.from_bits(NEG_POW10_F32[exponent.to_u64()])
+            let base: u64 = out.f32s.len()
+            out.f32s.reserve(n)
+            for i in 0..n {
+                let whole: i32 = frame + read_bits(bits, i * width, width).to_i32()
+                out.f32s.push(whole.to_f32() * up * down)
+            }
+            for k in 0..exceptions {
+                let at: u64 = std.bytes.load_u16_le(head, positions + k * 2).to_u64()
+                if at >= n { fail .InvalidEncoding { encoding: .Alp } }
+                out.f32s[base + at] = std.f32.from_bits(std.bytes.load_u32_le(head, originals + k * 4))
+            }
+        } else {
+            let frame: i64 = std.bytes.load_i64_le(head, 4)
+            let up: f64 = std.f64.from_bits(POW10_F64[factor.to_u64()])
+            let down: f64 = std.f64.from_bits(NEG_POW10_F64[exponent.to_u64()])
+            let base: u64 = out.f64s.len()
+            out.f64s.reserve(n)
+            for i in 0..n {
+                let whole: i64 = frame + read_bits(bits, i * width, width).to_i64()
+                out.f64s.push(whole.to_f64() * up * down)
+            }
+            for k in 0..exceptions {
+                let at: u64 = std.bytes.load_u16_le(head, positions + k * 2).to_u64()
+                if at >= n { fail .InvalidEncoding { encoding: .Alp } }
+                out.f64s[base + at] = std.f64.from_bits(std.bytes.load_u64_le(head, originals + k * 8))
+            }
+        }
+    }
+}

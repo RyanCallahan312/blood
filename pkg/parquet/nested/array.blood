@@ -1,0 +1,202 @@
+/// Nested columnar arrays, assembled from the levels of leaf columns.
+namespace parquet
+
+/// Data for one schema node. Structs, lists and maps keep their children in `children`.
+@derive(Eq, Show)
+pub struct Array {
+    /// Index into `SchemaTree.nodes`.
+    pub node: u64,
+    pub len: u64 = 0,
+    /// Whether each entry is present, or empty when all are.
+    pub validity: Vec<bool> = [],
+    /// Entry `i` of a list or map covers items `offsets[i]..offsets[i + 1]` of its children.
+    pub offsets: Vec<u64> = [],
+    /// Values of a leaf. Nulls take no space here.
+    pub values: Option<Values> = .None,
+    pub children: Vec<Array> = [],
+}
+
+pub fn Array.is_valid(a: Array, i: u64) -> bool {
+    a.validity.is_empty() || a.validity[i]
+}
+
+/// Columns of one row group, or of the rows selected from it.
+@derive(Eq, Show)
+pub struct Table {
+    pub tree: SchemaTree,
+    /// One array for each root of `tree`.
+    pub columns: Vec<Array>,
+    pub num_rows: u64,
+}
+
+/// Assemble a node from its leaf columns. `columns` is indexed by leaf number, and each column is
+/// moved out as it's used.
+priv fn assemble_node(tree: SchemaTree, node: u64, num_rows: u64, mut columns: Vec<Option<Column>>) -> Array fails { Error } {
+    let n = tree.nodes[node]
+    let out = Array { node }
+    let .Some(leaf) = tree.first_leaf(node) else {
+        // A group without columns has no levels to tell how many entries it has.
+        fail .UnsupportedSchema { msg: "group without columns" }
+    }
+    if leaf >= columns.len() { fail .InvalidLevels }
+    {
+        let .Some(c) = columns[leaf] else { fail .InvalidArgument { msg: "a column of this field wasn't read" } }
+        read_layout(c, n, num_rows, mut out)
+    }
+    if n.kind is .Leaf(_) {
+        let taken = std.mem.take(mut columns[leaf])
+        if move taken is .Some(c) { out.values = .Some(move c.values) }
+        return out
+    }
+    for k in n.children {
+        out.children.push(assemble_node(tree, k, num_rows, mut columns)?)
+    }
+    let expected: u64 = if n.kind is .Struct { out.len } else { out.offsets[out.len] }
+    for child in out.children {
+        if child.len != expected { fail .InvalidLevels }
+    }
+    out
+}
+
+/// Read a node's validity and offsets from the levels of any column under it.
+priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
+    let is_list: bool = n.kind is .List | .Map
+    if c.max_def == 0 && c.max_rep == 0 {
+        out.len = num_rows
+        return
+    }
+    let slots: u64 = c.num_slots()
+    let items: u64 = 0
+    let any_null: bool = false
+    for i in 0..slots {
+        let def: u64 = if c.max_def > 0 { c.def_levels[i].to_u64() } else { 0 }
+        let rep: u64 = if c.max_rep > 0 { c.rep_levels[i].to_u64() } else { 0 }
+        if rep <= n.entry_rep && def >= n.entry_def {
+            let present: bool = def >= n.def_level
+            if n.nullable { out.validity.push(present) }
+            any_null = any_null || !present
+            if is_list { out.offsets.push(items) }
+            out.len += 1
+        }
+        if is_list && rep <= n.item_rep && def >= n.item_def { items += 1 }
+    }
+    if is_list { out.offsets.push(items) }
+    if !any_null { out.validity.clear() }
+}
+
+/// Assemble top-level fields from their leaf columns, indexed by leaf number. A field is left out
+/// unless all of its columns are present.
+pub fn assemble(meta: FileMetaData, move columns: Vec<Option<Column>>, num_rows: u64) -> Table fails { Error } {
+    let tree = SchemaTree.from_metadata(meta)?
+    let present: Vec<bool> = [c.is_some() for c in columns]
+    let kept: Vec<u64> = []
+    let arrays: Vec<Array> = []
+    for root in tree.roots {
+        if !tree.has_all_leaves(root, present) { continue }
+        let a = assemble_node(tree, root, num_rows, mut columns)?
+        if a.len != num_rows { fail .InvalidLevels }
+        kept.push(root)
+        arrays.push(move a)
+    }
+    tree.roots = move kept
+    Table { tree: move tree, columns: move arrays, num_rows }
+}
+
+priv fn SchemaTree.has_all_leaves(t: SchemaTree, node: u64, present: Vec<bool>) -> bool {
+    if t.nodes[node].kind is .Leaf(leaf) { return leaf < present.len() && present[leaf] }
+    for c in t.nodes[node].children {
+        if !t.has_all_leaves(c, present) { return false }
+    }
+    t.nodes[node].children.len() > 0
+}
+
+/// Read top-level fields of a row group from a file held in memory. `fields` names them, or is empty
+/// for all.
+pub fn read_table(
+    file: [u8],
+    meta: FileMetaData,
+    row_group: u64,
+    fields: [str],
+    options: ReadOptions,
+) -> Table fails { Error } {
+    for name in fields {
+        let found: bool = false
+        for leaf in meta.leaves { found = found || leaf.path[0] == name }
+        if !found { fail .ColumnNotFound { name: name.clone() } }
+    }
+    let columns: Vec<Option<Column>> = []
+    let num_rows: u64 = 0
+    for i in 0..meta.leaves.len() {
+        let wanted: bool = fields.len() == 0
+        for name in fields { wanted = wanted || meta.leaves[i].path[0] == name }
+        if !wanted {
+            columns.push(.None)
+            continue
+        }
+        let c = read_column(file, meta, row_group, i, options.clone())?
+        num_rows = c.num_rows
+        columns.push(.Some(move c))
+    }
+    assemble(meta, move columns, num_rows)?
+}
+
+/// Append one entry. `ranks` holds, for each leaf node with nulls, the values before each entry.
+priv fn push_entry_text(t: Table, a: Array, i: u64, ranks: Vec<Vec<u64>>, mut out: std.bytes.Bytes) {
+    if !a.is_valid(i) {
+        out.push_byte('n')
+        return
+    }
+    let n = t.tree.nodes[a.node]
+    match n.kind {
+        .Leaf(_) => {
+            if a.values is .Some(v) {
+                let at: u64 = if a.validity.is_empty() { i } else { ranks[a.node][i] }
+                push_value_text(v, at, mut out)
+            }
+        },
+        .Struct => {
+            out.push_byte('{')
+            for k in 0..a.children.len() {
+                if k > 0 { out.push_byte(',') }
+                push_entry_text(t, a.children[k], i, ranks, mut out)
+            }
+            out.push_byte('}')
+        },
+        .List | .Map => {
+            out.push_byte('[')
+            for j in a.offsets[i]..a.offsets[i + 1] {
+                if j > a.offsets[i] { out.push_byte(',') }
+                for k in 0..a.children.len() {
+                    if k > 0 { out.push_byte(':') }
+                    push_entry_text(t, a.children[k], j, ranks, mut out)
+                }
+            }
+            out.push_byte(']')
+        },
+    }
+}
+
+priv fn collect_ranks(a: Array, mut ranks: Vec<Vec<u64>>) {
+    if a.values is .Some(_) {
+        let before: u64 = 0
+        for valid in a.validity {
+            ranks[a.node].push(before)
+            if valid { before += 1 }
+        }
+    }
+    for c in a.children { collect_ranks(c, mut ranks) }
+}
+
+/// Append each row on its own line: `{..}` for a struct, `[..]` for a list or map, `k:v` for a map
+/// entry, `n` for null, and leaf values as `Column.push_text` writes them.
+pub fn Table.push_text(t: Table, mut out: std.bytes.Bytes) {
+    let ranks: Vec<Vec<u64>> = [[] for _ in t.tree.nodes]
+    for a in t.columns { collect_ranks(a, mut ranks) }
+    for i in 0..t.num_rows {
+        for k in 0..t.columns.len() {
+            if k > 0 { out.push_byte(' ') }
+            push_entry_text(t, t.columns[k], i, ranks, mut out)
+        }
+        out.push_byte('\n')
+    }
+}

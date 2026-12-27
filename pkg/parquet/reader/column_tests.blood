@@ -1,0 +1,30 @@
+namespace parquet
+
+test "only parquet-mr before 1.2.9 leaves out the dictionary header" {
+    assert omits_dictionary_header(.Some("parquet-mr"))
+    assert omits_dictionary_header(.Some("parquet-mr version 1.2.8 (build 1)"))
+    assert !omits_dictionary_header(.Some("parquet-mr version 1.2.9"))
+    assert !omits_dictionary_header(.Some("parquet-mr version 1.13.1 (build 0)"))
+    assert !omits_dictionary_header(.Some("parquet-cpp version 1.0.0"))
+    assert !omits_dictionary_header(.None)
+}
+
+test "row ranges have to be sorted, separate and non-empty" {
+    check_row_ranges([RowRange { start: 0, end: 2 }, RowRange { start: 2, end: 3 }])?
+    assert (try check_row_ranges([RowRange { start: 1, end: 1 }])) is .Err(.InvalidArgument(_))
+    assert (try check_row_ranges([RowRange { start: 2, end: 4 }, RowRange { start: 3, end: 5 }])) is .Err(.InvalidArgument(_))
+}
+
+test "selecting rows keeps repeated values with their row" {
+    let c = Column { values: Values.new(.Int32, 0), max_def: 1, max_rep: 1, num_rows: 3 }
+    // Rows: [1, 2], [], [3, 4, 5]
+    c.values.i32s = [1, 2, 3, 4, 5]
+    c.def_levels = [1, 1, 0, 1, 1, 1]
+    c.rep_levels = [0, 1, 0, 0, 1, 1]
+    let out = Column { values: Values.new(.Int32, 0), max_def: 1, max_rep: 1 }
+    append_rows(c, 10, [RowRange { start: 11, end: 20 }], mut out)
+    assert out.num_rows == 2
+    assert out.values.i32s == [3, 4, 5]
+    assert out.def_levels == [0, 1, 1, 1]
+    assert out.rep_levels == [0, 0, 1, 1]
+}

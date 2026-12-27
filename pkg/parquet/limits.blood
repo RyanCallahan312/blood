@@ -1,0 +1,40 @@
+/// Size limits applied to untrusted input.
+namespace parquet
+
+/// Bounds a reader enforces before it allocates. The defaults suit untrusted files; raise a field to
+/// read a valid file that exceeds it.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Largest footer, in bytes.
+    pub max_footer_bytes: u64 = 134217728,
+    /// Largest page, compressed or not, in bytes. The format can't express more than `i32.MAX`.
+    pub max_page_bytes: u64 = 67108864,
+    /// Most values in one page.
+    pub max_page_values: u64 = 16777216,
+    /// Most rows in one row group.
+    pub max_row_group_rows: u64 = 67108864,
+    /// Most values in one column chunk. Repeated columns can hold more values than rows.
+    pub max_chunk_values: u64 = 268435456,
+    /// Most decoded bytes one column read may produce.
+    pub max_column_bytes: u64 = 4294967296,
+    /// Largest bloom filter bitset, in bytes.
+    pub max_bloom_bytes: u64 = 134217728,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Limits set by the format itself, for files the caller trusts.
+pub fn Limits.format_maximum() -> Limits {
+    let i32_max: u64 = 2147483647
+    Limits {
+        max_footer_bytes: i32_max,
+        max_page_bytes: i32_max,
+        max_page_values: i32_max,
+        max_row_group_rows: std.i64.MAX.to_u64(),
+        max_chunk_values: std.i64.MAX.to_u64(),
+        max_column_bytes: std.i64.MAX.to_u64(),
+        max_bloom_bytes: i32_max,
+    }
+}

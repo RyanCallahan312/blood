@@ -100,6 +100,7 @@ pub enum Encoding {
     DeltaByteArray,
     RleDictionary,
     ByteStreamSplit,
+    Alp,
 }
 
 priv fn encoding_from_i32(code: i32) -> Encoding fails { Error } {
@@ -112,6 +113,7 @@ priv fn encoding_from_i32(code: i32) -> Encoding fails { Error } {
     if code == 7 { return .DeltaByteArray }
     if code == 8 { return .RleDictionary }
     if code == 9 { return .ByteStreamSplit }
+    if code == 10 { return .Alp }
     fail .UnsupportedEncoding { code: code }
 }
 
@@ -126,6 +128,7 @@ priv fn encoding_code(enc: Encoding) -> i32 {
         .DeltaByteArray => 7,
         .RleDictionary => 8,
         .ByteStreamSplit => 9,
+        .Alp => 10,
     }
 }
 
@@ -206,6 +209,7 @@ pub struct Statistics {
     pub distinct_count: Option<i64>,
     pub is_min_value_exact: Option<bool>,
     pub is_max_value_exact: Option<bool>,
+    pub nan_count: Option<i64> = .None,
 }
 
 pub fn Statistics.empty() -> Statistics {
@@ -239,9 +243,10 @@ pub struct SchemaElement {
     pub field_id: Option<i32>,
     pub is_unsigned: bool,
     pub is_non_lex_bytes: bool,
+    pub logical_type: Option<LogicalType> = .None,
 }
 
-/// Resolved flat leaf column descriptor.
+/// Resolved leaf column descriptor.
 @derive(Eq, Show)
 pub struct LeafColumn {
     pub col_index: u64,
@@ -252,6 +257,17 @@ pub struct LeafColumn {
     pub is_unsigned: bool,
     pub is_non_lex_bytes: bool,
     pub has_type_defined_order: bool,
+    /// Names from the root's child down to this leaf.
+    pub path: Vec<str> = [],
+    /// Position of the leaf in `FileMetaData.schema`.
+    pub schema_index: u64 = 0,
+    /// Definition level of a value that is present.
+    pub max_def: u64 = 0,
+    pub max_rep: u64 = 0,
+    /// Annotation that applies to the leaf, taken from `ConvertedType` when `logicalType` is absent.
+    /// `.None` when there is none, or when it can't annotate this physical type.
+    pub logical_type: Option<LogicalType> = .None,
+    pub order: ColumnOrder = .Undefined,
 }
 
 /// Parquet `ColumnMetaData`.
@@ -269,6 +285,12 @@ pub struct ColumnMetaData {
     /// Preserves the file's offset, including zero when parquet-mr omits the dictionary.
     pub dictionary_page_offset: Option<i64>,
     pub statistics: Option<Statistics>,
+    pub key_value_metadata: Vec<KeyValue> = [],
+    pub encoding_stats: Vec<PageEncodingStats> = [],
+    pub bloom_filter_offset: Option<i64> = .None,
+    pub bloom_filter_length: Option<i32> = .None,
+    pub size_statistics: Option<SizeStatistics> = .None,
+    pub geospatial_statistics: Option<GeospatialStatistics> = .None,
 }
 
 /// Parquet `ColumnChunk`.
@@ -277,6 +299,12 @@ pub struct ColumnChunk {
     pub file_path: Option<str>,
     pub file_offset: i64,
     pub meta_data: Option<ColumnMetaData>,
+    pub offset_index_offset: Option<i64> = .None,
+    pub offset_index_length: Option<i32> = .None,
+    pub column_index_offset: Option<i64> = .None,
+    pub column_index_length: Option<i32> = .None,
+    pub crypto_metadata: Option<ColumnCryptoMetaData> = .None,
+    pub encrypted_column_metadata: Option<Vec<u8>> = .None,
 }
 
 /// Parquet `RowGroup`.
@@ -287,6 +315,8 @@ pub struct RowGroup {
     pub num_rows: i64,
     pub file_offset: Option<i64>,
     pub total_compressed_size: Option<i64>,
+    pub sorting_columns: Vec<SortingColumn> = [],
+    pub ordinal: Option<i16> = .None,
 }
 
 /// Parquet `FileMetaData`.
@@ -299,6 +329,13 @@ pub struct FileMetaData {
     pub row_groups: Vec<RowGroup>,
     pub key_value_metadata: Vec<KeyValue>,
     pub created_by: Option<str>,
+    /// One entry per leaf, or empty when the file has none.
+    pub column_orders: Vec<ColumnOrder> = [],
+    /// Set only when the footer is plaintext and some columns are encrypted.
+    pub encryption_algorithm: Option<EncryptionAlgorithm> = .None,
+    pub footer_signing_key_metadata: Option<Vec<u8>> = .None,
+    /// Bytes of a binary protocol extension (field 32767), which this package keeps but can't read.
+    pub extension: Option<Vec<u8>> = .None,
 }
 
 /// Parquet `DataPageHeader` (V1).
@@ -400,6 +437,8 @@ priv fn decode_statistics(data: [u8], mut cur: ThriftCursor, depth: u64) -> Stat
             st.is_max_value_exact = .Some(fh.wire_type == CT_BOOL_TRUE)
         } else if fh.field_id == 8 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
             st.is_min_value_exact = .Some(fh.wire_type == CT_BOOL_TRUE)
+        } else if fh.field_id == 9 && fh.wire_type == CT_I64 {
+            st.nan_count = .Some(thrift_read_i64(data, mut cur)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -433,69 +472,24 @@ priv fn decode_key_value(data: [u8], mut cur: ThriftCursor, depth: u64) -> KeyVa
     }
 }
 
-/// Decode `LogicalType.INTEGER` (`IntType`), returning `true` if unsigned (or missing `isSigned`).
-priv fn decode_int_type_is_unsigned(data: [u8], mut cur: ThriftCursor, depth: u64) -> bool fails { Error } {
+/// Decode `ColumnOrder`. A member this package doesn't know gives `Undefined`.
+priv fn decode_column_order(data: [u8], mut cur: ThriftCursor, depth: u64) -> ColumnOrder fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
         fail .DepthLimit
     }
-    let is_signed: bool = false
-    let has_is_signed: bool = false
+    let order: ColumnOrder = .Undefined
+    let members: u64 = 0
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
         if fh.wire_type == CT_STOP {
-            return !has_is_signed || !is_signed
+            return if members == 1 { order } else { .Undefined }
         }
-        if fh.field_id == 2 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
-            is_signed = fh.wire_type == CT_BOOL_TRUE
-            has_is_signed = true
-        } else {
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
-        }
-    }
-}
-
-/// Decode `SchemaElement.logicalType`, returning `(is_unsigned_int, is_non_lex_bytes)`.
-priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (bool, bool) fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
-    let is_unsigned: bool = false
-    let is_non_lex: bool = false
-    let last_id: i16 = 0
-    loop {
-        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
-        if fh.wire_type == CT_STOP {
-            return (is_unsigned, is_non_lex)
-        }
-        if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            is_unsigned = decode_int_type_is_unsigned(data, mut cur, depth + 1)?
-        } else if (fh.field_id == 5 || fh.field_id == 14 || fh.field_id == 15) && fh.wire_type == CT_STRUCT {
-            is_non_lex = true
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
-        } else {
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
-        }
-    }
-}
-
-/// Decode `ColumnOrder` union, returning `true` iff it is `TYPE_ORDER` (`TypeDefinedOrder`).
-priv fn decode_column_order_is_type_defined(data: [u8], mut cur: ThriftCursor, depth: u64) -> bool fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
-    let is_type_defined: bool = false
-    let has_other: bool = false
-    let last_id: i16 = 0
-    loop {
-        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
-        if fh.wire_type == CT_STOP {
-            return is_type_defined && !has_other
-        }
-        if fh.field_id == 1 && fh.wire_type == CT_STRUCT {
-            is_type_defined = true
-        } else {
-            has_other = true
+        members += 1
+        if fh.wire_type == CT_STRUCT {
+            if fh.field_id == 1 { order = .TypeDefined }
+            else if fh.field_id == 2 { order = .Ieee754Total }
+            else if fh.field_id == 3 { order = .Int96Timestamp }
         }
         thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
     }
@@ -517,6 +511,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
     let field_id: Option<i32> = .None
     let is_unsigned: bool = false
     let is_non_lex_bytes: bool = false
+    let logical_type: Option<LogicalType> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -536,6 +531,7 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
                 field_id: field_id,
                 is_unsigned: is_unsigned,
                 is_non_lex_bytes: is_non_lex_bytes,
+                logical_type: move logical_type,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
@@ -566,13 +562,14 @@ priv fn decode_schema_element(data: [u8], mut cur: ThriftCursor, depth: u64) -> 
         } else if fh.field_id == 9 && fh.wire_type == CT_I32 {
             field_id = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
-            let (lt_unsigned, lt_non_lex) = decode_logical_type(data, mut cur, depth + 1)?
-            if lt_unsigned {
+            let lt = read_logical_type(data, mut cur, depth + 1)?
+            if lt is .Integer { signed: false, .. } {
                 is_unsigned = true
             }
-            if lt_non_lex {
+            if lt is .Decimal { .. } | .Uuid | .Float16 | .Geometry { .. } | .Geography { .. } | .Unrecognized {
                 is_non_lex_bytes = true
             }
+            logical_type = .Some(move lt)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -600,6 +597,12 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64) ->
     let index_page_offset: Option<i64> = .None
     let dictionary_page_offset: Option<i64> = .None
     let statistics: Option<Statistics> = .None
+    let kv: Vec<KeyValue> = []
+    let encoding_stats: Vec<PageEncodingStats> = []
+    let bloom_offset: Option<i64> = .None
+    let bloom_length: Option<i32> = .None
+    let size_statistics: Option<SizeStatistics> = .None
+    let geo_statistics: Option<GeospatialStatistics> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -622,6 +625,12 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64) ->
                 index_page_offset: index_page_offset,
                 dictionary_page_offset: dictionary_page_offset,
                 statistics: move statistics,
+                key_value_metadata: move kv,
+                encoding_stats: move encoding_stats,
+                bloom_filter_offset: bloom_offset,
+                bloom_filter_length: bloom_length,
+                size_statistics: move size_statistics,
+                geospatial_statistics: move geo_statistics,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_I32 {
@@ -678,6 +687,18 @@ priv fn decode_column_metadata(data: [u8], mut cur: ThriftCursor, depth: u64) ->
             dictionary_page_offset = .Some(thrift_read_i64(data, mut cur)?)
         } else if fh.field_id == 12 && fh.wire_type == CT_STRUCT {
             statistics = .Some(decode_statistics(data, mut cur, depth + 1)?)
+        } else if fh.field_id == 8 && fh.wire_type == CT_LIST {
+            kv = decode_key_values(data, mut cur, depth + 1)?
+        } else if fh.field_id == 13 && fh.wire_type == CT_LIST {
+            encoding_stats = decode_encoding_stats(data, mut cur, depth + 1)?
+        } else if fh.field_id == 14 && fh.wire_type == CT_I64 {
+            bloom_offset = .Some(thrift_read_i64(data, mut cur)?)
+        } else if fh.field_id == 15 && fh.wire_type == CT_I32 {
+            bloom_length = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 16 && fh.wire_type == CT_STRUCT {
+            size_statistics = .Some(decode_size_statistics(data, mut cur, depth + 1)?)
+        } else if fh.field_id == 17 && fh.wire_type == CT_STRUCT {
+            geo_statistics = .Some(decode_geospatial_statistics(data, mut cur, depth + 1)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -691,6 +712,12 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64) -> Co
     let file_path: Option<str> = .None
     let file_offset: i64 = 0
     let meta_data: Option<ColumnMetaData> = .None
+    let oi_offset: Option<i64> = .None
+    let oi_length: Option<i32> = .None
+    let ci_offset: Option<i64> = .None
+    let ci_length: Option<i32> = .None
+    let crypto: Option<ColumnCryptoMetaData> = .None
+    let encrypted: Option<Vec<u8>> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -699,6 +726,12 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64) -> Co
                 file_path: move file_path,
                 file_offset: file_offset,
                 meta_data: move meta_data,
+                offset_index_offset: oi_offset,
+                offset_index_length: oi_length,
+                column_index_offset: ci_offset,
+                column_index_length: ci_length,
+                crypto_metadata: move crypto,
+                encrypted_column_metadata: move encrypted,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_BINARY {
@@ -707,6 +740,18 @@ priv fn decode_column_chunk(data: [u8], mut cur: ThriftCursor, depth: u64) -> Co
             file_offset = thrift_read_i64(data, mut cur)?
         } else if fh.field_id == 3 && fh.wire_type == CT_STRUCT {
             meta_data = .Some(decode_column_metadata(data, mut cur, depth + 1)?)
+        } else if fh.field_id == 4 && fh.wire_type == CT_I64 {
+            oi_offset = .Some(thrift_read_i64(data, mut cur)?)
+        } else if fh.field_id == 5 && fh.wire_type == CT_I32 {
+            oi_length = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 6 && fh.wire_type == CT_I64 {
+            ci_offset = .Some(thrift_read_i64(data, mut cur)?)
+        } else if fh.field_id == 7 && fh.wire_type == CT_I32 {
+            ci_length = .Some(thrift_read_i32(data, mut cur)?)
+        } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            crypto = decode_column_crypto(data, mut cur, depth + 1)?
+        } else if fh.field_id == 9 && fh.wire_type == CT_BINARY {
+            encrypted = .Some(thrift_read_bytes(data, mut cur)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
@@ -724,6 +769,8 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
     let has_num_rows: bool = false
     let file_offset: Option<i64> = .None
     let total_compressed_size: Option<i64> = .None
+    let sorting: Vec<SortingColumn> = []
+    let ordinal: Option<i16> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -737,6 +784,8 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
                 num_rows: num_rows,
                 file_offset: file_offset,
                 total_compressed_size: total_compressed_size,
+                sorting_columns: move sorting,
+                ordinal: ordinal,
             }
         }
         if fh.field_id == 1 && fh.wire_type == CT_LIST {
@@ -764,59 +813,28 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
             file_offset = .Some(thrift_read_i64(data, mut cur)?)
         } else if fh.field_id == 6 && fh.wire_type == CT_I64 {
             total_compressed_size = .Some(thrift_read_i64(data, mut cur)?)
+        } else if fh.field_id == 4 && fh.wire_type == CT_LIST {
+            sorting = decode_sorting_columns(data, mut cur, depth + 1)?
+        } else if fh.field_id == 7 && fh.wire_type == CT_I16 {
+            ordinal = .Some(thrift_read_i16(data, mut cur)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
         }
     }
 }
 
-/// Build the flat leaf column list from the Parquet schema tree, rejecting nested/repeated schemas.
-priv fn build_leaves(schema: Vec<SchemaElement>, col_orders: Vec<bool>) -> Vec<LeafColumn> fails { Error } {
-    if schema.is_empty() {
-        fail .UnsupportedSchema { msg: "empty schema" }
+/// Decode the footer of a file with a flat schema, the only kind the query functions accept.
+priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } {
+    let meta = decode_file_metadata(footer_bytes, true)?
+    if meta.encryption_algorithm is .Some(_) {
+        fail .UnsupportedSchema { msg: "encrypted Parquet files are not supported" }
     }
-    let root_children: i32 = match schema[0].num_children {
-        .Some(c) => c,
-        .None => fail .UnsupportedSchema { msg: "root schema element missing num_children" },
-    }
-    if root_children < 0 || root_children.to_u64() + 1 != schema.len() {
-        fail .UnsupportedSchema { msg: "nested schemas are not supported" }
-    }
-    let orders_match: bool = col_orders.len() == root_children.to_u64()
-    let leaves: Vec<LeafColumn> = Vec.with_capacity(root_children.to_u64())
-    for i in 1..schema.len() {
-        let pt: PhysicalType = match schema[i].phys_type {
-            .Some(t) => t,
-            .None => fail .UnsupportedSchema { msg: "nested group column is not supported" },
-        }
-        let rep: RepetitionType = match schema[i].repetition {
-            .Some(r) => r,
-            .None => .Optional,
-        }
-        if rep == .Repeated {
-            fail .UnsupportedSchema { msg: "REPEATED columns are not supported" }
-        }
-        let tlen: i32 = match schema[i].type_length {
-            .Some(n) => n,
-            .None => 0,
-        }
-        let has_tdo: bool = if orders_match { col_orders[i - 1] } else { false }
-        leaves.push(LeafColumn {
-            col_index: i - 1,
-            name: schema[i].name.clone(),
-            phys_type: pt,
-            repetition: rep,
-            type_length: tlen,
-            is_unsigned: schema[i].is_unsigned,
-            is_non_lex_bytes: schema[i].is_non_lex_bytes,
-            has_type_defined_order: has_tdo,
-        })
-    }
-    leaves
+    meta
 }
 
-/// Decode a `FileMetaData` Thrift struct from `footer_bytes`.
-priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } {
+/// Decode a `FileMetaData` Thrift struct from `footer_bytes`. `flat_only` refuses nested and repeated
+/// columns.
+priv fn decode_file_metadata(footer_bytes: [u8], flat_only: bool) -> FileMetaData fails { Error } {
     let cur = ThriftCursor.new(0, footer_bytes.len())
     let version: i32 = 0
     let has_version: bool = false
@@ -828,9 +846,12 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
     let has_row_groups: bool = false
     let kv: Vec<KeyValue> = Vec.new()
     let has_kv: bool = false
-    let col_orders: Vec<bool> = Vec.new()
+    let col_orders: Vec<ColumnOrder> = Vec.new()
     let has_col_orders: bool = false
     let created_by: Option<str> = .None
+    let encryption: Option<EncryptionAlgorithm> = .None
+    let signing_key: Option<Vec<u8>> = .None
+    let extension: Option<Vec<u8>> = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(footer_bytes, mut cur, mut last_id)?
@@ -907,16 +928,26 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
             }
             col_orders.reserve(capped_reserve(cnt))
             for _ in 0..cnt {
-                col_orders.push(decode_column_order_is_type_defined(footer_bytes, mut cur, 1)?)
+                col_orders.push(decode_column_order(footer_bytes, mut cur, 1)?)
             }
-        } else if fh.field_id == 8 || fh.field_id == 9 {
-            fail .UnsupportedSchema { msg: "encrypted Parquet files are not supported" }
+        } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            encryption = decode_encryption_algorithm(footer_bytes, mut cur, 1)?
+            if encryption is .None {
+                fail .UnsupportedEncryption
+            }
+        } else if fh.field_id == 9 && fh.wire_type == CT_BINARY {
+            signing_key = .Some(thrift_read_bytes(footer_bytes, mut cur)?)
+        } else if fh.field_id == 32767 && fh.wire_type == CT_BINARY {
+            extension = .Some(thrift_read_bytes(footer_bytes, mut cur)?)
         } else {
             thrift_skip_field(footer_bytes, mut cur, fh.wire_type, 1)?
         }
     }
     if !has_version || !has_num_rows || num_rows < 0 {
         fail .InvalidThrift
+    }
+    if flat_only {
+        require_flat_schema(schema)?
     }
     let leaves = build_leaves(schema, col_orders)?
     for i in 0..row_groups.len() {
@@ -932,6 +963,10 @@ priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } 
         row_groups: move row_groups,
         key_value_metadata: move kv,
         created_by: move created_by,
+        column_orders: move col_orders,
+        encryption_algorithm: move encryption,
+        footer_signing_key_metadata: move signing_key,
+        extension: move extension,
     }
 }
 
@@ -945,10 +980,13 @@ pub fn find_column(meta: FileMetaData, name: str) -> u64 fails { Error } {
     fail .ColumnNotFound { name: name.clone() }
 }
 
-priv fn decode_data_page_v1(data: [u8], mut cur: ThriftCursor, depth: u64) -> DataPageHeader fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
+priv fn decode_data_page_v1(
+    data: [u8],
+    mut cur: ThriftCursor,
+    max_values: u64,
+    want_stats: bool,
+    mut statistics: Option<Statistics>,
+) -> DataPageHeader fails { Error } {
     let num_values: i32 = 0
     let has_nv: bool = false
     let encoding: Encoding = .Plain
@@ -962,7 +1000,7 @@ priv fn decode_data_page_v1(data: [u8], mut cur: ThriftCursor, depth: u64) -> Da
             if !has_nv || !has_enc || num_values < 0 {
                 fail .InvalidPage
             }
-            if num_values.to_u64() > MAX_PAGE_VALUES {
+            if num_values.to_u64() > max_values {
                 fail .SizeLimit
             }
             return DataPageHeader {
@@ -982,16 +1020,21 @@ priv fn decode_data_page_v1(data: [u8], mut cur: ThriftCursor, depth: u64) -> Da
             def_enc = encoding_from_i32(thrift_read_i32(data, mut cur)?)?
         } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
             rep_enc = encoding_from_i32(thrift_read_i32(data, mut cur)?)?
+        } else if want_stats && fh.field_id == 5 && fh.wire_type == CT_STRUCT {
+            statistics = .Some(decode_statistics(data, mut cur, 2)?)
         } else {
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            thrift_skip_field(data, mut cur, fh.wire_type, 2)?
         }
     }
 }
 
-priv fn decode_data_page_v2(data: [u8], mut cur: ThriftCursor, depth: u64) -> DataPageHeaderV2 fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
+priv fn decode_data_page_v2(
+    data: [u8],
+    mut cur: ThriftCursor,
+    max_values: u64,
+    want_stats: bool,
+    mut statistics: Option<Statistics>,
+) -> DataPageHeaderV2 fails { Error } {
     let num_values: i32 = 0
     let has_nv: bool = false
     let num_nulls: i32 = 0
@@ -1012,7 +1055,7 @@ priv fn decode_data_page_v2(data: [u8], mut cur: ThriftCursor, depth: u64) -> Da
             if !has_nv || !has_num_nulls || !has_num_rows || !has_enc || !has_def_len || !has_rep_len || num_values < 0 || num_nulls < 0 || num_rows < 0 || def_len < 0 || rep_len < 0 {
                 fail .InvalidPage
             }
-            if num_values.to_u64() > MAX_PAGE_VALUES || num_rows.to_u64() > MAX_PAGE_VALUES {
+            if num_values.to_u64() > max_values || num_rows.to_u64() > max_values {
                 fail .SizeLimit
             }
             return DataPageHeaderV2 {
@@ -1045,16 +1088,15 @@ priv fn decode_data_page_v2(data: [u8], mut cur: ThriftCursor, depth: u64) -> Da
             has_rep_len = true
         } else if fh.field_id == 7 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
             is_compressed = fh.wire_type == CT_BOOL_TRUE
+        } else if want_stats && fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            statistics = .Some(decode_statistics(data, mut cur, 2)?)
         } else {
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            thrift_skip_field(data, mut cur, fh.wire_type, 2)?
         }
     }
 }
 
-priv fn decode_dict_page_header(data: [u8], mut cur: ThriftCursor, depth: u64) -> DictionaryPageHeader fails { Error } {
-    if depth > MAX_THRIFT_DEPTH {
-        fail .DepthLimit
-    }
+priv fn decode_dict_page_header(data: [u8], mut cur: ThriftCursor, max_values: u64) -> DictionaryPageHeader fails { Error } {
     let num_values: i32 = 0
     let has_nv: bool = false
     let encoding: Encoding = .Plain
@@ -1067,7 +1109,7 @@ priv fn decode_dict_page_header(data: [u8], mut cur: ThriftCursor, depth: u64) -
             if !has_nv || !has_enc || num_values < 0 {
                 fail .InvalidDictionary
             }
-            if num_values.to_u64() > MAX_PAGE_VALUES {
+            if num_values.to_u64() > max_values {
                 fail .SizeLimit
             }
             return DictionaryPageHeader {
@@ -1085,13 +1127,30 @@ priv fn decode_dict_page_header(data: [u8], mut cur: ThriftCursor, depth: u64) -
         } else if fh.field_id == 3 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
             is_sorted = fh.wire_type == CT_BOOL_TRUE
         } else {
-            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+            thrift_skip_field(data, mut cur, fh.wire_type, 2)?
         }
     }
 }
 
 /// Decode a Parquet `PageHeader` starting at `offset` in `data`, returning `(header, body_offset)`.
 priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { Error } {
+    let no_stats: Option<Statistics> = .None
+    let (hdr, body) = read_page_header(data, offset, Limits.default(), false, mut no_stats)?
+    if hdr.compressed_page_size.to_u64() > data.len() - body {
+        fail .Truncated
+    }
+    (hdr, body)
+}
+
+/// Decode a page header without requiring its body to be present. `want_stats` stores the page's
+/// statistics in `statistics`, which costs an allocation for each bound.
+priv fn read_page_header(
+    data: [u8],
+    offset: u64,
+    limits: Limits,
+    want_stats: bool,
+    mut statistics: Option<Statistics>,
+) -> (PageHeader, u64) fails { Error } {
     if offset >= data.len() {
         fail .Truncated
     }
@@ -1106,6 +1165,7 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
     let data_v1: Option<DataPageHeader> = .None
     let data_v2: Option<DataPageHeaderV2> = .None
     let dictionary: Option<DictionaryPageHeader> = .None
+    statistics = .None
     let last_id: i16 = 0
     loop {
         let fh = thrift_read_field_header(data, mut cur, mut last_id)?
@@ -1124,11 +1184,11 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
         } else if fh.field_id == 4 && fh.wire_type == CT_I32 {
             crc = .Some(thrift_read_i32(data, mut cur)?)
         } else if fh.field_id == 5 && fh.wire_type == CT_STRUCT {
-            data_v1 = .Some(decode_data_page_v1(data, mut cur, 1)?)
+            data_v1 = .Some(decode_data_page_v1(data, mut cur, limits.max_page_values, want_stats, mut statistics)?)
         } else if fh.field_id == 7 && fh.wire_type == CT_STRUCT {
-            dictionary = .Some(decode_dict_page_header(data, mut cur, 1)?)
+            dictionary = .Some(decode_dict_page_header(data, mut cur, limits.max_page_values)?)
         } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
-            data_v2 = .Some(decode_data_page_v2(data, mut cur, 1)?)
+            data_v2 = .Some(decode_data_page_v2(data, mut cur, limits.max_page_values, want_stats, mut statistics)?)
         } else {
             thrift_skip_field(data, mut cur, fh.wire_type, 1)?
         }
@@ -1136,11 +1196,8 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
     if !has_pt || !has_uncomp || !has_comp || uncomp_size < 0 || comp_size < 0 {
         fail .InvalidPage
     }
-    if uncomp_size.to_u64() > MAX_PAGE_BYTES || comp_size.to_u64() > MAX_PAGE_BYTES {
+    if uncomp_size.to_u64() > limits.max_page_bytes || comp_size.to_u64() > limits.max_page_bytes {
         fail .SizeLimit
-    }
-    if comp_size.to_u64() > data.len() - cur.pos {
-        fail .Truncated
     }
     let hdr = PageHeader {
         page_type: page_type,

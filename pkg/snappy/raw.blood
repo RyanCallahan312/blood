@@ -22,6 +22,8 @@
 ///   with short-literal plus copy fusion and `u8x16.swizzle` overlap expansion using compile-time
 ///   shuffle tables for `1 <= offset < 16`. Extended literals, Copy-4 tokens, and short tails defer
 ///   to `decompress_exact`, with a plain bulk-copy loop for large literals (`>= 128` bytes).
+/// - A branch-free path for short tokens (`decompress_short_tokens`), for streams whose token kinds
+///   follow each other too irregularly to predict.
 namespace snappy
 
 priv const WINDOW_SIZE: u64 = 65_536
@@ -872,13 +874,77 @@ priv fn decompress_exact(
     cursor = DecodeCursor { in_pos, out_pos }
 }
 
+/// Tokens to skip and then to look at when judging a stream. The first ones differ from the rest,
+/// because there's little to copy from yet.
+priv const SAMPLE_SKIP: u64 = 1_024
+priv const SAMPLE_LEN: u64 = 512
+/// Input shorter than this isn't worth judging.
+priv const SAMPLE_MIN_INPUT: u64 = 16_384
+
+/// Whether the kinds of tokens follow each other so irregularly that branching on them would often
+/// go wrong. Guesses each kind from the three before it, as a branch predictor does.
+@overflow(wrap)
+priv fn has_irregular_tokens(src: [u8], body_pos: u64) -> bool {
+    if src.len() < SAMPLE_MIN_INPUT || src.len() > MAX_SAFE_LEN { return false }
+    let limit = src.len() - 5
+    let last: [u8; 64] = [0; 64]
+    let history: u64 = 0
+    let missed: u64 = 0
+    let at = body_pos
+    for i in 0..SAMPLE_SKIP + SAMPLE_LEN {
+        if at > limit { return false }
+        let tag = src[at].to_u64()
+        let kind = tag & 3
+        if kind == 3 { return false }
+        let row = history & 63
+        if i >= SAMPLE_SKIP && last[row] != kind.to_u8() { missed += 1 }
+        last[row] = kind.to_u8()
+        history = (history << 2) | kind
+        if kind == 0 && tag >= 240 {
+            // The length follows, in one to four bytes.
+            let size = (tag >> 2) - 59
+            let bits = std.bytes.load_u32_le(src, at + 1).to_u64()
+            at += size + 2 + (bits & ((1 << (8 * size)) - 1))
+        } else {
+            at += if kind == 0 { (tag >> 2) + 2 } else { kind + 1 }
+        }
+    }
+    missed * 100 > SAMPLE_LEN * 27
+}
+
+/// Decode copies and literals of up to 32 bytes without branching on their kind, for streams where
+/// `has_irregular_tokens`. Stops at any other token, which `decompress_fast` can take.
+@inline(always)
+@overflow(wrap)
+priv fn decompress_short_tokens(
+    src: [u8], in_limit: u64, out_limit: u64, mut in_pos: u64, mut out_pos: u64, mut dst: [u8],
+) {
+    while in_pos <= in_limit && out_pos <= out_limit {
+        let word = std.bytes.load_u32_le(src, in_pos).to_u64()
+        let kind = word & 3
+        let is_literal = kind == 0
+        let is_short_copy = kind == 1
+        let upper: u64 = (word >> 2) & 63
+        let len: u64 = if is_short_copy { (upper & 7) + 4 } else { upper + 1 }
+        let offset: u64 = if is_short_copy { ((word & 0xe0) << 3) | ((word >> 8) & 0xff) } else { (word >> 8) & 0xffff }
+        let distance: u64 = if is_literal { 32 } else { offset }
+        if kind == 3 || len > 32 || distance < len || distance > out_pos { return }
+        let literal = std.simd.u8x32.load(src, in_pos + 1)
+        let copied = std.simd.u8x32.load(dst, out_pos - distance)
+        let mask = std.simd.u8x32.splat(if is_literal { 255 } else { 0 })
+        std.simd.u8x32.store((literal & mask) | (copied & ~mask), mut dst, out_pos)
+        in_pos += if is_literal { upper + 2 } else { kind + 1 }
+        out_pos += len
+    }
+}
+
 /// Unified SIMD decode loop for both prefix (`out_pos < 65_536`) and steady-state
 /// (`out_pos >= 65_536`) output. Stops early on extended literal tags (low two bits zero and
 /// `tag >= 240`; high tags with non-zero low bits are copies such as 64-byte Copy-2) and Copy-4
 /// tokens so `decompress_exact` can execute them.
 @overflow(wrap)
 priv fn decompress_fast(
-    src: [u8], target_len: u64, mut cursor: DecodeCursor, mut dst: [u8],
+    src: [u8], target_len: u64, is_irregular: bool, mut cursor: DecodeCursor, mut dst: [u8],
 ) fails { Error } {
     let src_len = src.len()
     let dst_len = dst.len()
@@ -895,6 +961,10 @@ priv fn decompress_fast(
     let overlap_step: [u8] = OVERLAP.step
 
     while in_pos <= in_limit && out_pos <= out_limit {
+        if is_irregular {
+            decompress_short_tokens(src, in_limit, out_limit, mut in_pos, mut out_pos, mut dst)
+            if in_pos > in_limit || out_pos > out_limit { break }
+        }
         let tag = src[in_pos].to_u64()
         if (tag & 3) == 0 {
             if tag < 64 {
@@ -1010,8 +1080,9 @@ priv fn decompress_raw_body(
     if src_len >= DECODE_SLACK && target_len >= DECODE_SLACK {
         let in_limit = src_len - DECODE_SLACK
         let out_limit = target_len - DECODE_SLACK
+        let is_irregular = has_irregular_tokens(src, body_pos)
         while cursor.in_pos <= in_limit && cursor.out_pos <= out_limit {
-            decompress_fast(src, target_len, mut cursor, mut dst)?
+            decompress_fast(src, target_len, is_irregular, mut cursor, mut dst)?
             if cursor.in_pos <= in_limit && cursor.out_pos <= out_limit {
                 decompress_exact(src, target_len, .OneToken, mut cursor, mut dst)?
             }

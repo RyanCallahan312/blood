@@ -173,6 +173,11 @@ pub fn FileWriter.write_table(mut w: FileWriter, columns: Vec<Array>, num_rows: 
     w.write_batch(leaves)?
 }
 
+/// Nested fields of the file's schema, for building arrays.
+pub fn FileWriter.tree(w: FileWriter) -> SchemaTree fails { Error } {
+    SchemaTree.from_metadata(w.meta)?
+}
+
 /// Write the rows `write_batch` still holds as a row group.
 pub fn FileWriter.flush(mut w: FileWriter) fails { Error } {
     if w.buffered.is_empty() { return }

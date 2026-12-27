@@ -1,5 +1,5 @@
 /// `bparquet [--rows] FILE`: print every leaf column of a Parquet file, one line for each row group,
-/// or with `--rows` every row.
+/// or with `--rows` every row. The other modes rewrite a file or convert it from or to Arrow.
 /// `parquet.Column.push_text` describes the value format.
 namespace bparquet
 
@@ -79,22 +79,67 @@ priv fn copy_file(file: [u8], encoding: Option<parquet.Encoding>, move options: 
     out
 }
 
-priv const USAGE: str = "usage: bparquet [--rows] FILE\n       bparquet --copy ENCODING,CODEC,VERSION FILE OUT"
+priv fn stream_error() -> parquet.Error { .Arrow { msg: "the IPC stream can't be read or written" } }
+
+/// Convert a Parquet file to an Arrow IPC stream with one record batch for each row group.
+priv fn to_arrow(file: [u8]) -> Vec<u8> fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    let options = parquet.arrow.ConvertOptions {}
+    let schema = parquet.arrow.arrow_schema(meta, parquet.SchemaTree.from_metadata(meta)?, options)?
+    let w = arrow.StreamWriter.new(move schema) catch { _ => fail stream_error(), }
+    for rg in 0..meta.row_groups.len() {
+        let batch = parquet.arrow.read_batch(file, meta, rg, [], parquet.ReadOptions {}, options)?
+        w.write_batch(batch) catch { _ => fail stream_error(), }
+    }
+    let bytes = arrow.StreamWriter.finish(move w)
+    bytes.into_vec()
+}
+
+/// Convert an Arrow IPC stream to a Parquet file.
+priv fn from_arrow(file: [u8]) -> Vec<u8> fails { parquet.Error } {
+    let r = arrow.StreamReader.new(file) catch { _ => fail stream_error(), }
+    let w = parquet.arrow.new_writer(r.schema(), parquet.WriteOptions {})?
+    loop {
+        let next = r.next_batch(file) catch { _ => fail stream_error(), }
+        let .Some(batch) = next else { break }
+        parquet.arrow.write_batch(mut w, batch)?
+    }
+    let (bytes, _) = parquet.FileWriter.finish(move w)?
+    bytes
+}
+
+priv const USAGE: str = "usage: bparquet [--rows] FILE\n       bparquet --copy ENCODING,CODEC,VERSION FILE OUT\n       bparquet --to-arrow FILE OUT\n       bparquet --from-arrow STREAM OUT"
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let rows: bool = args.len() == 2 && args[0] == "--rows"
     let copy: bool = args.len() == 4 && args[0] == "--copy"
-    if args.len() != 1 && !rows && !copy {
+    let arrow_mode: bool = args.len() == 3 && (args[0] == "--to-arrow" || args[0] == "--from-arrow")
+    if args.len() != 1 && !rows && !copy && !arrow_mode {
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
-    let path = args[if copy { 2 } else { args.len() - 1 }].clone()
+    let path = args[if copy { 2 } else if arrow_mode { 1 } else { args.len() - 1 }].clone()
     let file = std.sys.Fs.read(path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("bparquet: can't read ${path}")
             return 1
         },
+    }
+    if arrow_mode {
+        match if args[0] == "--to-arrow" { try to_arrow(file) } else { try from_arrow(file) } {
+            .Ok(bytes) => std.sys.Fs.write(args[2], bytes.clone()) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bparquet: can't write ${args[2]}")
+                    return 1
+                },
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bparquet: ${e}")
+                return 1
+            },
+        }
+        return 0
     }
     if copy {
         let chosen = copy_options(args[1])

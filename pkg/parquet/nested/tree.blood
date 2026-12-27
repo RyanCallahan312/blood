@@ -177,6 +177,11 @@ priv fn is_list_element(schema: Vec<SchemaElement>, fields: Vec<u64>, r: u64, li
     schema[r].name == "array" || schema[r].name == "${list_name}_tuple"
 }
 
+/// Physical type and `type_length` of a leaf node, or `.None` for a group.
+pub fn SchemaTree.leaf_shape(t: SchemaTree, node: u64) -> Option<(PhysicalType, i32)> {
+    if t.nodes[node].kind is .Leaf { leaf } { .Some(t.leaf_shapes[leaf]) } else { .None }
+}
+
 /// First column under a node.
 pub fn SchemaTree.first_leaf(t: SchemaTree, node: u64) -> Option<u64> {
     if t.nodes[node].kind is .Leaf(leaf) { return .Some(leaf) }

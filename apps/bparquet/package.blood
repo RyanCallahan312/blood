@@ -1,7 +1,7 @@
-/// `bparquet`: print the schema and the physical column values of a Parquet file.
+/// `bparquet`: print, rewrite and convert Parquet files.
 Package {
     name: "bparquet"
     src: "."
     entry: "bparquet.main"
-    deps: [Dep { name: "parquet" }]
+    deps: [Dep { name: "parquet" }, Dep { name: "parquet.arrow" }, Dep { name: "arrow" }]
 }

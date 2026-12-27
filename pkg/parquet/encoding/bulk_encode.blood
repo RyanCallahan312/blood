@@ -1,20 +1,20 @@
 /// Encoding many values at a time: the reverse of `bulk.blood`.
 namespace parquet
 
-/// Append `n` values of `width` bytes, which `store` writes at a byte offset given their index.
+/// Append values of `width` bytes each.
 @inline(always)
 @overflow(wrap)
-priv fn put_fixed<T: std.Copy>(values: [T], width: u64, zero: T, mut out: Vec<u8>, store: (mut [u8], u64, T) -> ()) {
+priv fn put_fixed<T: Fixed + std.Copy>(values: [T], width: u64, mut out: Vec<u8>) {
     out.reserve_u8(values.len() * width)
     let block: [u8; 4096] = [0; 4096]
     // Padding the last block keeps the loop below at a fixed length, which the compiler can vectorize.
-    let last: [T; 512] = [zero; 512]
+    let last: [T; 512] = [Fixed.zero<T>(); 512]
     let whole: u64 = values.len() / BLOCK * BLOCK
     for i in whole..values.len() { last[i - whole] = values[i] }
     let at: u64 = 0
     while at < values.len() {
         let s: [T] = if at < whole { values[at..at + BLOCK] } else { last }
-        for i in 0..BLOCK { store(mut block, i * width, s[i]) }
+        for i in 0..BLOCK { Fixed.store<T>(s[i], mut block, i * width) }
         let n: u64 = std.num.min(BLOCK, values.len() - at)
         out.push_bytes(block[0..n * width])
         at += n
@@ -183,28 +183,40 @@ priv fn encode_bit_runs(bits: Vec<u8>, count: u64, mut out: Vec<u8>) {
     let spare: u32 = (n * 8 - count).to_u32()
     let last: u8 = bits[n - 1]
     let filled: u8 = if last == 255u8 >> spare.to_u8() { 255 } else { last }
+    let s: [u8] = bits
     let packed_from: u64 = 0
     let i: u64 = 0
     while i < n {
-        let b: u8 = if i + 1 == n { filled } else { bits[i] }
+        // A run worth taking covers all of some word, whichever byte it starts at. The last byte is not looked
+        // at here, since only `filled` tells whether it belongs to a run.
+        if i + 4 < n {
+            let word: u32 = std.bytes.load_u32_le(s, i)
+            if word + 1 > 1 {
+                i += 4
+                continue
+            }
+        }
+        let b: u8 = if i + 1 == n { filled } else { s[i] }
         if b != 0 && b != 255 {
             i += 1
             continue
         }
+        let start: u64 = i
+        while start > packed_from && s[start - 1] == b { start -= 1 }
         let end: u64 = i + 1
         let whole: u64 = if b == 0 { 0 } else { std.u64.MAX }
-        while end + 9 <= n && std.bytes.load_u64_le(bits, end) == whole { end += 8 }
-        while end + 1 < n && bits[end] == b { end += 1 }
+        while end + 9 <= n && std.bytes.load_u64_le(s, end) == whole { end += 8 }
+        while end + 1 < n && s[end] == b { end += 1 }
         if end + 1 == n && filled == b { end = n }
-        if end - i >= MIN_BIT_RUN || (i == 0 && end == n) {
-            push_bit_groups(bits.view_of()[packed_from..i], mut out)
-            thrift_write_uvarint(mut out, (std.num.min(end * 8, count) - i * 8) << 1)
+        if end - start >= MIN_BIT_RUN || (start == 0 && end == n) {
+            push_bit_groups(s[packed_from..start], mut out)
+            thrift_write_uvarint(mut out, (std.num.min(end * 8, count) - start * 8) << 1)
             out.push_byte(b & 1)
             packed_from = end
         }
         i = end
     }
-    push_bit_groups(bits.view_of()[packed_from..n], mut out)
+    push_bit_groups(s[packed_from..n], mut out)
 }
 
 priv fn push_bit_groups(bits: [u8], mut out: Vec<u8>) {

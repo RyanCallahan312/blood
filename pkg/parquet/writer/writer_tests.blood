@@ -234,6 +234,80 @@ priv fn number_and_text(n: u64) -> Vec<Column> {
     [Column { values: sample_values(.Int32, 0, n), num_rows: n }, Column { values: move text, num_rows: n }]
 }
 
+test "a row group has the same bytes whatever came before it" {
+    let schema: Vec<SchemaElement> = [
+        SchemaElement.group("schema", .Required, 3), SchemaElement.column("a", .Required, .Int64),
+        SchemaElement.column("b", .Required, .ByteArray), SchemaElement.column("c", .Required, .Double),
+    ]
+    let groups: Vec<Vec<Column>> = []
+    for distinct in [90000u64, 7, 90000, 40000, 1] {
+        let a = Column { values: Values.new(.Int64, 0), num_rows: 100000 }
+        let b = Column { values: Values.new(.ByteArray, 0), num_rows: 100000 }
+        let c = Column { values: Values.new(.Double, 0), num_rows: 100000 }
+        for i in 0..100000u64 {
+            let x: u64 = i * 2654435761 % distinct
+            a.values.i64s.push(x.to_i64() * 1000003)
+            b.values.bytes.push_bytes("text ${x}")
+            b.values.offsets.push(b.values.bytes.len())
+            c.values.f64s.push(x.to_f64() / 8.0)
+        }
+        groups.push([move a, move b, move c])
+    }
+    for codec in [CompressionCodec.Uncompressed, .Snappy] {
+        let options = WriteOptions { column: ColumnOptions { codec } }
+        let all = FileWriter.new(schema.clone(), options.clone())?
+        let _ = all.take_output()
+        for g in groups {
+            all.write_row_group(g)?
+            let one = FileWriter.new(schema.clone(), options.clone())?
+            let _ = one.take_output()
+            one.write_row_group(g)?
+            assert all.take_output() == one.take_output()
+        }
+    }
+}
+
+test "uncompressed pages follow each other whatever the length of their headers" {
+    for version in [PageVersion.V1, .V2] {
+        for nullable in [false, true] {
+            // Bounds in the page headers make their length change from page to page.
+            let options = WriteOptions {
+                page_version: version, max_page_rows: 70, page_statistics: true,
+                column: ColumnOptions { codec: .Uncompressed, dictionary: false },
+            }
+            let c = Column { values: Values.new(.ByteArray, 0), num_rows: 3000, max_def: if nullable { 1 } else { 0 } }
+            for i in 0..3000u64 {
+                let present: bool = !nullable || i % 7 != 3
+                if nullable { c.def_levels.push(if present { 1 } else { 0 }) }
+                if !present { continue }
+                for k in 0..(i / 70 * 13 % 40) { c.values.bytes.push_byte((i + k).to_u8()) }
+                c.values.offsets.push(c.values.bytes.len())
+            }
+            let repetition: RepetitionType = if nullable { .Optional } else { .Required }
+            check_round_trip(c, repetition, options)?
+            let w = FileWriter.new([SchemaElement.group("schema", .Required, 1), SchemaElement.column("c", repetition, .ByteArray)], move options)?
+            w.write_row_group([move c])?
+            let (file, _) = FileWriter.finish(move w)?
+            let meta = read_metadata(file, Limits.default())?
+            let chunk = meta.row_groups[0].columns[0]
+            let from: u64 = (chunk.offset_index_offset ?? 0).to_u64()
+            let pages = OffsetIndex.parse(file[from..from + (chunk.offset_index_length ?? 0).to_u64()])?
+            assert pages.page_locations.len() == 43
+            let next: i64 = 4
+            let lengths: Vec<i32> = []
+            for p in pages.page_locations {
+                assert p.offset == next
+                let hdr = parse_page_header(file, p.offset.to_u64())?.0
+                let length: i32 = p.compressed_page_size - hdr.compressed_page_size
+                if !lengths.contains(length) { lengths.push(length) }
+                next += p.compressed_page_size.to_i64()
+            }
+            assert lengths.len() > 10
+            assert chunk.meta_data is .Some(m) && m.total_compressed_size == next - 4
+        }
+    }
+}
+
 test "a row group that fails to write leaves nothing behind" {
     // An encrypted chunk can't hold more than 32,768 pages, and here the second column needs 40,000.
     let encryption = EncryptionOptions { footer_key: Key.new(b"0123456789abcdef")?, seed: Key.new(b"0123456789abcdef0123456789abcdef")? }

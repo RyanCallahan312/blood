@@ -1,0 +1,56 @@
+namespace parquet
+
+/// The definition that `read_layout` works through in groups of slots.
+priv fn plain_layout(c: Column, n: Node, mut out: Array) {
+    let items: u64 = 0
+    for i in 0..c.num_slots() {
+        let def: u64 = if c.max_def == 0 { 0 } else { c.def_levels[i].to_u64() }
+        let rep: u64 = if c.max_rep == 0 { 0 } else { c.rep_levels[i].to_u64() }
+        if rep <= n.entry_rep && def >= n.entry_def {
+            out.validity.push(def >= n.def_level)
+            if n.kind is .List { out.offsets.push(items) }
+        }
+        if rep <= n.item_rep && def >= n.item_def { items += 1 }
+    }
+    if n.kind is .List { out.offsets.push(items) }
+    out.len = out.validity.len()
+    if out.validity.all({ x => x }) { out.validity.clear() }
+}
+
+test "layouts match their definition for any levels" {
+    let seed: u64 = 5
+    for slots in [0u64, 1, 15, 63, 64, 65, 127, 448, 512, 513, 2000] {
+        // One in this many levels is below the highest, from none at all to nearly every one.
+        for rarity in [1u64, 2, 9, 60, 1_000_000] {
+            let c = Column { values: Values.new(.Int32, 0), max_def: 5, max_rep: 2, num_rows: slots }
+            for _ in 0..slots {
+                c.def_levels.push((if next_random(mut seed) % rarity == 0 { next_random(mut seed) % 6 } else { 5 }).to_u16())
+                c.rep_levels.push((if next_random(mut seed) % rarity == 0 { next_random(mut seed) % 3 } else { 2 }).to_u16())
+            }
+            for kind in [NodeKind.Leaf { leaf: 0 }, NodeKind.Struct, NodeKind.List] {
+                for entry_def in 0..4 {
+                    for entry_rep in 0..3 {
+                        let n = Node {
+                            name: "n", kind, nullable: true, def_level: entry_def + 1, entry_def, entry_rep,
+                            item_def: entry_def + 2, item_rep: entry_rep + 1,
+                        }
+                        let got = Array { node: 0 }
+                        let want = Array { node: 0 }
+                        read_layout(c, n, slots / 2, mut got)
+                        plain_layout(c, n, mut want)
+                        assert got == want
+                        if entry_rep == 0 {
+                            // Without repetition levels.
+                            let flat = Column { values: Values.new(.Int32, 0), max_def: 5, num_rows: slots, def_levels: c.def_levels.clone() }
+                            let got_flat = Array { node: 0 }
+                            let want_flat = Array { node: 0 }
+                            read_layout(flat, n, slots, mut got_flat)
+                            plain_layout(flat, n, mut want_flat)
+                            assert got_flat == want_flat
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

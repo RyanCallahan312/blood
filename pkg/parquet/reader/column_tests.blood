@@ -94,3 +94,50 @@ test "validity and padded values line up with the rows" {
     let required = Column { values: sample_values(.Double, 0, 2), num_rows: 2 }
     assert required.validity() == [true, true] && required.padded_values().len() == 2
 }
+
+test "a nullable column of numbers for Arrow has its nulls as bits" {
+    let n: u64 = 1000
+    let c = Column { values: Values { phys_type: .Int32 }, max_def: 1, num_rows: n }
+    for i in 0..n {
+        let valid: bool = i % 7 != 2
+        c.def_levels.push(if valid { 1 } else { 0 })
+        if valid { c.values.i32s.push(i.to_i32()) }
+    }
+    let present: u64 = c.values.len()
+    let schema: Vec<SchemaElement> = [SchemaElement.group("schema", .Required, 1), SchemaElement.column("x", .Optional, .Int32)]
+    for encoding in [Encoding.Plain, .RleDictionary, .DeltaBinaryPacked] {
+        let w = FileWriter.new(schema.clone(), WriteOptions { max_page_rows: 300, column: ColumnOptions { encoding: .Some(encoding) } })?
+        w.write_row_group([c.clone()])?
+        let (file, meta) = FileWriter.finish(move w)?
+        let got = read_arrow_column(file, meta, 0, 0, ReadOptions {})?
+        assert got.def_levels.is_empty()
+        assert got.num_slots() == n
+        assert got.null_count() == n - present
+        assert got.validity() == c.validity()
+        assert got.padded_values() == got.values
+        for i in 0..n { assert std.bytes.load_i32_le(got.values.bytes, i * 4) == (if i % 7 != 2 { i.to_i32() } else { 0 }) }
+        assert (try assemble_leaves(meta, [0], [move got])) is .Err(.InvalidArgument(_))
+        // Nulls take room as well.
+        for (size, fits) in [(n * 4, true), (n * 4 - 1, false)] {
+            let read = ReadOptions { limits: Limits { max_column_bytes: size } }
+            let some = try read_arrow_column(file, meta, 0, 0, move read)
+            assert if fits { some.is_ok() } else { some is .Err(.SizeLimit) }
+        }
+        // Without all of the rows, levels stay as they are.
+        let few = read_arrow_column(file, meta, 0, 0, ReadOptions { rows: .Some([RowRange { start: 290, end: 310 }]) })?
+        assert few.valid_bits.is_empty() && few.def_levels.len() == 20
+    }
+}
+
+test "deprecated BIT_PACKED levels become bits" { // kaizen:allow-compat
+    let levels: Vec<u16> = [if i % 5 == 1 || i > 90 { 1u16 } else { 0u16 } for i in 0..101u64]
+    let packed: Vec<u8> = []
+    encode_levels_bit_packed([x.to_u32() for x in levels], 1, mut packed)
+    let scratch: Vec<u32> = []
+    let out: Vec<u8> = [5]
+    let (used, set) = decode_v1_bits(.BitPacked, packed, 101, 3, mut scratch, mut out)? // kaizen:allow-compat
+    assert used == 13 && set == levels.count({ x => x == 1 })
+    assert out.len() == 13 && out[0] & 7 == 5
+    for i in 0..101u64 { assert (out[(i + 3) / 8] >> ((i + 3) % 8).to_u8() & 1).to_u16() == levels[i] }
+    assert (try decode_v1_bits(.Plain, packed, 101, 3, mut scratch, mut out)) is .Err(.UnsupportedEncoding(_))
+}

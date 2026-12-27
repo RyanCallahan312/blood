@@ -17,6 +17,8 @@ pub struct FileWriter {
     /// Rows waiting for `write_batch` to fill a row group.
     priv buffered: Vec<Column> = [],
     priv scratch: CompressScratch,
+    /// How many entries the last dictionary of each column had.
+    priv entries: Vec<u64>,
     priv encryptor: Option<FileEncryptor> = .None,
     priv nonces: Nonces,
 }
@@ -58,6 +60,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
             fail .InvalidArgument { msg: "a sorting column is outside the schema" }
         }
     }
+    let leaf_count: u64 = leaves.len()
     let meta = FileMetaData {
         version: options.file_version,
         schema: move schema,
@@ -79,7 +82,7 @@ pub fn FileWriter.new(move schema: Vec<SchemaElement>, move options: WriteOption
     }
     FileWriter {
         options: move options, meta: move meta, out: std.bytes.of_str(magic), scratch: new_compress_scratch(),
-        encryptor: move encryptor, nonces: Nonces { seed: move seed },
+        entries: Vec.filled(leaf_count, 0u64), encryptor: move encryptor, nonces: Nonces { seed: move seed },
     }
 }
 
@@ -127,15 +130,22 @@ priv fn check_column(c: Column, leaf: LeafColumn) fails { Error } {
     }
 }
 
-priv fn FileWriter.check_batch(w: FileWriter, columns: [Column]) fails { Error } {
+/// Fail unless there's one column for each leaf, all with the same rows.
+priv fn FileWriter.check_shape(w: FileWriter, columns: [Column]) fails { Error } {
     if columns.len() != w.meta.leaves.len() {
         fail .InvalidArgument { msg: "expected ${w.meta.leaves.len()} columns but got ${columns.len()}" }
     }
+    for c in columns {
+        if c.num_rows != columns[0].num_rows { fail .InvalidArgument { msg: "columns have different row counts" } }
+    }
+}
+
+priv fn FileWriter.check_batch(w: FileWriter, columns: [Column]) fails { Error } {
+    w.check_shape(columns)?
     let lengths = vector_lengths(w.meta.schema, w.meta.leaves)
     for i in 0..columns.len() {
         check_column(columns[i], w.meta.leaves[i])?
         if lengths[i] > 0 { check_vectors(columns[i], w.meta.leaves[i], lengths[i])? }
-        if columns[i].num_rows != columns[0].num_rows { fail .InvalidArgument { msg: "columns have different row counts" } }
     }
 }
 
@@ -166,12 +176,23 @@ pub fn FileWriter.write_batch(mut w: FileWriter, columns: [Column]) fails { Erro
     }
 }
 
+/// Do what `write_batch` does, without a copy when no other rows are waiting.
+pub fn FileWriter.take_batch(mut w: FileWriter, move columns: Vec<Column>) fails { Error } {
+    let limit: u64 = std.num.max(1, w.options.max_row_group_rows)
+    if columns.is_empty() || !w.buffered.is_empty() || columns[0].num_rows > limit {
+        w.write_batch(columns)?
+        return
+    }
+    w.check_batch(columns)?
+    w.buffered = move columns
+    if w.buffered[0].num_rows == limit { w.flush()? }
+}
+
 /// Add rows given as nested arrays, one for each top-level field in schema order. Their `node` numbers
 /// are ignored.
 pub fn FileWriter.write_table(mut w: FileWriter, columns: Vec<Array>, num_rows: u64) fails { Error } {
     let tree = SchemaTree.from_metadata(w.meta)?
-    let leaves = shred(w.meta, tree, columns, num_rows)?
-    w.write_batch(leaves)?
+    w.take_batch(shred(w.meta, tree, columns, num_rows)?)?
 }
 
 /// Nested fields of the file's schema, for building arrays.
@@ -204,16 +225,65 @@ priv fn FileWriter.append_row_group(mut w: FileWriter, columns: [Column]) fails 
 priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { Error } {
     let ordinal: u64 = w.meta.row_groups.len()
     let rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
-    let group_start: u64 = w.position()
-    let chunks: Vec<ColumnChunk> = []
-    let blooms: Vec<Option<BloomFilter>> = []
-    let total_bytes: i64 = 0
-    let total_packed: i64 = 0
+    let start: u64 = w.position()
+    let size: u64 = 0
+    for c in columns { size += plain_size(c.values, RowRange { start: 0, end: c.values.len() }) }
+    // Growing a large buffer copies it, and room that stays unused costs next to nothing.
+    let room: u64 = std.num.min(size + size / 64, MAX_EARLY_ROOM)
+    if w.out.cap() - w.out.len() < room { w.out.reserve(std.num.max(room, std.num.max(w.out.len(), std.num.min(w.out.len() * 4, MAX_EARLY_ROOM)))) }
+    let made: Vec<PlacedChunk> = []
     for i in 0..columns.len() {
         let leaf = w.meta.leaves[i]
-        let base: i64 = w.position().to_i64()
+        let base: u64 = w.position()
         let cipher = writer_cipher(w, ordinal, i)?
-        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true, mut w.out)?
+        let chunk = write_chunk(columns[i], leaf, w.options, cipher, mut w.nonces, mut w.scratch, true, mut w.entries[i], mut w.out)?
+        made.push(PlacedChunk { chunk: move chunk, base })
+    }
+    for i in 0..columns.len() {
+        let .Some(f) = chunk_bloom(columns[i], w.meta.leaves[i], w.options) else { continue }
+        let at: u64 = w.position()
+        if writer_cipher(w, ordinal, i)? is .Some(k) {
+            let whole: Vec<u8> = []
+            f.write_into(mut whole)
+            let (_, bits) = read_bloom_header(whole)?
+            seal_module(k, mut w.nonces, MODULE_BLOOM_HEADER, 0, whole.view_of()[0..bits], mut w.out)?
+            seal_module(k, mut w.nonces, MODULE_BLOOM_BITS, 0, whole.view_of()[bits..whole.len()], mut w.out)?
+        } else {
+            f.write_into(mut w.out)
+        }
+        made[i].bloom_at = at
+        made[i].bloom_len = w.position() - at
+    }
+    w.add_row_group(rows, start, move made)
+}
+
+/// A finished chunk whose pages are in the file.
+priv struct PlacedChunk {
+    priv chunk: ChunkOutput,
+    /// File offset of its first byte.
+    priv base: u64,
+    /// Where its bloom filter is. The length is 0 when it has none.
+    priv bloom_at: u64 = 0,
+    priv bloom_len: u64 = 0,
+}
+
+priv fn chunk_bloom(c: Column, leaf: LeafColumn, options: WriteOptions) -> Option<BloomFilter> {
+    match options.for_column(leaf.dotted_path()).bloom_filter_fpp {
+        .Some(fpp) if leaf.phys_type != .Boolean => .Some(build_bloom(c.values, fpp)),
+        _ => .None,
+    }
+}
+
+/// Record a row group whose bytes, starting at `start`, are in the file.
+priv fn FileWriter.add_row_group(mut w: FileWriter, rows: u64, start: u64, move made: Vec<PlacedChunk>) {
+    let ordinal: u64 = w.meta.row_groups.len()
+    let chunks: Vec<ColumnChunk> = []
+    let total_bytes: i64 = 0
+    let total_packed: i64 = 0
+    for placed in move made {
+        let PlacedChunk { chunk, base: at, bloom_at, bloom_len } = move placed
+        let leaf = w.meta.leaves[chunks.len()]
+        let base: i64 = at.to_i64()
         let m = move chunk.meta
         m.data_page_offset += base
         if m.dictionary_page_offset is .Some(at) { m.dictionary_page_offset = .Some(at + base) }
@@ -225,10 +295,10 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         total_packed += m.total_compressed_size
         w.column_indexes.push(move chunk.column_index)
         w.offset_indexes.push(move chunk.offset_index)
-        blooms.push(match w.options.for_column(leaf.dotted_path()).bloom_filter_fpp {
-            .Some(fpp) if leaf.phys_type != .Boolean => .Some(build_bloom(columns[i].values, fpp)),
-            _ => .None,
-        })
+        if bloom_len > 0 {
+            m.bloom_filter_offset = .Some(bloom_at.to_i64())
+            m.bloom_filter_length = .Some(bloom_len.to_i32())
+        }
         // file_offset is deprecated, and the format asks writers to store 0. // kaizen:allow-compat
         let crypto: Option<ColumnCryptoMetaData> = match w.options.encryption {
             .Some(o) => column_crypto(o, leaf),
@@ -236,36 +306,233 @@ priv fn FileWriter.append_chunks(mut w: FileWriter, columns: [Column]) fails { E
         }
         chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move m), crypto_metadata: move crypto })
     }
-    for i in 0..chunks.len() {
-        let .Some(f) = blooms[i] else { continue }
-        let at: u64 = w.position()
-        if writer_cipher(w, ordinal, i)? is .Some(k) {
-            let whole: Vec<u8> = []
-            f.write_into(mut whole)
-            let (_, bits) = read_bloom_header(whole)?
-            seal_module(k, mut w.nonces, MODULE_BLOOM_HEADER, 0, whole.view_of()[0..bits], mut w.out)?
-            seal_module(k, mut w.nonces, MODULE_BLOOM_BITS, 0, whole.view_of()[bits..whole.len()], mut w.out)?
-        } else {
-            f.write_into(mut w.out)
-        }
-        let taken = std.mem.take(mut chunks[i].meta_data)
-        if move taken is .Some(m) {
-            m.bloom_filter_offset = .Some(at.to_i64())
-            m.bloom_filter_length = .Some((w.position() - at).to_i32())
-            chunks[i].meta_data = .Some(move m)
-        }
-    }
     w.meta.num_rows += rows.to_i64()
     w.meta.row_groups.push(RowGroup {
         columns: move chunks,
         total_byte_size: total_bytes,
         num_rows: rows.to_i64(),
-        file_offset: .Some(group_start.to_i64()),
+        file_offset: .Some(start.to_i64()),
         total_compressed_size: .Some(total_packed),
         sorting_columns: w.options.sorting_columns.clone(),
         // Only encryption needs the ordinal, and it has its own check.
         ordinal: if ordinal <= 32767 { .Some(ordinal.to_i16()) } else { .None },
     })
+}
+
+/// Write row groups, each a list with one column for each leaf, using every thread `Tasks` offers. The file
+/// is the same as after a `write_row_group` for each. If any chunk fails, none of the groups are written.
+///
+/// Finished chunks stay in memory until all of them are done, so pass as many groups as should be held
+/// at once. An encrypted file is written on one thread, because its nonces come from a counter.
+pub fn FileWriter.write_row_groups(mut w: FileWriter, groups: [Vec<Column>]) needs { std.tasks.Tasks } fails { Error } {
+    if w.encryptor.is_some() {
+        for g in groups { w.check_batch(g)? }
+        w.flush()?
+        for g in groups { w.append_row_group(g)? }
+        return
+    }
+    let jobs: Vec<Job> = []
+    for g in 0..groups.len() {
+        w.check_shape(groups[g])?
+        for i in 0..groups[g].len() {
+            let v = groups[g][i].values
+            jobs.push(Job { chunk: ChunkRef { row_group: g, column: i }, size: v.len() * 8 + v.bytes.len(), place: jobs.len() })
+        }
+    }
+    let lengths = vector_lengths(w.meta.schema, w.meta.leaves)
+    let leaves: [LeafColumn] = w.meta.leaves
+    let options: WriteOptions = w.options.clone()
+    largest_first(mut jobs)
+    let made = in_order(std.tasks.par_map_dynamic(jobs, 1) { job =>
+        let c = job.chunk
+        (job.place, try make_chunk(groups[c.row_group][c.column], leaves[c.column], lengths[c.column], options))
+    })?
+    w.flush()?
+    w.place_chunks([if g.is_empty() { 0 } else { g[0].num_rows } for g in groups], move made)
+}
+
+/// Encodes the fields of row groups away from the file, so that threads can share the work. `FileWriter.encoder`
+/// makes one.
+pub struct FieldEncoder {
+    priv leaves: Vec<LeafColumn>,
+    /// Length of each leaf column's vectors, or 0.
+    priv lengths: Vec<u64>,
+    priv options: WriteOptions,
+    /// The first leaf column of each top-level field, and the end.
+    priv firsts: Vec<u64>,
+}
+
+/// A field of a row group, ready for `FileWriter.append_fields`.
+pub struct EncodedField {
+    priv field: u64,
+    priv rows: u64,
+    priv chunks: Vec<LooseChunk>,
+}
+
+/// An encoder for this file, or `.None` if it's encrypted, because then its nonces come from a counter.
+pub fn FileWriter.encoder(w: FileWriter) -> Option<FieldEncoder> fails { Error } {
+    if w.encryptor.is_some() { return .None }
+    let tree = w.tree()?
+    let firsts: Vec<u64> = [tree.first_leaf(root) ?? 0 for root in tree.roots]
+    firsts.push(w.meta.leaves.len())
+    .Some(FieldEncoder {
+        leaves: w.meta.leaves.clone(), lengths: vector_lengths(w.meta.schema, w.meta.leaves), options: w.options.clone(), firsts: move firsts,
+    })
+}
+
+/// Encode top-level field `field` of a row group with `rows` rows, from the columns that `shred_field` returns.
+pub fn FieldEncoder.encode(e: FieldEncoder, field: u64, columns: [Column], rows: u64) -> EncodedField needs { std.tasks.Tasks } fails { Error } {
+    if field + 1 >= e.firsts.len() { fail .InvalidArgument { msg: "there is no field ${field}" } }
+    let first: u64 = e.firsts[field]
+    if first + columns.len() != e.firsts[field + 1] {
+        fail .InvalidArgument { msg: "expected ${e.firsts[field + 1] - first} columns but got ${columns.len()}" }
+    }
+    for c in columns { if c.num_rows != rows { fail .InvalidArgument { msg: "columns have different row counts" } } }
+    let out = EncodedField { field, rows, chunks: [] }
+    if columns.len() == 1 {
+        out.chunks.push(make_chunk(columns[0], e.leaves[first], e.lengths[first], e.options)?)
+        return out
+    }
+    let places: Vec<u64> = [i for i in 0..columns.len()]
+    let done = std.tasks.par_map_dynamic(places, 1) { i => try make_chunk(columns[i], e.leaves[first + i], e.lengths[first + i], e.options) }
+    for chunk in move done { out.chunks.push((move chunk)?) }
+    out
+}
+
+/// Append row groups. `fields` comes from this file's encoder, and has every field of the first group in order, then
+/// those of the next. The file is the same as after a `write_row_group` for each.
+pub fn FileWriter.append_fields(mut w: FileWriter, move fields: Vec<EncodedField>) needs { std.tasks.Tasks } fails { Error } {
+    let wide: u64 = w.tree()?.roots.len()
+    let rows: Vec<u64> = []
+    let made: Vec<LooseChunk> = []
+    let at: u64 = 0
+    for f in move fields {
+        if at == 0 { rows.push(f.rows) }
+        if f.field != at || f.rows != rows[rows.len() - 1] {
+            fail .InvalidArgument { msg: "expected field ${at} with ${rows[rows.len() - 1]} rows but got field ${f.field} with ${f.rows}" }
+        }
+        made.append_move(move f.chunks)
+        at = if at + 1 == wide { 0 } else { at + 1 }
+    }
+    if at != 0 { fail .InvalidArgument { msg: "a row group has ${at} of ${wide} fields" } }
+    w.flush()?
+    w.place_chunks(rows, move made)
+}
+
+/// Append finished chunks of row groups with these rows.
+priv fn FileWriter.place_chunks(mut w: FileWriter, rows: [u64], move made: Vec<LooseChunk>) needs { std.tasks.Tasks } {
+    let columns: u64 = w.meta.leaves.len()
+    // A group's chunks come first, then its bloom filters.
+    let parts: Vec<Part> = []
+    // The first part of each chunk, and the part with its bloom filter.
+    let firsts: Vec<(u64, u64)> = [(0, 0) for _ in made]
+    for g in 0..rows.len() {
+        for i in g * columns..(g + 1) * columns {
+            firsts[i].0 = parts.len()
+            let from: u64 = 0
+            for k in 0..made[i].pages.len() {
+                parts.push(Part { chunk: i, at: .Bytes { from, to: made[i].pages[k].after } })
+                parts.push(Part { chunk: i, at: .Body { page: k } })
+                from = made[i].pages[k].after
+            }
+            parts.push(Part { chunk: i, at: .Bytes { from, to: made[i].bytes.len() } })
+        }
+        for i in g * columns..(g + 1) * columns {
+            firsts[i].1 = parts.len()
+            parts.push(Part { chunk: i, at: .Bloom })
+        }
+    }
+    let base: u64 = w.position()
+    let starts = append_parts(mut w.out, made, parts)
+    let placed: Vec<PlacedChunk> = []
+    let g: u64 = 0
+    let at: u64 = 0
+    for m in move made {
+        let (first, bloom) = firsts[at]
+        placed.push(PlacedChunk { chunk: move m.chunk, base: base + starts[first], bloom_at: base + starts[bloom], bloom_len: m.bloom.len() })
+        at += 1
+        if placed.len() == columns {
+            w.add_row_group(rows[g], base + starts[firsts[at - columns].0], std.mem.take(mut placed))
+            g += 1
+        }
+    }
+    // Only a schema without columns leaves groups over.
+    while g < rows.len() {
+        w.add_row_group(0, base, [])
+        g += 1
+    }
+}
+
+/// Some of a chunk's bytes.
+@derive(Copy)
+priv struct Part {
+    priv chunk: u64,
+    priv at: PartOf,
+}
+
+@derive(Copy)
+priv enum PartOf {
+    Bytes { from: u64, to: u64 },
+    Body { page: u64 },
+    Bloom,
+}
+
+priv fn part_bytes(made: [LooseChunk], p: Part) -> [u8] from { made } {
+    match p.at {
+        .Bytes { from, to } => made[p.chunk].bytes.view_of()[from..to],
+        .Body { page } => {
+            let body = made[p.chunk].pages[page]
+            made[p.chunk].tiles[body.tile].view_of()[body.body.start..body.body.end]
+        },
+        .Bloom => made[p.chunk].bloom,
+    }
+}
+
+/// Bytes each task copies when chunks are joined.
+priv const JOIN_TILE: u64 = 1048576
+
+/// Append the bytes of every part, and return where each starts among them.
+priv fn append_parts(mut out: Vec<u8>, made: [LooseChunk], parts: [Part]) -> Vec<u64> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let total: u64 = 0
+    for p in parts {
+        starts.push(total)
+        total += part_bytes(made, p).len()
+    }
+    // The page indexes and the footer still have to follow.
+    let room: u64 = total + total / 64 + 65536
+    let old: u64 = out.len()
+    if total < JOIN_TILE * 4 || total < old {
+        grow_for(mut out, room)
+        for p in parts { out.push_bytes(part_bytes(made, p)) }
+        return starts
+    }
+    let joined: Vec<u8> = Vec.filled(old + room, 0u8)
+    let _ = std.slice.copy_bytes(mut joined.slice_mut(0, old), out)
+    std.tasks.par_for_chunks_mut(mut joined.slice_mut(old, old + total), JOIN_TILE) { k, to =>
+        let at: u64 = k * JOIN_TILE
+        let end: u64 = at + to.len()
+        let done: u64 = 0
+        let i: u64 = starts.view_of().partition_point({ s => s <= at }) - 1
+        while done < to.len() {
+            let part: [u8] = part_bytes(made, parts[i])
+            let piece: [u8] = part[at + done - starts[i]..std.num.min(part.len(), end - starts[i])]
+            let _ = std.slice.copy_bytes(mut to[done..done + piece.len()], piece)
+            done += piece.len()
+            i += 1
+        }
+    }
+    joined.truncate(old + total)
+    out = move joined
+    starts
+}
+
+priv fn make_chunk(c: Column, leaf: LeafColumn, length: u64, options: WriteOptions) -> LooseChunk needs { std.tasks.Tasks } fails { Error } {
+    check_column(c, leaf)?
+    if length > 0 { check_vectors(c, leaf, length)? }
+    let made = write_loose_chunk(c, leaf, options, true)?
+    if chunk_bloom(c, leaf, options) is .Some(f) { f.write_into(mut made.bloom) }
+    made
 }
 
 /// File offset of the next byte.

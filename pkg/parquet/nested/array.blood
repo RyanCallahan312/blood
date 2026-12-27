@@ -64,6 +64,72 @@ priv fn one_if(x: bool) -> u64 {
     if x { 1 } else { 0 }
 }
 
+/// Which of up to 64 slots start an entry of a node, hold one that's present, and hold an item of its
+/// list, with the first slot in the lowest bit.
+@derive(Copy)
+priv struct LevelMasks {
+    entries: u64,
+    valid: u64,
+    items: u64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn level_masks(n: Node, defs: [u16], reps: [u16], from: u64, count: u64) -> LevelMasks {
+    let entry_rep: u16 = n.entry_rep.to_u16()
+    let entry_def: u16 = n.entry_def.to_u16()
+    let item_rep: u16 = n.item_rep.to_u16()
+    let item_def: u16 = n.item_def.to_u16()
+    let valid_def: u16 = n.def_level.to_u16()
+    let m = LevelMasks { entries: 0, valid: 0, items: 0 }
+    if count == 64 {
+        for part in 0..4 {
+            let def = std.simd.u16x16.load_slice(defs, from + part * 16)
+            let rep = std.simd.u16x16.load_slice(reps, from + part * 16)
+            let entries = (rep <= std.simd.u16x16.splat(entry_rep)) & (def >= std.simd.u16x16.splat(entry_def))
+            let items = (rep <= std.simd.u16x16.splat(item_rep)) & (def >= std.simd.u16x16.splat(item_def))
+            m.entries |= entries.bitmask().to_u64() << (part * 16)
+            m.valid |= (def >= std.simd.u16x16.splat(valid_def)).bitmask().to_u64() << (part * 16)
+            m.items |= items.bitmask().to_u64() << (part * 16)
+        }
+        return m
+    }
+    for k in 0..count {
+        let def: u16 = defs[from + k]
+        let rep: u16 = reps[from + k]
+        m.entries |= (one_if(rep <= entry_rep) & one_if(def >= entry_def)) << k
+        m.valid |= one_if(def >= valid_def) << k
+        m.items |= (one_if(rep <= item_rep) & one_if(def >= item_def)) << k
+    }
+    m
+}
+
+/// Append whether each level is `least` or more. Returns how many are.
+@overflow(wrap)
+priv fn levels_reach(levels: [u16], least: u16, mut out: Vec<bool>) -> u64 {
+    grow_for(mut out, levels.len())
+    let block: [bool; 512] = [false; 512]
+    let whole: u64 = levels.len() / 512 * 512
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < whole {
+        let part: [u16] = levels[i..i + 512]
+        let here: u16 = 0
+        for k in 0..512u64 {
+            block[k] = part[k] >= least
+            here += if part[k] >= least { 1 } else { 0 }
+        }
+        count += here.to_u64()
+        push_block(block, 512, mut out)
+        i += 512
+    }
+    for x in levels[whole..levels.len()] {
+        out.push(x >= least)
+        count += if x >= least { 1 } else { 0 }
+    }
+    count
+}
+
 /// Read a node's validity and offsets from the levels of any column under it.
 @overflow(wrap)
 priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
@@ -77,38 +143,68 @@ priv fn read_layout(c: Column, n: Node, num_rows: u64, mut out: Array) {
         out.len = slots
         return
     }
+    if !is_list && c.max_rep == 0 && n.entry_def == 0 {
+        // Every slot is an entry.
+        let present: u64 = levels_reach(c.def_levels, n.def_level.to_u16(), mut out.validity)
+        out.len = slots
+        if present == slots { out.validity.clear() }
+        return
+    }
     let zeros: Vec<u16> = if c.max_def == 0 || c.max_rep == 0 { Vec.filled(slots, 0) } else { [] }
     let defs: [u16] = if c.max_def == 0 { zeros } else { c.def_levels }
     let reps: [u16] = if c.max_rep == 0 { zeros } else { c.rep_levels }
-    let entry_rep: u16 = n.entry_rep.to_u16()
-    let entry_def: u16 = n.entry_def.to_u16()
-    let item_rep: u16 = n.item_rep.to_u16()
-    let item_def: u16 = n.item_def.to_u16()
     let valid_def: u16 = n.def_level.to_u16()
-    let validity: [bool; 512] = [false; 512]
+    let validity: [bool; 576] = [false; 576]
+    let flags: [bool; 128] = [false; 128]
     let offsets: [u64; 512] = [0; 512]
     let at: u64 = 0
     let items: u64 = 0
     let valid: u64 = 0
     grow_for(mut out.validity, std.num.min(num_rows, slots))
     if is_list { grow_for(mut out.offsets, std.num.min(num_rows, slots) + 1) }
-    for i in 0..slots {
-        // Write an entry whether or not a new one starts here, and keep it only if so. Lists have
-        // unpredictable lengths, so a branch would often go the wrong way.
-        let def: u16 = defs[i]
-        let rep: u16 = reps[i]
-        validity[at & 511] = def >= valid_def
-        offsets[at & 511] = items
-        let entry: u64 = one_if(rep <= entry_rep) & one_if(def >= entry_def)
-        at += entry
-        valid += entry & one_if(def >= valid_def)
-        items += one_if(rep <= item_rep) & one_if(def >= item_def)
-        if at == BLOCK {
-            grow_for(mut out.validity, BLOCK)
-            push_block(validity, BLOCK, mut out.validity)
+    let i: u64 = 0
+    while i < slots {
+        let count: u64 = std.num.min(slots - i, 64)
+        let g = level_masks(n, defs, reps, i, count)
+        valid += (g.entries & g.valid).popcount()
+        let rest: u64 = g.entries
+        if is_list {
+            while rest != 0 {
+                let bit: u64 = rest.trailing_zeros()
+                validity[at & 511] = (g.valid >> bit) & 1 == 1
+                // Items before this entry are those of the groups before and of the slots before it here.
+                offsets[at & 511] = items + (g.items & ((1 << bit) - 1)).popcount()
+                at += 1
+                rest = rest & (rest - 1)
+            }
+        } else if rest != 0 {
+            {
+                let levels: [u16] = defs[i..i + count]
+                for k in 0..count { flags[k] = levels[k] >= valid_def }
+            }
+            // Nearly every slot is an entry, so copy the runs between those that aren't. Each copy writes
+            // 64 flags, and the next one starts where the run ends.
+            let from: u64 = 0
+            while rest != 0 {
+                let gap: u64 = rest.trailing_zeros()
+                let run: u64 = (~(rest >> gap)).trailing_zeros()
+                from += gap
+                let source: u64 = from & 63
+                let target: u64 = at & 511
+                for k in 0..64 { validity[target + k] = flags[source + k] }
+                at += run
+                from += run
+                rest = if gap + run >= 64 { 0 } else { rest >> (gap + run) }
+            }
+        }
+        items += g.items.popcount()
+        i += count
+        if at > 512 - 64 {
+            grow_for(mut out.validity, at)
+            push_block(validity, at, mut out.validity)
             if is_list {
-                grow_for(mut out.offsets, BLOCK)
-                push_block(offsets, BLOCK, mut out.offsets)
+                grow_for(mut out.offsets, at)
+                push_block(offsets, at, mut out.offsets)
             }
             at = 0
         }
@@ -150,6 +246,36 @@ priv fn SchemaTree.has_all_leaves(t: SchemaTree, node: u64, present: Vec<bool>) 
     t.nodes[node].children.len() > 0
 }
 
+/// Leaf columns of the named top-level fields, or every leaf column when `fields` is empty.
+pub fn leaves_of(meta: FileMetaData, fields: [str]) -> Vec<u64> fails { Error } {
+    for name in fields {
+        if meta.leaves.find_index({ l => l.path[0] == name }) is .None { fail .ColumnNotFound { name: name.clone() } }
+    }
+    let out: Vec<u64> = []
+    for i in 0..meta.leaves.len() {
+        let wanted: bool = fields.is_empty()
+        for name in fields { wanted = wanted || meta.leaves[i].path[0] == name }
+        if wanted { out.push(i) }
+    }
+    out
+}
+
+/// Assemble the columns that belong to `leaves`, which are in ascending order.
+pub fn assemble_leaves(meta: FileMetaData, leaves: [u64], move columns: Vec<Column>) -> Table fails { Error } {
+    if columns.len() != leaves.len() { fail .InvalidArgument { msg: "expected ${leaves.len()} columns but got ${columns.len()}" } }
+    let all: Vec<Option<Column>> = []
+    let num_rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
+    let k: u64 = 0
+    for c in move columns {
+        if !c.valid_bits.is_empty() { fail .InvalidArgument { msg: "columns from `read_arrow_column` can't be assembled" } }
+        while all.len() < leaves[k] { all.push(.None) }
+        all.push(.Some(move c))
+        k += 1
+    }
+    while all.len() < meta.leaves.len() { all.push(.None) }
+    assemble(meta, move all, num_rows)?
+}
+
 /// Read top-level fields of a row group from a file held in memory. `fields` names them, or is empty
 /// for all.
 pub fn read_table(
@@ -159,25 +285,10 @@ pub fn read_table(
     fields: [str],
     options: ReadOptions,
 ) -> Table fails { Error } {
-    for name in fields {
-        let found: bool = false
-        for leaf in meta.leaves { found = found || leaf.path[0] == name }
-        if !found { fail .ColumnNotFound { name: name.clone() } }
-    }
-    let columns: Vec<Option<Column>> = []
-    let num_rows: u64 = 0
-    for i in 0..meta.leaves.len() {
-        let wanted: bool = fields.len() == 0
-        for name in fields { wanted = wanted || meta.leaves[i].path[0] == name }
-        if !wanted {
-            columns.push(.None)
-            continue
-        }
-        let c = read_column(file, meta, row_group, i, options.clone())?
-        num_rows = c.num_rows
-        columns.push(.Some(move c))
-    }
-    assemble(meta, move columns, num_rows)?
+    let leaves = leaves_of(meta, fields)?
+    let columns: Vec<Column> = []
+    for i in leaves { columns.push(read_column(file, meta, row_group, i, options.clone())?) }
+    assemble_leaves(meta, leaves, move columns)?
 }
 
 /// Append one entry. `ranks` holds, for each leaf node with nulls, the values before each entry.

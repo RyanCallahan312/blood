@@ -8,9 +8,9 @@ feature of the format with the tests that cover it.
 
 | Package | What it does | Capabilities |
 |---|---|---|
-| `parquet` | Reading and writing, over bytes or a function that fetches byte ranges | none |
-| `parquet.io` | Files on disk, read by position and written one row group at a time | `.Fs` |
-| `parquet.arrow` | Conversion to and from `arrow` record batches | none |
+| `parquet` | Reading and writing, over bytes or a function that fetches byte ranges | `.Scheduler` |
+| `parquet.io` | Files on disk, read by position and written one row group at a time | `.Fs`, `.Scheduler` |
+| `parquet.arrow` | Conversion to and from `arrow` record batches | `.Scheduler` |
 
 The encryption is built on Blood's cryptography, which **hasn't been audited**. Don't rely on it to protect
 real data.
@@ -69,6 +69,7 @@ fn prices_in(path: str, name: str) -> Vec<f64> needs { std.sys.Fs } fails { std.
 |---|---|
 | The footer | `read_metadata`, or `read_encrypted_metadata` with keys |
 | A column's values and levels | `read_column` |
+| The same with values in Arrow's layout, for your own conversion | `read_arrow_column` |
 | A column's distinct values, and a code for each value | `read_column_codes` |
 | Structs, lists and maps, for some or all fields | `read_table` |
 | Some rows at a time | `BatchReader`, or `parquet.io.FileReader.batches` |
@@ -92,7 +93,7 @@ compare dictionary values before combining codes from different row groups. Dupl
 and values from non-dictionary pages get codes too.
 
 This helps most when a file uses a dictionary. In 4 million rows, reading 50 region names as codes and
-counting each took half as long as reading the strings. Nearly unique names took 288 ms instead of 7.
+counting each took 60% as long as reading the strings. Nearly unique names took 121 ms instead of 6.
 
 An annotation such as `DECIMAL` or `TIMESTAMP` is reported on the leaf but doesn't change the values, which stay in their
 physical type. `parquet.arrow` does convert them.
@@ -107,6 +108,40 @@ encryption, for the whole file or for single columns.
 
 By default the writer produces V1 pages with Snappy, dictionaries where they help, checksums, statistics and
 page indexes. It drops a dictionary when nearly all values are distinct.
+
+### Using every core
+
+These do the same work on every thread that `std.tasks.Tasks` offers:
+
+| Instead of | Call |
+|---|---|
+| `read_column` for each chunk | `read_columns` with a list of `ChunkRef` |
+| `read_arrow_column` for each chunk | `read_arrow_columns` with a list of `ChunkRef` |
+| `read_table` for each row group | `read_tables` |
+| `write_row_group` for each group | `FileWriter.write_row_groups` |
+| `parquet.arrow.read_batch` for each row group | `parquet.arrow.read_batches` |
+| `parquet.arrow.write_batch` and `flush` for each batch | `parquet.arrow.write_batches` |
+| `write_row_group`, for columns your own tasks make | `FileWriter.encoder`, `FieldEncoder.encode` in each task, then `FileWriter.append_fields` |
+
+```blood
+/// Rewrite a file with Zstandard, using every core.
+fn recompress(file: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { parquet.Error } {
+    let meta = parquet.read_metadata(file, parquet.Limits.default())?
+    let groups: Vec<u64> = [g for g in 0..meta.row_groups.len()]
+    let batches = parquet.arrow.read_batches(file, meta, groups, [], parquet.ReadOptions {}, parquet.arrow.ConvertOptions {})?
+    if batches.is_empty() { fail .InvalidArgument { msg: "no rows" } }
+    let options = parquet.WriteOptions { column: parquet.ColumnOptions { codec: .Zstd } }
+    let w = parquet.arrow.new_writer(batches[0].schema(), move options)?
+    parquet.arrow.write_batches(mut w, batches)?
+    let (out, _) = parquet.FileWriter.finish(move w)?
+    out
+}
+```
+
+Your program chooses the threads with `provide { std.tasks.Tasks = std.tasks.PoolTasks }`. If its package lists `caps`, include
+`.Scheduler`, and grant it to these packages: `Dep { name: "parquet", caps: [.Scheduler] }`. Results come back in the order you asked for, and files hold the same bytes as when written on one thread. Everything a call reads or
+writes is in memory at once, so pass a few row groups at a time for a large file. Encrypted files are written on one thread, because their
+nonces come from a counter. `parquet.io` has `read_columns`, `read_tables` and `write_row_groups` for files on disk.
 
 ### Query functions
 
@@ -155,17 +190,18 @@ encrypted files and chunks stored in other files. Use `read_column` for anything
 
 ## Speed
 
-Milliseconds to read and write 4 million rows of nine columns on one thread of an Apple M5 Pro, beside PyArrow 27.0.0
-with the same row groups, page limits and codec. Each number adds up the fastest run for each column.
+Milliseconds to read and write 4 million rows of nine columns on an Apple M5 Pro, beside PyArrow 27.0.0
+with the same row groups, page limits and codec. On one thread, each number adds up the fastest run for each column. On all 18 cores, the
+whole table goes to or from Arrow. PyArrow only writes on one thread.
 
-| Codec | Read | PyArrow | Write | PyArrow |
-|---|---|---|---|---|
-| none | 22 | 63 | 68 | 384 |
-| Snappy | 83 | 118 | 186 | 509 |
-| Zstandard | 98 | 149 | 346 | 578 |
+| Codec | One thread: read | PyArrow | Write | PyArrow | All cores: read | PyArrow | Write | PyArrow |
+|---|---|---|---|---|---|---|---|---|
+| none | 17 | 62 | 38 | 368 | 4.8 | 13 | 12 | 376 |
+| Snappy | 77 | 116 | 165 | 494 | 8.6 | 23 | 19 | 508 |
+| Zstandard | 92 | 147 | 313 | 566 | 9.5 | 27 | 34 | 567 |
 
-Totals hide differences between columns. Plain numbers without compression read up to 1.6 times slower than in PyArrow,
-and Zstandard writes of long unique strings take 1.2 times as long. `bparquet --time` in
+Totals hide differences between columns. Plain numbers without compression read about as fast as in PyArrow,
+and Zstandard writes of long unique strings take 12% longer. `bparquet --time` in
 `apps/bparquet` measures a file of your own.
 
 ## Source layout

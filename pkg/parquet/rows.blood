@@ -27,20 +27,41 @@ priv fn ranges_overlap(ranges: [RowRange], start: u64, end: u64) -> bool {
     false
 }
 
+/// Append every item of `from`.
+priv fn push_all<T: std.Copy>(from: [T], mut out: Vec<T>) {
+    grow_for(mut out, from.len())
+    push_block(from, from.len(), mut out)
+}
+
 /// Append values `from..to` of `src`.
+@overflow(wrap)
 priv fn append_values(src: Values, from: u64, to: u64, mut out: Values) {
     if from >= to { return }
     match src.phys_type {
-        .Boolean => for i in from..to { out.bools.push(src.bools[i]) },
-        .Int32 => for i in from..to { out.i32s.push(src.i32s[i]) },
-        .Int64 => for i in from..to { out.i64s.push(src.i64s[i]) },
-        .Float => for i in from..to { out.f32s.push(src.f32s[i]) },
-        .Double => for i in from..to { out.f64s.push(src.f64s[i]) },
+        .Boolean => push_all(src.bools.view_of()[from..to], mut out.bools),
+        .Int32 => push_all(src.i32s.view_of()[from..to], mut out.i32s),
+        .Int64 => push_all(src.i64s.view_of()[from..to], mut out.i64s),
+        .Float => push_all(src.f32s.view_of()[from..to], mut out.f32s),
+        .Double => push_all(src.f64s.view_of()[from..to], mut out.f64s),
         .ByteArray => {
+            let ends: [u64] = src.offsets.view_of()[from + 1..to + 1]
             let first: u64 = src.offsets[from]
-            let base: u64 = out.bytes.len()
-            out.bytes.push_bytes(src.bytes.view_of()[first..src.offsets[to]])
-            for i in from + 1..to + 1 { out.offsets.push(src.offsets[i] - first + base) }
+            // How far the bytes move. It wraps when they move toward the front.
+            let shift: u64 = out.bytes.len() - first
+            out.bytes.push_bytes(src.bytes.view_of()[first..ends[ends.len() - 1]])
+            grow_for(mut out.offsets, ends.len())
+            if ends.len() < 16 {
+                for end in ends { out.offsets.push(end + shift) }
+                return
+            }
+            let block: [u64; 512] = [0; 512]
+            let at: u64 = 0
+            while at < ends.len() {
+                let some: [u64] = ends[at..std.num.min(at + BLOCK, ends.len())]
+                for i in 0..some.len() { block[i & (BLOCK - 1)] = some[i] + shift }
+                push_block(block, some.len(), mut out.offsets)
+                at += BLOCK
+            }
         },
         .Int96 | .FixedLenByteArray => {
             out.bytes.push_bytes(src.bytes.view_of()[from * src.width..to * src.width])
@@ -53,36 +74,48 @@ priv fn append_values(src: Values, from: u64, to: u64, mut out: Values) {
 priv fn append_rows(src: Column, first_row: u64, ranges: [RowRange], mut out: Column) {
     let slots: u64 = src.num_slots()
     let top: u16 = src.max_def.to_u16()
+    // Slot, row and value that the ranges so far end at.
+    let slot: u64 = 0
     let row: u64 = first_row
     let value: u64 = 0
-    let next_range: u64 = 0
-    let run_slot: u64 = 0
-    let run_value: u64 = 0
-    let copying: bool = false
-    for i in 0..slots {
-        let starts_row: bool = src.max_rep == 0 || src.rep_levels[i] == 0
-        if starts_row && i > 0 { row += 1 }
-        while next_range < ranges.len() && ranges[next_range].end <= row { next_range += 1 }
-        let wanted: bool = next_range < ranges.len() && ranges[next_range].start <= row
-        if wanted && !copying {
-            run_slot = i
-            run_value = value
-        } else if !wanted && copying {
-            append_slots(src, run_slot, i, run_value, value, mut out)
-        }
-        copying = wanted
-        if wanted && starts_row { out.num_rows += 1 }
-        if src.max_def == 0 || src.def_levels[i] == top { value += 1 }
+    for r in ranges {
+        if r.end <= row { continue }
+        let from: u64 = skip_rows(src, slot, std.num.max(r.start, row) - row, slots)
+        let to: u64 = skip_rows(src, from, r.end - std.num.max(r.start, row), slots)
+        if from == slots { return }
+        let value_from: u64 = value + present_in(src, slot, from, top)
+        let value_to: u64 = value_from + present_in(src, from, to, top)
+        out.num_rows += if src.max_rep == 0 { to - from } else { count_levels(src.rep_levels.view_of()[from..to], 0) }
+        append_slots(src, from, to, value_from, value_to, mut out)
+        slot = to
+        row = r.end
+        value = value_to
     }
-    if copying { append_slots(src, run_slot, slots, run_value, value, mut out) }
+}
+
+/// Slot where the row `count` rows after the one at `from` starts, or `slots` if there's no such row.
+priv fn skip_rows(src: Column, from: u64, count: u64, slots: u64) -> u64 {
+    if src.max_rep == 0 { return if count < slots - from { from + count } else { slots } }
+    if count == 0 { return from }
+    let left: u64 = count
+    let i: u64 = from + 1
+    while i < slots {
+        if src.rep_levels[i] == 0 {
+            left -= 1
+            if left == 0 { return i }
+        }
+        i += 1
+    }
+    slots
+}
+
+/// Values in slots `from..to`.
+priv fn present_in(src: Column, from: u64, to: u64, top: u16) -> u64 {
+    if src.max_def == 0 { to - from } else { count_levels(src.def_levels.view_of()[from..to], top) }
 }
 
 priv fn append_slots(src: Column, from: u64, to: u64, value_from: u64, value_to: u64, mut out: Column) {
-    if src.max_def > 0 {
-        for i in from..to { out.def_levels.push(src.def_levels[i]) }
-    }
-    if src.max_rep > 0 {
-        for i in from..to { out.rep_levels.push(src.rep_levels[i]) }
-    }
+    if src.max_def > 0 { push_all(src.def_levels.view_of()[from..to], mut out.def_levels) }
+    if src.max_rep > 0 { push_all(src.rep_levels.view_of()[from..to], mut out.rep_levels) }
     append_values(src.values, value_from, value_to, mut out.values)
 }

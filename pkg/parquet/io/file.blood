@@ -60,6 +60,54 @@ pub fn FileReader.read_column(
     }?
 }
 
+/// Read several column chunks at the same time, using every thread `Tasks` offers. The columns come back in the
+/// order of `chunks`. Each chunk is read from disk whole, unless `rows` asks for only some of its rows.
+pub fn FileReader.read_columns(
+    r: FileReader,
+    chunks: [parquet.ChunkRef],
+    rows: Option<Vec<parquet.RowRange>>,
+) -> Vec<parquet.Column> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, parquet.Error } {
+    let done = std.tasks.par_map_dynamic(chunks, 1) { c => r.try_chunk(c, rows) }
+    let out: Vec<parquet.Column> = []
+    for result in move done {
+        match move result {
+            .Read(column) => out.push(move column),
+            .Unreadable(e) => fail e,
+            .Invalid(e) => fail e,
+        }
+    }
+    out
+}
+
+/// What came of reading a chunk on another thread.
+priv enum ChunkResult {
+    Read(parquet.Column),
+    Unreadable(std.sys.IoError),
+    Invalid(parquet.Error),
+}
+
+priv fn FileReader.try_chunk(r: FileReader, c: parquet.ChunkRef, rows: Option<Vec<parquet.RowRange>>) -> ChunkResult needs { std.sys.Fs, std.tasks.Tasks } {
+    let column = r.read_chunk(c, rows) catch {
+        std.sys.IoError { path, kind } => return .Unreadable(std.sys.IoError { path, kind }),
+        e => return .Invalid(e),
+    }
+    .Read(move column)
+}
+
+priv fn FileReader.read_chunk(
+    r: FileReader,
+    c: parquet.ChunkRef,
+    rows: Option<Vec<parquet.RowRange>>,
+) -> parquet.Column needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, parquet.Error } {
+    let options = r.options_for(rows)
+    if options.rows.is_some() { return r.read_column(c.row_group, c.column, rows)? }
+    let (len, bytes) = r.with_chunk(c.row_group, c.column) { fd, len =>
+        let (at, n) = parquet.chunk_span(len, r.meta, c.row_group, c.column)?
+        (len, std.sys.Fs.read_exact_at(fd, at, n)?)
+    }?
+    parquet.read_chunk_parallel(bytes, len, r.meta, c.row_group, c.column, move options)?
+}
+
 /// Read a leaf column as distinct values and codes. It takes the same arguments as `read_column`.
 pub fn FileReader.read_column_codes(
     r: FileReader,
@@ -121,23 +169,21 @@ pub fn FileReader.read_table(
     fields: [str],
     rows: Option<Vec<parquet.RowRange>>,
 ) -> parquet.Table needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
-    for name in fields {
-        if r.meta.leaves.find_index({ l => l.path[0] == name }) is .None { fail .ColumnNotFound { name: name.clone() } }
-    }
-    let columns: Vec<Option<parquet.Column>> = []
-    let num_rows: u64 = 0
-    for i in 0..r.meta.leaves.len() {
-        let wanted: bool = fields.is_empty()
-        for name in fields { wanted = wanted || r.meta.leaves[i].path[0] == name }
-        if !wanted {
-            columns.push(.None)
-            continue
-        }
-        let c = r.read_column(row_group, i, rows)?
-        num_rows = c.num_rows
-        columns.push(.Some(move c))
-    }
-    parquet.assemble(r.meta, move columns, num_rows)?
+    let leaves = parquet.leaves_of(r.meta, fields)?
+    let columns: Vec<parquet.Column> = []
+    for i in leaves { columns.push(r.read_column(row_group, i, rows)?) }
+    parquet.assemble_leaves(r.meta, leaves, move columns)?
+}
+
+/// Do what `read_table` does for several whole row groups at the same time, using every thread `Tasks` offers.
+/// The tables come back in the order of `row_groups`.
+pub fn FileReader.read_tables(
+    r: FileReader,
+    row_groups: [u64],
+    fields: [str],
+) -> Vec<parquet.Table> needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, parquet.Error } {
+    let leaves = parquet.leaves_of(r.meta, fields)?
+    parquet.assemble_tables(r.meta, leaves, r.read_columns(parquet.chunks_of(row_groups, leaves), .None)?)?
 }
 
 /// Rows of a row group that satisfy every condition, reading as few pages as its indexes allow.
@@ -207,6 +253,12 @@ pub fn FileWriter.leaves(w: FileWriter) -> [parquet.LeafColumn] from { w } {
 /// Write one row group with exactly these rows.
 pub fn FileWriter.write_row_group(mut w: FileWriter, columns: [parquet.Column]) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     w.writer.write_row_group(columns)?
+    w.file.write_all(w.writer.take_output())?
+}
+
+/// Write several row groups at once, using every thread `Tasks` offers. See `parquet.FileWriter.write_row_groups`.
+pub fn FileWriter.write_row_groups(mut w: FileWriter, groups: [Vec<parquet.Column>]) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, parquet.Error } {
+    w.writer.write_row_groups(groups)?
     w.file.write_all(w.writer.take_output())?
 }
 

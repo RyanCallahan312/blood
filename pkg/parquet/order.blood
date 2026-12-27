@@ -137,23 +137,36 @@ pub fn Values.bounds(v: Values, from: u64, to: u64, order: SortOrder, total_orde
     if from >= to || order == .Undefined { return out }
     match v.phys_type {
         .Boolean => {
-            let any_true: bool = false
-            let any_false: bool = false
-            for i in from..to {
-                if v.bools[i] { any_true = true } else { any_false = true }
+            let s: [bool] = v.bools.view_of()[from..to]
+            // Most columns soon have both values, and then the rest doesn't matter.
+            let seen: u64 = 0
+            let trues: u64 = 0
+            while seen < s.len() && (trues == 0 || trues == seen) {
+                let next: u64 = std.num.min(seen + 256, s.len())
+                let more: u32 = 0
+                for x in s[seen..next] { more += if x { 1 } else { 0 } }
+                trues += more.to_u64()
+                seen = next
             }
-            out.min = .Some([if any_false { 0u8 } else { 1u8 }])
-            out.max = .Some([if any_true { 1u8 } else { 0u8 }])
+            out.min = .Some([if trues < seen { 0u8 } else { 1u8 }])
+            out.max = .Some([if trues > 0 { 1u8 } else { 0u8 }])
         },
         .Int32 => {
             let flip: i32 = if order == .Unsigned { std.i32.MIN } else { 0 }
             let low: i32 = std.i32.MAX
             let high: i32 = std.i32.MIN
             let s: [i32] = v.i32s.view_of()[from..to]
-            for raw in s {
-                let x: i32 = raw ^ flip
-                low = if x < low { x } else { low }
-                high = if x > high { x } else { high }
+            if order == .Unsigned {
+                for raw in s {
+                    let x: i32 = raw ^ flip
+                    low = if x < low { x } else { low }
+                    high = if x > high { x } else { high }
+                }
+            } else {
+                for x in s {
+                    low = if x < low { x } else { low }
+                    high = if x > high { x } else { high }
+                }
             }
             let min: Vec<u8> = []
             let max: Vec<u8> = []
@@ -167,10 +180,17 @@ pub fn Values.bounds(v: Values, from: u64, to: u64, order: SortOrder, total_orde
             let low: i64 = std.i64.MAX
             let high: i64 = std.i64.MIN
             let s: [i64] = v.i64s.view_of()[from..to]
-            for raw in s {
-                let x: i64 = raw ^ flip
-                low = if x < low { x } else { low }
-                high = if x > high { x } else { high }
+            if order == .Unsigned {
+                for raw in s {
+                    let x: i64 = raw ^ flip
+                    low = if x < low { x } else { low }
+                    high = if x > high { x } else { high }
+                }
+            } else {
+                for x in s {
+                    low = if x < low { x } else { low }
+                    high = if x > high { x } else { high }
+                }
             }
             let min: Vec<u8> = []
             let max: Vec<u8> = []
@@ -222,17 +242,49 @@ priv fn byte_bounds(v: Values, from: u64, to: u64) -> (u64, u64) {
     // Most comparisons end within the first 8 bytes, so keep those of the current bounds at hand.
     let low_key: u64 = first_bytes(v.bytes_at(from))
     let high_key: u64 = low_key
-    for i in from + 1..to {
-        let x: [u8] = v.bytes_at(i)
-        let key: u64 = first_bytes(x)
-        if key <= low_key && (key < low_key || std.bytes.cmp(x, v.bytes_at(low)) == .Less) {
-            low = i
-            low_key = key
+    let bytes: [u8] = v.bytes
+    let has_length: bool = v.phys_type == .ByteArray
+    let offsets: [u64] = v.offsets
+    let next: u64 = from
+    while next < to {
+        let stop: u64 = std.num.min(next + 32, to)
+        if has_length && stop - next == 32 {
+            // Few blocks have a new bound, and the rest need no look at single strings.
+            let ends: [u64] = offsets[next..next + 33]
+            let least: u64 = std.u64.MAX
+            let most: u64 = 0
+            let short: u64 = 0
+            for k in 0..32 {
+                let start: u64 = ends[k]
+                if start + 8 > bytes.len() {
+                    short = 1
+                    break
+                }
+                let key: u64 = std.bytes.load_u64_le(bytes, start).swap_bytes()
+                short |= if ends[k + 1] - start < 8 { 1 } else { 0 }
+                least = if key < least { key } else { least }
+                most = if key > most { key } else { most }
+            }
+            if short == 0 && least > low_key && most < high_key {
+                next = stop
+                continue
+            }
         }
-        if key >= high_key && (key > high_key || std.bytes.cmp(x, v.bytes_at(high)) == .Greater) {
-            high = i
-            high_key = key
+        let end: u64 = if has_length { offsets[next] } else { next * v.width }
+        for i in next..stop {
+            let start: u64 = end
+            end = if has_length { offsets[i + 1] } else { start + v.width }
+            let key: u64 = if end - start >= 8 && end <= bytes.len() { std.bytes.load_u64_le(bytes, start).swap_bytes() } else { first_bytes(bytes[start..end]) }
+            if key <= low_key && (key < low_key || std.bytes.cmp(bytes[start..end], v.bytes_at(low)) == .Less) {
+                low = i
+                low_key = key
+            }
+            if key >= high_key && (key > high_key || std.bytes.cmp(bytes[start..end], v.bytes_at(high)) == .Greater) {
+                high = i
+                high_key = key
+            }
         }
+        next = stop
     }
     (low, high)
 }
@@ -247,8 +299,33 @@ priv fn first_bytes(x: [u8]) -> u64 {
     key
 }
 
+/// Sort keys of the smallest and largest value, or `.None` if there's a NaN or no value.
+@overflow(wrap)
+priv fn plain_bounds_f32(s: [f32]) -> Option<(i64, i64)> {
+    if s.is_empty() { return .None }
+    // As signed integers, positive numbers are in order and above the negative ones. As unsigned integers,
+    // the negative ones are on top, and the lowest of them is the highest.
+    let low: i32 = std.i32.MAX
+    let high: i32 = std.i32.MIN
+    let top: u32 = 0
+    for x in s {
+        let a: i32 = x.to_bits().to_i32()
+        low = if a < low { a } else { low }
+        high = if a > high { a } else { high }
+        top = if x.to_bits() > top { x.to_bits() } else { top }
+    }
+    if high > 0x7f800000 || top > 0xff800000 { return .None }
+    let least: u32 = if top.to_i32() < 0 { top } else { low.to_u32() }
+    let most: u32 = if high < 0 { low.to_u32() } else { high.to_u32() }
+    .Some((total_order_key(least.to_u64(), 4), total_order_key(most.to_u64(), 4)))
+}
+
 @overflow(wrap)
 priv fn bounds_f32(s: [f32], total_order: bool, mut out: Bounds) {
+    if plain_bounds_f32(s) is .Some((low, high)) {
+        store_float_bounds(low, high, 0, 4, total_order, mut out)
+        return
+    }
     let low: i32 = std.i32.MAX
     let high: i32 = std.i32.MIN
     let nans: u32 = 0
@@ -270,8 +347,33 @@ priv fn bounds_f32(s: [f32], total_order: bool, mut out: Bounds) {
     store_float_bounds(low.to_i64(), high.to_i64(), nans.to_u64(), 4, total_order, mut out)
 }
 
+/// Sort keys of the smallest and largest value, or `.None` if there's a NaN or no value.
+@overflow(wrap)
+priv fn plain_bounds_f64(s: [f64]) -> Option<(i64, i64)> {
+    if s.is_empty() { return .None }
+    // As signed integers, positive numbers are in order and above the negative ones. As unsigned integers,
+    // the negative ones are on top, and the lowest of them is the highest.
+    let low: i64 = std.i64.MAX
+    let high: i64 = std.i64.MIN
+    let top: u64 = 0
+    for x in s {
+        let a: i64 = x.to_bits().to_i64()
+        low = if a < low { a } else { low }
+        high = if a > high { a } else { high }
+        top = if x.to_bits() > top { x.to_bits() } else { top }
+    }
+    if high > 0x7ff0000000000000 || top > 0xfff0000000000000 { return .None }
+    let least: u64 = if top.to_i64() < 0 { top } else { low.to_u64() }
+    let most: u64 = if high < 0 { low.to_u64() } else { high.to_u64() }
+    .Some((total_order_key(least, 8), total_order_key(most, 8)))
+}
+
 @overflow(wrap)
 priv fn bounds_f64(s: [f64], total_order: bool, mut out: Bounds) {
+    if plain_bounds_f64(s) is .Some((low, high)) {
+        store_float_bounds(low, high, 0, 8, total_order, mut out)
+        return
+    }
     let low: i64 = std.i64.MAX
     let high: i64 = std.i64.MIN
     let nans: u64 = 0

@@ -98,6 +98,23 @@ test "arrays that contradict the schema are refused" {
     w.write_table([move good], 2)?
 }
 
+test "a null list with items is refused" {
+    let schema = schema_struct("root", false, [schema_list("l", true, [SchemaElement.column("element", .Required, .Int32)])])
+    schema[0].repetition = .None
+    let w = FileWriter.new(move schema, WriteOptions {})?
+    let tree = SchemaTree.from_metadata(w.meta)?
+    let list_node: u64 = tree.roots[0]
+    for (first_valid, middle) in [(false, 2u64), (false, 0), (true, 2), (true, 4)] {
+        let v = Values.new(.Int32, 0)
+        for i in 0..3 { v.i32s.push(i.to_i32()) }
+        let items = Array { node: tree.nodes[list_node].children[0], len: 3, values: .Some(move v) }
+        let a = Array { node: list_node, len: 2, validity: [first_valid, true], offsets: [0, middle, 3], children: [move items] }
+        // The first list is null but not empty in one case, and the last case has offsets out of order.
+        let is_right: bool = if first_valid { middle <= 3 } else { middle == 0 }
+        assert (try w.write_table([move a], 2)).is_ok() == is_right
+    }
+}
+
 test "lists longer than a block of entries round-trip" {
     let seed: u64 = 11
     for rows in [511u64, 512, 513, 2000] {

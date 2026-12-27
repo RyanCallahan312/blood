@@ -85,10 +85,10 @@ priv fn encode_plain(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
     }
     match v.phys_type {
         .Boolean => pack_bools(v.bools.view_of()[from..to], mut out),
-        .Int32 => put_fixed(v.i32s.view_of()[from..to], 4, 0i32, mut out) { dst, at, x => std.bytes.store_u32_le_slice(mut dst, at, x.to_u32()) },
-        .Int64 => put_fixed(v.i64s.view_of()[from..to], 8, 0i64, mut out) { dst, at, x => std.bytes.store_u64_le_slice(mut dst, at, x.to_u64()) },
-        .Float => put_fixed(v.f32s.view_of()[from..to], 4, 0.0f32, mut out) { dst, at, x => std.bytes.store_u32_le_slice(mut dst, at, x.to_bits()) },
-        .Double => put_fixed(v.f64s.view_of()[from..to], 8, 0.0f64, mut out) { dst, at, x => std.bytes.store_u64_le_slice(mut dst, at, x.to_bits()) },
+        .Int32 => put_fixed(v.i32s.view_of()[from..to], 4, mut out),
+        .Int64 => put_fixed(v.i64s.view_of()[from..to], 8, mut out),
+        .Float => put_fixed(v.f32s.view_of()[from..to], 4, mut out),
+        .Double => put_fixed(v.f64s.view_of()[from..to], 8, mut out),
         .ByteArray => put_byte_arrays(v, from, to, mut out),
         .FixedLenByteArray | .Int96 => out.push_bytes(v.bytes.view_of()[from * v.width..to * v.width]),
     }

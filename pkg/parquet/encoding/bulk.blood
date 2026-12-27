@@ -20,23 +20,88 @@ priv fn push_block<T: std.Copy>(block: [T], n: u64, mut out: Vec<T>) {
     out.items.copy_from_slice(out.len(), block, 0, n)
 }
 
-/// Append `load(src, i)` for each `i` below `count`. `src` holds exactly `count * width` bytes.
+/// Number that PLAIN stores as its little-endian bytes.
+priv trait Fixed {
+    fn zero() -> Self
+    fn load(src: [u8], at: u64) -> Self
+    fn store(x: Self, mut dst: [u8], at: u64)
+}
+
+priv impl Fixed for i32 {
+    @inline(always)
+    fn zero() -> i32 { 0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> i32 { std.bytes.load_i32_le(src, at) }
+    @inline(always)
+    fn store(x: i32, mut dst: [u8], at: u64) { std.bytes.store_u32_le_slice(mut dst, at, x.to_u32()) }
+}
+
+priv impl Fixed for i64 {
+    @inline(always)
+    fn zero() -> i64 { 0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> i64 { std.bytes.load_i64_le(src, at) }
+    @inline(always)
+    fn store(x: i64, mut dst: [u8], at: u64) { std.bytes.store_u64_le_slice(mut dst, at, x.to_u64()) }
+}
+
+priv impl Fixed for f32 {
+    @inline(always)
+    fn zero() -> f32 { 0.0f32 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(src, at)) }
+    @inline(always)
+    fn store(x: f32, mut dst: [u8], at: u64) { std.bytes.store_u32_le_slice(mut dst, at, x.to_bits()) }
+}
+
+priv impl Fixed for f64 {
+    @inline(always)
+    fn zero() -> f64 { 0.0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(src, at)) }
+    @inline(always)
+    fn store(x: f64, mut dst: [u8], at: u64) { std.bytes.store_u64_le_slice(mut dst, at, x.to_bits()) }
+}
+
+/// Whether `out` has room for more, by adding an item that the caller then writes over.
+///
+/// Decoding a block and appending it with a constant length after this compiles to one copy straight to
+/// `out`. Without it, a check for buffers that can't be written stands between the two steps, and the block
+/// is copied twice.
+@inline(always)
+priv fn has_room<T: std.Copy>(mut out: Vec<T>, x: T) -> bool {
+    out.items.try_push(x.clone()) is .Ok(_)
+}
+
+/// Append `count` values of `width` bytes. `src` holds exactly their bytes.
 @inline(always)
 @overflow(wrap)
-priv fn push_fixed<T: std.Copy>(src: [u8], count: u64, width: u64, zero: T, mut out: Vec<T>, load: ([u8], u64) -> T) {
+priv fn push_fixed<T: Fixed + std.Copy>(src: [u8], count: u64, width: u64, mut out: Vec<T>) {
     grow_for(mut out, count)
-    let block: [T; 512] = [zero; 512]
-    // Padding the last block keeps the loop below at a fixed length, which the compiler can vectorize.
-    let last: [u8; 4096] = [0; 4096]
-    let whole: u64 = count / BLOCK * BLOCK
-    let _ = std.slice.copy_bytes(mut last, src[whole * width..count * width])
     let at: u64 = 0
-    while at < count {
-        let s: [u8] = if at < whole { src[at * width..at * width + BLOCK * width] } else { last[0..BLOCK * width] }
-        for i in 0..BLOCK { block[i] = load(s, i) }
-        push_block(block, std.num.min(BLOCK, count - at), mut out)
-        at += BLOCK
+    {
+        let block: [T; 2048] = [Fixed.zero<T>(); 2048]
+        while count - at >= 2048 {
+            let start: u64 = out.len()
+            if !has_room(mut out, Fixed.zero<T>()) { break }
+            let s: [u8] = src[at * width..(at + 2048) * width]
+            for i in 0..2048 { block[i] = Fixed.load<T>(s, i * width) }
+            out.items.copy_from_slice(start, block, 0, 2048)
+            at += 2048
+        }
     }
+    {
+        let block: [T; 32] = [Fixed.zero<T>(); 32]
+        while count - at >= 32 {
+            let start: u64 = out.len()
+            if !has_room(mut out, Fixed.zero<T>()) { break }
+            let s: [u8] = src[at * width..(at + 32) * width]
+            for i in 0..32 { block[i] = Fixed.load<T>(s, i * width) }
+            out.items.copy_from_slice(start, block, 0, 32)
+            at += 32
+        }
+    }
+    for i in at..count { out.push(Fixed.load<T>(src, i * width)) }
 }
 
 /// Append `n` copies of `x`.
@@ -58,7 +123,7 @@ priv fn push_repeated<T: std.Copy>(x: T, n: u64, mut out: Vec<T>) {
 
 /// Unpack `groups` groups of 8 values of `width` bits (`1..=32`), least significant bit first.
 @overflow(wrap)
-priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32]) {
+priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32; 512]) {
     let g: u64 = 0
     if width <= 25 {
         // Each 32-bit lane takes the four bytes its value starts in, then shifts out the bits before it.
@@ -81,12 +146,15 @@ priv fn unpack_groups(src: [u8], width: u64, groups: u64, mut dst: [u32]) {
         let s0 = std.simd.u32x4.from_array(shift0)
         let s1 = std.simd.u32x4.from_array(shift1)
         let mask = std.simd.u32x4.splat((1u32 << width.to_u32()) - 1)
+        // The fixed size of `dst` and one window for both loads leave a single check for each group.
         let at: u64 = 0
         while g < groups && at + half + 16 <= src.len() {
-            let lo = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at), p0))
-            let hi = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(src, at + half), p1))
-            std.simd.u32x4.store_slice((lo >> s0) & mask, mut dst, g * 8)
-            std.simd.u32x4.store_slice((hi >> s1) & mask, mut dst, g * 8 + 4)
+            let some: [u8] = src[at..at + half + 16]
+            let lo = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(some, 0), p0))
+            let hi = as_u32x4(std.simd.u8x16.swizzle(std.simd.u8x16.load(some, half), p1))
+            let to: u64 = (g & 63) * 8
+            std.simd.u32x4.store_slice((lo >> s0) & mask, mut dst, to)
+            std.simd.u32x4.store_slice((hi >> s1) & mask, mut dst, to + 4)
             at += width
             g += 1
         }
@@ -216,7 +284,12 @@ priv fn push_dictionary_values<T: std.Copy>(dict: [T], src: [u8], width: u64, co
             },
             .Block { n } => {
                 if highest_of(codes, n).to_u64() >= dict.len() { fail .InvalidDictionary }
-                for i in 0..n { block[i] = dict[codes[i].to_u64()] }
+                // Eight at a time, because a loop this short runs at half speed when it straddles a cache line.
+                for g in 0..n / 8 {
+                    let some: [u32] = codes[g * 8..g * 8 + 8]
+                    for k in 0..8 { block[g * 8 + k] = dict[some[k].to_u64()] }
+                }
+                for i in n / 8 * 8..n { block[i] = dict[codes[i].to_u64()] }
                 grow_for(mut out, n)
                 push_block(block, n, mut out)
             },
@@ -225,9 +298,56 @@ priv fn push_dictionary_values<T: std.Copy>(dict: [T], src: [u8], width: u64, co
     }
 }
 
+/// `push_dictionary_values` for numbers of `size` bytes that are wanted as bytes.
+@inline(always)
+@overflow(wrap)
+priv fn push_dictionary_numbers<T: Fixed + std.Copy>(dict: [T], src: [u8], width: u64, count: u64, size: u64, mut out: Vec<u8>) fails { Error } {
+    let r = HybridReader { width, left: count }
+    let codes: [u32; 512] = [0; 512]
+    let block: [u8; 4096] = [0; 4096]
+    let small: bool = is_small_dictionary(dict.len(), width, count)
+    let table: [T; 1024] = [Fixed.zero<T>(); 1024]
+    if small { let _ = std.slice.copy_from(mut table[0..dict.len()], dict) }
+    loop {
+        let n: u64 = match read_batch(mut r, src, BLOCK, mut codes)? {
+            .Run { value, n } => {
+                for i in 0..n { codes[i] = value }
+                n
+            },
+            .Block { n } => n,
+            .Done => return,
+        }
+        if highest_of(codes, n).to_u64() >= dict.len() { fail .InvalidDictionary }
+        if small {
+            // Codes past `n` are stale, but the mask keeps them in bounds.
+            for i in 0..BLOCK { Fixed.store(table[(codes[i] & 1023).to_u64()], mut block, i * size) }
+        } else {
+            for g in 0..n / 8 {
+                let some: [u32] = codes[g * 8..g * 8 + 8]
+                for k in 0..8 { Fixed.store(dict[some[k].to_u64()], mut block, (g * 8 + k) * size) }
+            }
+            for i in n / 8 * 8..n { Fixed.store(dict[codes[i].to_u64()], mut block, i * size) }
+        }
+        grow_for(mut out, n * size)
+        push_block(block, n * size, mut out)
+    }
+}
+
 /// Append `count` dictionary entries, given the page's indices of `width` bits.
 priv fn decode_dictionary_page(dict: Values, src: [u8], width: u64, count: u64, max_bytes: u64, mut out: Values) fails { Error } {
     if width > 32 { fail .InvalidBitWidth { width } }
+    if out.phys_type == .FixedLenByteArray && dict.phys_type != .FixedLenByteArray {
+        // Numbers wanted as bytes.
+        match dict.phys_type {
+            .Int32 => push_dictionary_numbers(dict.i32s.view_of(), src, width, count, 4, mut out.bytes)?,
+            .Int64 => push_dictionary_numbers(dict.i64s.view_of(), src, width, count, 8, mut out.bytes)?,
+            .Float => push_dictionary_numbers(dict.f32s.view_of(), src, width, count, 4, mut out.bytes)?,
+            .Double => push_dictionary_numbers(dict.f64s.view_of(), src, width, count, 8, mut out.bytes)?,
+            _ => fail .InvalidDictionary,
+        }
+        out.fixed_count += count
+        return
+    }
     if dict.phys_type != out.phys_type || dict.width != out.width { fail .InvalidDictionary }
     match out.phys_type {
         .Boolean => push_dictionary_values(dict.bools.view_of(), src, width, count, false, mut out.bools)?,
@@ -242,6 +362,9 @@ priv fn decode_dictionary_page(dict: Values, src: [u8], width: u64, count: u64, 
 /// Bytes copied at once for a short string. Output buffers get this much room past the end, so that a copy
 /// doesn't depend on the exact length.
 priv const WIDE: u64 = 16
+
+/// Most room past the end that decoding a block of short strings asks for.
+priv const TEXT_SLACK: u64 = (BLOCK + 1) * WIDE
 
 /// Copy `len` bytes. `to` has `WIDE` bytes of room after them, which this may overwrite.
 @inline(always)
@@ -263,6 +386,7 @@ priv fn push_small_texts(dict: Values, src: [u8], width: u64, count: u64, max_by
     let entries: u64 = dict.len()
     let lengths: [u64; 1024] = [0; 1024]
     let texts: [u8; 16384] = [0; 16384]
+    let block: [u8; 8208] = [0; 8208]
     for e in 0..entries {
         let text: [u8] = dict.bytes_at(e)
         lengths[e] = text.len()
@@ -280,20 +404,15 @@ priv fn push_small_texts(dict: Values, src: [u8], width: u64, count: u64, max_by
         }
         if highest_of(codes, n).to_u64() >= entries { fail .InvalidDictionary }
         let base: u64 = out.bytes.len()
-        let room: u64 = (n + 1) * WIDE
-        grow_for(mut out.bytes, room)
-        out.bytes.resize_u8(base + room, 0)
         let at: u64 = 0
-        {
-            let to: [u8] = out.bytes.slice_mut(base, base + room)
-            for i in 0..n {
-                let c: u64 = (codes[i] & 1023).to_u64()
-                std.simd.u8x16.store(std.simd.u8x16.load(texts, c * WIDE), mut to, at)
-                at += lengths[c]
-                ends[i & 511] = base + at
-            }
+        for i in 0..n {
+            let c: u64 = (codes[i] & 1023).to_u64()
+            std.simd.u8x16.store(std.simd.u8x16.load(texts, c * WIDE), mut block, at)
+            at += lengths[c]
+            ends[i & 511] = base + at
         }
-        out.bytes.truncate(base + at)
+        grow_for(mut out.bytes, at)
+        push_block(block, at, mut out.bytes)
         if base + at > max_bytes { fail .SizeLimit }
         push_block(ends, n, mut out.offsets)
     }
@@ -391,7 +510,7 @@ priv fn decode_plain_byte_arrays(src: [u8], count: u64, max_bytes: u64, mut out:
     out.bytes.truncate(base + at)
 }
 
-/// Levels or booleans to collect before copying them out. Their blocks have room for 16 more.
+/// Levels or booleans to collect before copying them out. Their blocks have room for 64 or 16 more.
 priv const BITS_BLOCK: u64 = 1024
 
 /// Append levels of one bit from a hybrid stream, returning how many are 1.
@@ -401,12 +520,35 @@ priv fn decode_bit_levels(src: [u8], count: u64, mut out: Vec<u16>) -> u64 fails
     let bits = std.simd.u16x16.from_array([1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768])
     let zeros = std.simd.u16x16.splat(0)
     let ones = std.simd.u16x16.splat(1)
-    let block: [u16; 1040] = [0; 1040]
+    let block: [u16; 1088] = [0; 1088]
     let at: u64 = 0
     let left: u64 = count
     let pos: u64 = 0
     let set: u64 = 0
     while left > 0 {
+        // Runs and packed groups of up to 64 levels follow each other unpredictably, so decode either kind
+        // without branching on which it is.
+        while pos + 9 <= src.len() {
+            let head: u64 = src[pos].to_u64()
+            let is_packed: bool = head & 1 == 1
+            let next: u64 = std.bytes.load_u64_le(src, pos + 1)
+            let n: u64 = if is_packed { (head >> 1) * 8 } else { head >> 1 }
+            let same: u64 = if next & 1 == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+            let is_valid: bool = is_packed || next & 255 <= 1
+            // A header from 128 up goes on in the next byte.
+            if head >= 128 || n > 64 || n == 0 || n > left || !is_valid { break }
+            let word: u64 = (if is_packed { next } else { same }) & (0xffff_ffff_ffff_ffff >> (64 - n))
+            set += word.popcount()
+            for part in 0..4 {
+                let v = std.simd.u16x16.splat((word >> (part * 16) & 65535).to_u16()) & bits
+                std.simd.u16x16.store_slice(std.simd.u16x16.select(v == zeros, zeros, ones), mut block, at + part * 16)
+            }
+            at += n
+            left -= n
+            pos += if is_packed { 1 + (head >> 1) } else { 2 }
+            if at >= BITS_BLOCK { flush_levels(mut block, mut at, mut out) }
+        }
+        if left == 0 { break }
         match read_rle_chunk(src, mut pos, 1, 1, left)? {
             .Run { take, val } => {
                 if val > 1 { fail .InvalidLevels }
@@ -445,12 +587,222 @@ priv fn decode_bit_levels(src: [u8], count: u64, mut out: Vec<u16>) -> u64 fails
     set
 }
 
+/// Bits on their way to a list of bytes, least significant bit first.
+priv struct BitSink {
+    /// Whole words, and room for the next one.
+    priv block: [u8; 520] = [0; 520],
+    priv at: u64 = 0,
+    /// Bits that don't fill a word yet, and how many there are.
+    priv last: u64 = 0,
+    priv fill: u64 = 0,
+}
+
+/// Go on after the first `start` bits of `out`, which end in its last byte, with room for `count` more.
+@overflow(wrap)
+priv fn bits_after(start: u64, count: u64, mut out: Vec<u8>) -> BitSink {
+    grow_for(mut out, count / 8 + 2)
+    let s = BitSink { fill: start & 7 }
+    if s.fill > 0 {
+        s.last = out[out.len() - 1].to_u64()
+        out.truncate(out.len() - 1)
+    }
+    s
+}
+
+/// Append the lowest `n` bits of `word`, from 1 to 64. The others have to be 0.
+@inline(always)
+@overflow(wrap)
+priv fn BitSink.push(mut s: BitSink, word: u64, n: u64, mut out: Vec<u8>) {
+    let all: u64 = s.last | word << s.fill
+    std.bytes.store_u64_le_slice(mut s.block, s.at & 511, all)
+    let full: u64 = 0 - (s.fill + n >> 6)
+    // Shifting by 64 in one go would do nothing.
+    s.last = (all & ~full) | ((word >> 1 >> (63 - s.fill)) & full)
+    s.at += full & 8
+    s.fill = (s.fill + n) & 63
+    if s.at == 512 {
+        push_block(s.block, 512, mut out)
+        s.at = 0
+    }
+}
+
+@overflow(wrap)
+priv fn BitSink.finish(mut s: BitSink, mut out: Vec<u8>) {
+    std.bytes.store_u64_le_slice(mut s.block, s.at, s.last)
+    push_block(s.block, s.at + (s.fill + 7) / 8, mut out)
+}
+
+/// Append levels of one bit from a hybrid stream to the `start` bits in `out`. Returns how many are 1.
+@overflow(wrap)
+priv fn decode_level_bits(src: [u8], count: u64, start: u64, mut out: Vec<u8>) -> u64 fails { Error } {
+    let s = bits_after(start, count, mut out)
+    let left: u64 = count
+    let pos: u64 = 0
+    let set: u64 = 0
+    while left > 0 {
+        // As in `decode_bit_levels`, decode short runs and packed groups without branching on which it is.
+        while pos + 9 <= src.len() {
+            let head: u64 = src[pos].to_u64()
+            let is_packed: bool = head & 1 == 1
+            let next: u64 = std.bytes.load_u64_le(src, pos + 1)
+            let n: u64 = if is_packed { (head >> 1) * 8 } else { head >> 1 }
+            let same: u64 = if next & 1 == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+            let is_valid: bool = is_packed || next & 255 <= 1
+            if head >= 128 || n > 64 || n == 0 || n > left || !is_valid { break }
+            let word: u64 = (if is_packed { next } else { same }) & (0xffff_ffff_ffff_ffff >> (64 - n))
+            set += word.popcount()
+            s.push(word, n, mut out)
+            left -= n
+            pos += if is_packed { 1 + (head >> 1) } else { 2 }
+        }
+        if left == 0 { break }
+        match read_rle_chunk(src, mut pos, 1, 1, left)? {
+            .Run { take, val } => {
+                if val > 1 { fail .InvalidLevels }
+                let run: u64 = take
+                left -= run
+                set += run * val.to_u64()
+                let same: u64 = if val == 1 { 0xffff_ffff_ffff_ffff } else { 0 }
+                while run > 0 {
+                    let n: u64 = std.num.min(run, 64)
+                    s.push(same >> (64 - n), n, mut out)
+                    run -= n
+                }
+            },
+            .BitPacked { groups } => {
+                let bytes: [u8] = src[pos..pos + groups]
+                pos += groups
+                let i: u64 = 0
+                while i < groups && left > 0 {
+                    let n: u64 = std.num.min(std.num.min((groups - i) * 8, 64), left)
+                    let word: u64 = load_part(bytes, i) & (0xffff_ffff_ffff_ffff >> (64 - n))
+                    set += word.popcount()
+                    s.push(word, n, mut out)
+                    left -= n
+                    i += 8
+                }
+            },
+        }
+    }
+    s.finish(mut out)
+    set
+}
+
+/// Append levels of 0 and 1 to the `start` bits in `out`.
+priv fn push_level_bits(levels: [u16], start: u64, mut out: Vec<u8>) {
+    let s = bits_after(start, levels.len(), mut out)
+    for level in levels { s.push(level.to_u64(), 1, mut out) }
+    s.finish(mut out)
+}
+
+/// Append `count` bits that are 1 to the `start` bits in `out`.
+@overflow(wrap)
+priv fn push_set_bits(count: u64, start: u64, mut out: Vec<u8>) {
+    let s = bits_after(start, count, mut out)
+    let left: u64 = count
+    while left > 0 {
+        let n: u64 = std.num.min(left, 64)
+        s.push(0xffff_ffff_ffff_ffff >> (64 - n), n, mut out)
+        left -= n
+    }
+    s.finish(mut out)
+}
+
+/// The 8 bytes from `at` on as a number, with zeros after the end of `src`.
+@inline(always)
+@overflow(wrap)
+priv fn load_part(src: [u8], at: u64) -> u64 {
+    if at + 8 <= src.len() { return std.bytes.load_u64_le(src, at) }
+    let out: u64 = 0
+    for i in at..src.len() { out = out | src[i].to_u64() << ((i - at) * 8) }
+    out
+}
+
+/// For each set of flags of adjacent slots, the byte of the next values that each of their 16 bytes takes. There
+/// are 4 sets of two flags for `width` 8 and 16 of four for `width` 4. 255 gives a zero.
+priv fn spread_masks(width: u64) -> [u8; 256] {
+    let out: [u8; 256] = [255; 256]
+    let slots: u64 = 16 / width
+    for set in 0..1u64 << slots {
+        let from: u64 = 0
+        for i in 0..slots {
+            if (set >> i) & 1 == 1 {
+                for k in 0..width { out[set * 16 + i * width + k] = (from + k).to_u8() }
+                from += width
+            }
+        }
+    }
+    out
+}
+
+priv const LONG_MASKS: [u8; 256] = spread_masks(8)
+priv const INT_MASKS: [u8; 256] = spread_masks(4)
+
+/// Append numbers of 4 or 8 bytes, with zeros where a bit isn't set. `src` has a number for each of the `count` bits
+/// from `start` on that is.
+@overflow(wrap)
+priv fn push_spread(src: [u8], bits: [u8], start: u64, count: u64, width: u64, mut out: Vec<u8>) {
+    grow_for(mut out, count * width)
+    let block: [u8; 256] = [0; 256]
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let bit: u64 = start + i
+        let n: u64 = std.num.min(count - i, 32)
+        let set: u64 = (load_part(bits, bit >> 3) >> (bit & 7)) & (0xffff_ffffu64 >> (32 - n))
+        let found: u64 = set.popcount()
+        if at + 264 <= src.len() {
+            let some: [u8] = src[at..at + 264]
+            if width == 8 { spread_32_longs(some, set, mut block) } else { spread_32_ints(some, set, mut block) }
+        } else {
+            let from: u64 = at
+            for k in 0..n * width { block[k] = 0 }
+            for k in 0..n {
+                if (set >> k) & 1 == 1 {
+                    for b in 0..width { block[k * width + b] = src[from + b] }
+                    from += width
+                }
+            }
+        }
+        push_block(block, n * width, mut out)
+        at += found * width
+        i += n
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread_32_longs(src: [u8], set: u64, mut block: [u8; 256]) {
+    let rest: u64 = set
+    // At 32 there are no numbers left, so what's read then doesn't matter.
+    let next: u64 = 0
+    for k in 0..16u64 {
+        let mask = std.simd.u8x16.load_slice(LONG_MASKS, (rest & 3) * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, (next & 31) * 8), mask), mut block, k * 16)
+        next += (rest & 1) + (rest >> 1 & 1)
+        rest = rest >> 2
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread_32_ints(src: [u8], set: u64, mut block: [u8; 256]) {
+    let rest: u64 = set
+    let next: u64 = 0
+    for k in 0..8u64 {
+        let mask = std.simd.u8x16.load_slice(INT_MASKS, (rest & 15) * 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, (next & 31) * 4), mask), mut block, k * 16)
+        next += (rest & 15).popcount()
+        rest = rest >> 4
+    }
+}
+
 /// Append the first `BITS_BLOCK` levels and move the rest to the front.
 @inline(always)
 @overflow(wrap)
-priv fn flush_levels(mut block: [u16; 1040], mut at: u64, mut out: Vec<u16>) {
+priv fn flush_levels(mut block: [u16; 1088], mut at: u64, mut out: Vec<u16>) {
     push_block(block, BITS_BLOCK, mut out)
-    std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(block, BITS_BLOCK), mut block, 0)
+    for part in 0..4 { std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(block, BITS_BLOCK + part * 16), mut block, part * 16) }
     at -= BITS_BLOCK
 }
 
@@ -473,20 +825,31 @@ priv fn flush_bools(mut block: [bool; 1040], mut at: u64, mut out: Vec<bool>) {
     at -= BITS_BLOCK
 }
 
+/// Write 16 booleans at `at`, which is below `BITS_BLOCK`. The mask proves that, so the loop becomes one
+/// store.
+@inline(always)
+@overflow(wrap)
+priv fn store_bools(from: [bool; 16], mut block: [bool; 1040], at: u64) {
+    let base: u64 = at & (BITS_BLOCK - 1)
+    for k in 0..16u64 { block[base + k] = from[k] }
+}
+
 /// Append `count` booleans packed into bits, least significant bit first.
 @overflow(wrap)
 priv fn push_packed_bools(src: [u8], count: u64, mut block: [bool; 1040], mut at: u64, mut out: Vec<bool>) {
-    let left: u64 = count
-    let i: u64 = 0
-    while left > 0 {
-        let word: u16 = if i + 2 <= src.len() { std.bytes.load_u16_le(src, i) } else { src[i].to_u16() }
-        let n: u64 = std.num.min(16, left)
-        let _ = std.slice.copy_from(mut block[at..at + 16], bools_of(word))
-        at += n
-        left -= n
-        i += 2
+    let words: u64 = std.num.min(count / 16, src.len() / 2)
+    for w in 0..words {
+        store_bools(bools_of(std.bytes.load_u16_le(src, w * 2)), mut block, at)
+        at += 16
         if at >= BITS_BLOCK { flush_bools(mut block, mut at, mut out) }
     }
+    let left: u64 = count - words * 16
+    if left == 0 { return }
+    let i: u64 = words * 2
+    let word: u16 = if i + 2 <= src.len() { std.bytes.load_u16_le(src, i) } else { src[i].to_u16() }
+    store_bools(bools_of(word), mut block, at)
+    at += left
+    if at >= BITS_BLOCK { flush_bools(mut block, mut at, mut out) }
 }
 
 /// Append `count` PLAIN booleans.
@@ -515,7 +878,7 @@ priv fn decode_hybrid_bools(src: [u8], count: u64, mut out: Vec<bool>) fails { E
                 left -= run
                 let v: [bool; 16] = [val == 1; 16]
                 while run > 0 {
-                    let _ = std.slice.copy_from(mut block[at..at + 16], v)
+                    store_bools(v, mut block, at)
                     let n: u64 = std.num.min(run, 16)
                     at += n
                     run -= n

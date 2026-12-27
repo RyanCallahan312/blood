@@ -1,0 +1,17 @@
+/// `adbc.cabi`: the ADBC 1.1.0 C ABI, for a standard driver manager. This package fills the
+/// structs C allocates for ADBC. Its Arrow dependency handles the Arrow C interfaces.
+Package {
+    name: "adbc.cabi"
+    src: "."
+    ffi: Ffi {
+        symbols: ["dladdr", "dlopen", "Adbc*", "adbc_blood_*"]
+    }
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "adbc" }
+        Dep { name: "adbc.mysql", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "arrow", caps: [] }
+        Dep { name: "arrow.cabi", caps: [.Clock], allow_ffi: true }
+        Dep { name: "mysql_adbc", caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

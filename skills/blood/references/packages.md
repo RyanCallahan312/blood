@@ -35,6 +35,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `arrow` (early) | Apache Arrow arrays, record batches, compute kernels and IPC files | pure |
+| `arrow.cabi` (early, workspace-only) | Arrow C Data and Stream interfaces | `Clock`, `ffi` |
 | `cbor` (early) | CBOR encoding and decoding | pure |
 | `config` | settings from `.env` (dotenv) and TOML, secrets kept out of errors | `Env`, `Fs` |
 | `csv` | CSV and TSV reading and writing | pure |
@@ -70,6 +71,11 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
 | `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
 | `kv` | an embedded key-value store | `Fs` |
+| `mysql_adbc` (early) | MySQL to Arrow | `Clock`, `Fs`, `Net`, `Random` |
+| `mysql_adbc.example` (early, workspace-only) | MySQL to Arrow | `Clock`, `Env`, `Fs`, `Net`, `Random`, `Stdio` |
+| `adbc` (early) | ADBC errors and options | pure |
+| `adbc.mysql` (early) | MySQL ADBC driver for Blood and C | `Clock`, `Fs`, `Net`, `Random` |
+| `adbc.cabi` (early, workspace-only) | MySQL ADBC driver for Blood and C | `Clock`, `Fs`, `Net`, `Random`, `ffi` |
 | `pg` | a PostgreSQL client | `Clock`, `Fs`, `Net`, `Random` |
 | `redis` (early) | a Redis client | `Clock`, `Fs`, `Net`, `Random` |
 | `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |

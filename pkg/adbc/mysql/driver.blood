@@ -1,0 +1,316 @@
+namespace adbc.mysql
+
+/// Driver options are `mysql_adbc.Config` and `mysql_adbc.QueryOptions` fields under this prefix.
+priv const PREFIX: str = "adbc.mysql."
+
+/// Says what failed in ADBC's terms.
+pub fn to_adbc(move e: mysql_adbc.Error) -> adbc.Error {
+    let status: adbc.Status = match e {
+        .Config(_) => .InvalidArgument
+        .Io(_) | .Tls(_) => .Io
+        .Timeout(_) => .Timeout
+        .Cancelled => .Cancelled
+        .Protocol(_) => .Internal
+        .Auth(_) => .Unauthenticated
+        .Server(s) => status_of(s)
+        .Value(_) => .InvalidData
+        .Unsupported(_) => .NotImplemented
+        .State(_) | .Broken => .InvalidState
+    }
+    let message: str = std.text.show(e)
+    match e {
+        .Server(s) => adbc.Error { status, message, vendor_code: s.code.to_i32(), sqlstate: s.sqlstate.clone() }
+        _ => adbc.Error { status, message }
+    }
+}
+
+priv fn status_of(e: mysql_adbc.ServerError) -> adbc.Status {
+    match e.code {
+        1045 | 1251 | 1862 => .Unauthenticated
+        1044 | 1142 | 1143 | 1227 | 1370 => .Unauthorized
+        1049 | 1051 | 1146 => .NotFound
+        1007 | 1050 => .AlreadyExists
+        1159 | 1205 | 3024 => .Timeout
+        1295 => .NotImplemented
+        1290 | 1792 => .InvalidState
+        _ => {
+            if e.sqlstate.starts_with("42") { return .InvalidArgument }
+            if e.sqlstate.starts_with("23") { return .Integrity }
+            if e.sqlstate.starts_with("22") { return .InvalidData }
+            if e.sqlstate.starts_with("08") { return .Io }
+            .Unknown
+        }
+    }
+}
+
+priv fn bad(message: str) -> adbc.Error { adbc.Error.new(.InvalidArgument, message) }
+
+priv fn unknown_option(key: str) -> adbc.Error { adbc.not_implemented("option $key") }
+
+/// Sets a query option, or answers false for a name that isn't one.
+priv fn set_query_option(mut o: mysql_adbc.QueryOptions, s: adbc.Setting) -> bool fails { adbc.Error } {
+    if s.key == "adbc.mysql.batch_rows" {
+        o.batch_rows = count(s)?
+    } else if s.key == "adbc.mysql.timeout_ms" {
+        o.timeout_ms = count(s)?
+    } else if s.key == "adbc.mysql.invalid_dates" {
+        o.invalid_dates = if s.value == "error" { .Error } else if s.value == "null" { .Null } else {
+            fail bad("option ${s.key} must be 'error' or 'null'")
+        }
+    } else if s.key == "adbc.mysql.decimals" {
+        o.decimals = if s.value == "float64" { .Float64 } else if s.value == "decimal128" { .Decimal128 } else {
+            fail bad("option ${s.key} must be 'float64' or 'decimal128'")
+        }
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn count(s: adbc.Setting) -> u64 fails { adbc.Error } {
+    try { std.num.parse_u64(s.value)? } catch { _ => fail bad("option ${s.key} must be a whole number") }
+}
+
+/// Where to connect. Nothing is dialled until `connect`.
+pub struct Database {
+    priv settings: Vec<adbc.Setting>
+    priv config: Option<mysql_adbc.Config>
+    priv options: mysql_adbc.QueryOptions
+}
+
+pub fn Database.new() -> Database { Database { settings: [], config: .None, options: mysql_adbc.QueryOptions {} } }
+
+pub fn Database.set(mut d: Database, move s: adbc.Setting) fails { adbc.Error } {
+    if d.config is .Some(_) {
+        let known: bool = s.key.starts_with(PREFIX) || s.key == adbc.OPTION_URI || s.key == adbc.OPTION_USERNAME || s.key == adbc.OPTION_PASSWORD
+        fail if known { adbc.Error.new(.InvalidState, "the database is already initialised") } else { unknown_option(s.key) }
+    }
+    d.settings.push(move s)
+}
+
+/// Checks every option together, so that they can be set in any order.
+pub fn Database.init(mut d: Database) fails { adbc.Error } {
+    let config = mysql_adbc.Config { user: "" }
+    let options = mysql_adbc.QueryOptions {}
+    for s in d.settings {
+        if s.key == adbc.OPTION_URI { config = try { mysql_adbc.Config.from_uri(s.value)? } catch { e => fail to_adbc(e) } }
+    }
+    for s in d.settings {
+        if s.key == adbc.OPTION_URI { continue }
+        if s.key == adbc.OPTION_USERNAME {
+            config.user = s.value.clone()
+        } else if s.key == adbc.OPTION_PASSWORD {
+            config.password = s.value.clone()
+        } else if !set_query_option(mut options, s)? {
+            let known: bool = s.key.starts_with(PREFIX) && (try { config.set(s.key[PREFIX.len()..], s.value)? } catch { e => fail to_adbc(e) })
+            if !known { fail unknown_option(s.key) }
+        }
+    }
+    try { config.validate()? } catch { e => fail to_adbc(e) }
+    d.config = .Some(config)
+    d.options = options
+    d.settings = []
+}
+
+/// Everything needed to connect, so that many threads can dial at once.
+pub fn Database.target(d: Database) -> Target fails { adbc.Error } {
+    match d.config {
+        .Some(config) => Target { config: config.clone(), options: d.options }
+        .None => fail adbc.Error.new(.InvalidState, "the database is not initialised")
+    }
+}
+
+pub struct Target { priv config: mysql_adbc.Config, priv options: mysql_adbc.QueryOptions }
+
+pub fn Target.connect(t: Target) -> Connection needs { mysql_adbc.Host } fails { adbc.Error } {
+    let conn: mysql_adbc.Conn = try { mysql_adbc.Conn.connect(t.config)? } catch { e => fail to_adbc(e) }
+    Connection { conn, options: t.options, autocommit: true, statements: 0 }
+}
+
+/// One MySQL session. It never reconnects.
+pub linear struct Connection {
+    priv conn: mysql_adbc.Conn
+    priv options: mysql_adbc.QueryOptions
+    priv autocommit: bool
+    /// How many statements it has made.
+    priv statements: u64
+}
+
+/// Runs a statement of the driver's own.
+priv fn say(mut c: Connection, sql: str) needs { mysql_adbc.Host } fails { adbc.Error } {
+    let _ = try { c.conn.run(sql)? } catch { e => fail to_adbc(e) }
+}
+
+pub fn Connection.set(mut c: Connection, s: adbc.Setting) needs { mysql_adbc.Host } fails { adbc.Error } {
+    if s.key == adbc.OPTION_AUTOCOMMIT {
+        let on: bool = adbc.parse_flag(s)?
+        say(mut c, if on { "SET autocommit = 1" } else { "SET autocommit = 0" })?
+        c.autocommit = on
+    } else if s.key == adbc.OPTION_READ_ONLY {
+        say(mut c, if adbc.parse_flag(s)? { "SET SESSION TRANSACTION READ ONLY" } else { "SET SESSION TRANSACTION READ WRITE" })?
+    } else if s.key == adbc.OPTION_CATALOG {
+        say(mut c, "USE ${quoted(s.value)?}")?
+    } else if s.key == adbc.OPTION_ISOLATION {
+        say(mut c, "SET SESSION TRANSACTION ISOLATION LEVEL ${isolation(s.value)?}")?
+    } else if !set_query_option(mut c.options, s)? {
+        fail unknown_option(s.key)
+    }
+}
+
+priv fn isolation(value: str) -> str fails { adbc.Error } {
+    let base: str = "adbc.connection.transaction.isolation."
+    if value == "${base}default" { return "REPEATABLE READ" }
+    if value == "${base}read_uncommitted" { return "READ UNCOMMITTED" }
+    if value == "${base}read_committed" { return "READ COMMITTED" }
+    if value == "${base}repeatable_read" { return "REPEATABLE READ" }
+    if value == "${base}serializable" { return "SERIALIZABLE" }
+    fail adbc.not_implemented("this isolation level")
+}
+
+/// `name` as a MySQL identifier. Backquoting is the same in every `sql_mode`.
+priv fn quoted(name: str) -> str fails { adbc.Error } {
+    if name.len() == 0 { fail bad("a name is empty") }
+    "`${name.replace("`", "``")}`"
+}
+
+/// An option's current value, or `None` for a name this driver doesn't have.
+pub fn Connection.get(mut c: Connection, key: str) -> Option<str> needs { mysql_adbc.Host } fails { adbc.Error } {
+    if key == adbc.OPTION_AUTOCOMMIT { return .Some(if c.autocommit { "true" } else { "false" }) }
+    if key == adbc.OPTION_DB_SCHEMA { return .Some("") }
+    if key == adbc.OPTION_CATALOG { return .Some(first_text(mut c, "SELECT DATABASE()")?) }
+    get_query_option(c.options, key)
+}
+
+priv fn get_query_option(o: mysql_adbc.QueryOptions, key: str) -> Option<str> {
+    if key == "adbc.mysql.batch_rows" { return .Some(std.text.show(o.batch_rows)) }
+    if key == "adbc.mysql.timeout_ms" { return .Some(std.text.show(o.timeout_ms)) }
+    if key == "adbc.mysql.invalid_dates" { return .Some(if o.invalid_dates is .Error { "error" } else { "null" }) }
+    if key == "adbc.mysql.decimals" { return .Some(if o.decimals is .Float64 { "float64" } else { "decimal128" }) }
+    .None
+}
+
+/// The first value of a one-row text result, or empty for NULL.
+priv fn first_text(mut c: Connection, sql: str) -> str needs { mysql_adbc.Host } fails { adbc.Error } {
+    let out: str = ""
+    try {
+        let _ = c.conn.query(sql, [], mysql_adbc.QueryOptions { batch_rows: 1 })?
+        while c.conn.next_batch()? is .Some(batch) {
+            if batch.column(0) is .Binary(a) { if a.is_valid(0) { out = std.text.from_utf8_lossy(a.bytes_at(0)) } }
+        }
+    } catch { e => fail to_adbc(e) }
+    out
+}
+
+pub fn Connection.commit(mut c: Connection) needs { mysql_adbc.Host } fails { adbc.Error } {
+    if c.autocommit { fail adbc.Error.new(.InvalidState, "there is no transaction to commit while autocommit is on") }
+    say(mut c, "COMMIT")?
+}
+
+pub fn Connection.rollback(mut c: Connection) needs { mysql_adbc.Host } fails { adbc.Error } {
+    if c.autocommit { fail adbc.Error.new(.InvalidState, "there is no transaction to roll back while autocommit is on") }
+    say(mut c, "ROLLBACK")?
+}
+
+/// A table's schema as a query of it would answer. `catalog` is a MySQL database, or empty.
+pub fn Connection.table_schema(mut c: Connection, catalog: str, table: str) -> arrow.Schema needs { mysql_adbc.Host } fails { adbc.Error } {
+    let from: str = if catalog.len() > 0 { "${quoted(catalog)?}.${quoted(table)?}" } else { quoted(table)? }
+    describe_with(mut c, "SELECT * FROM $from", c.options)?
+}
+
+/// The schema `s` would answer, without running it.
+pub fn Connection.describe(mut c: Connection, s: Statement) -> arrow.Schema needs { mysql_adbc.Host } fails { adbc.Error } {
+    if s.sql.len() == 0 { fail adbc.Error.new(.InvalidState, "the statement has no query") }
+    describe_with(mut c, s.sql, s.options)?
+}
+
+priv fn describe_with(mut c: Connection, sql: str, options: mysql_adbc.QueryOptions) -> arrow.Schema needs { mysql_adbc.Host } fails { adbc.Error } {
+    let (schema, _) = try { c.conn.describe(sql, options)? } catch { e => fail to_adbc(e) }
+    schema
+}
+
+pub fn Connection.statement(mut c: Connection) -> Statement {
+    // Numbers start at 1, since 0 is a query with no statement.
+    c.statements += 1
+    Statement { sql: "", options: mysql_adbc.QueryOptions { tag: c.statements, ..c.options }, rows: [] }
+}
+
+/// Starts `s`, and answers how many rows a statement without a result changed. Read the result
+/// with `schema` and `next`.
+pub fn Connection.execute(mut c: Connection, s: Statement) -> u64 needs { mysql_adbc.Host } fails { adbc.Error } {
+    if s.sql.len() == 0 { fail adbc.Error.new(.InvalidState, "the statement has no query") }
+    try {
+        if s.rows.len() == 0 { c.conn.query(s.sql, [], s.options)? }
+        else if s.rows.len() == 1 { c.conn.query(s.sql, s.rows[0], s.options)? }
+        else { c.conn.query_each(s.sql, s.rows, s.options)? }
+    } catch { e => fail to_adbc(e) }
+}
+
+pub fn Connection.schema(c: Connection) -> arrow.Schema { c.conn.schema() }
+
+pub fn Connection.next(mut c: Connection) -> Option<arrow.RecordBatch> needs { mysql_adbc.Host } fails { adbc.Error } {
+    try { c.conn.next_batch()? } catch { e => fail to_adbc(e) }
+}
+
+pub const DRIVER_NAME: str = "Blood ADBC driver for MySQL"
+pub const DRIVER_VERSION: str = "0.3.0"
+
+/// Names and versions, by `adbc.INFO_*` code.
+pub fn Connection.info(c: Connection) -> Vec<(u32, str)> {
+    [
+        (adbc.INFO_VENDOR_NAME, "MySQL"), (adbc.INFO_VENDOR_VERSION, c.conn.server_version()),
+        (adbc.INFO_DRIVER_NAME, DRIVER_NAME), (adbc.INFO_DRIVER_VERSION, DRIVER_VERSION),
+    ]
+}
+
+/// Whether a result is still arriving.
+pub fn Connection.is_streaming(c: Connection) -> bool { c.conn.is_streaming() }
+
+/// Gives up the rest of a result, stopping it on the server, and keeps the session.
+pub fn Connection.finish(mut c: Connection) needs { mysql_adbc.Host } fails { adbc.Error } {
+    let _ = try { c.conn.finish()? } catch { e => fail to_adbc(e) }
+}
+
+/// Like `finish`, for a query already asked for: a cancel that arrives meanwhile is meant for that
+/// one, and fails this.
+pub fn Connection.give_way(mut c: Connection) needs { mysql_adbc.Host } fails { adbc.Error } {
+    try { c.conn.give_way()? } catch { e => fail to_adbc(e) }
+}
+
+/// Reads a result to its end and drops the rows. Fails wherever `next` would.
+pub fn Connection.drain(mut c: Connection) needs { mysql_adbc.Host } fails { adbc.Error } {
+    try { c.conn.drain()? } catch { e => fail to_adbc(e) }
+}
+
+/// The socket under the connection. It stays the connection's own, to close with it.
+pub fn Connection.raw_fd(c: Connection) -> i32 { c.conn.raw_fd() }
+
+pub fn Connection.canceller(c: Connection) -> mysql_adbc.Canceller { c.conn.canceller() }
+
+pub fn Connection.close(move c: Connection) needs { mysql_adbc.Host } {
+    let Connection { conn, .. } = move c
+    conn.close()
+}
+
+/// A query with its options and parameters, ready to execute any number of times.
+pub struct Statement {
+    pub sql: str
+    /// One entry per run, each with a value for every `?`.
+    pub rows: Vec<Vec<mysql_adbc.Param>>
+    priv options: mysql_adbc.QueryOptions
+}
+
+pub fn Statement.set(mut st: Statement, s: adbc.Setting) fails { adbc.Error } {
+    if !set_query_option(mut st.options, s)? { fail unknown_option(s.key) }
+}
+
+pub fn Statement.get(st: Statement, key: str) -> Option<str> { get_query_option(st.options, key) }
+
+/// Stops whatever the connection is running, or fails when that is nothing.
+pub fn cancel(k: mysql_adbc.Canceller) needs { mysql_adbc.Host } fails { adbc.Error } {
+    try { k.cancel()? } catch { e => fail to_adbc(e) }
+}
+
+/// Stops `st`, or fails when `st` isn't what the connection is running.
+pub fn cancel_statement(k: mysql_adbc.Canceller, st: Statement) needs { mysql_adbc.Host } fails { adbc.Error } {
+    try { k.cancel_tagged(st.options.tag)? } catch { e => fail to_adbc(e) }
+}

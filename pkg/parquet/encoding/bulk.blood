@@ -20,12 +20,55 @@ priv fn push_block<T: std.Copy>(block: [T], n: u64, mut out: Vec<T>) {
     out.items.copy_from_slice(out.len(), block, 0, n)
 }
 
-/// Append `load(src, i)` for each `i` below `count`. `src` holds exactly `count * width` bytes.
+/// Number that PLAIN stores as its little-endian bytes.
+priv trait Fixed {
+    fn zero() -> Self
+    fn load(src: [u8], at: u64) -> Self
+    fn store(x: Self, mut dst: [u8], at: u64)
+}
+
+priv impl Fixed for i32 {
+    @inline(always)
+    fn zero() -> i32 { 0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> i32 { std.bytes.load_i32_le(src, at) }
+    @inline(always)
+    fn store(x: i32, mut dst: [u8], at: u64) { std.bytes.store_u32_le_slice(mut dst, at, x.to_u32()) }
+}
+
+priv impl Fixed for i64 {
+    @inline(always)
+    fn zero() -> i64 { 0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> i64 { std.bytes.load_i64_le(src, at) }
+    @inline(always)
+    fn store(x: i64, mut dst: [u8], at: u64) { std.bytes.store_u64_le_slice(mut dst, at, x.to_u64()) }
+}
+
+priv impl Fixed for f32 {
+    @inline(always)
+    fn zero() -> f32 { 0.0f32 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(src, at)) }
+    @inline(always)
+    fn store(x: f32, mut dst: [u8], at: u64) { std.bytes.store_u32_le_slice(mut dst, at, x.to_bits()) }
+}
+
+priv impl Fixed for f64 {
+    @inline(always)
+    fn zero() -> f64 { 0.0 }
+    @inline(always)
+    fn load(src: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(src, at)) }
+    @inline(always)
+    fn store(x: f64, mut dst: [u8], at: u64) { std.bytes.store_u64_le_slice(mut dst, at, x.to_bits()) }
+}
+
+/// Append `count` values of `width` bytes. `src` holds exactly their bytes.
 @inline(always)
 @overflow(wrap)
-priv fn push_fixed<T: std.Copy>(src: [u8], count: u64, width: u64, zero: T, mut out: Vec<T>, load: ([u8], u64) -> T) {
+priv fn push_fixed<T: Fixed + std.Copy>(src: [u8], count: u64, width: u64, mut out: Vec<T>) {
     grow_for(mut out, count)
-    let block: [T; 512] = [zero; 512]
+    let block: [T; 512] = [Fixed.zero<T>(); 512]
     // Padding the last block keeps the loop below at a fixed length, which the compiler can vectorize.
     let last: [u8; 4096] = [0; 4096]
     let whole: u64 = count / BLOCK * BLOCK
@@ -33,7 +76,7 @@ priv fn push_fixed<T: std.Copy>(src: [u8], count: u64, width: u64, zero: T, mut 
     let at: u64 = 0
     while at < count {
         let s: [u8] = if at < whole { src[at * width..at * width + BLOCK * width] } else { last[0..BLOCK * width] }
-        for i in 0..BLOCK { block[i] = load(s, i) }
+        for i in 0..BLOCK { block[i] = Fixed.load<T>(s, i * width) }
         push_block(block, std.num.min(BLOCK, count - at), mut out)
         at += BLOCK
     }
@@ -242,6 +285,9 @@ priv fn decode_dictionary_page(dict: Values, src: [u8], width: u64, count: u64, 
 /// Bytes copied at once for a short string. Output buffers get this much room past the end, so that a copy
 /// doesn't depend on the exact length.
 priv const WIDE: u64 = 16
+
+/// Most room past the end that decoding a block of short strings asks for.
+priv const TEXT_SLACK: u64 = (BLOCK + 1) * WIDE
 
 /// Copy `len` bytes. `to` has `WIDE` bytes of room after them, which this may overwrite.
 @inline(always)
@@ -473,20 +519,31 @@ priv fn flush_bools(mut block: [bool; 1040], mut at: u64, mut out: Vec<bool>) {
     at -= BITS_BLOCK
 }
 
+/// Write 16 booleans at `at`, which is below `BITS_BLOCK`. The mask proves that, so the loop becomes one
+/// store.
+@inline(always)
+@overflow(wrap)
+priv fn store_bools(from: [bool; 16], mut block: [bool; 1040], at: u64) {
+    let base: u64 = at & (BITS_BLOCK - 1)
+    for k in 0..16u64 { block[base + k] = from[k] }
+}
+
 /// Append `count` booleans packed into bits, least significant bit first.
 @overflow(wrap)
 priv fn push_packed_bools(src: [u8], count: u64, mut block: [bool; 1040], mut at: u64, mut out: Vec<bool>) {
-    let left: u64 = count
-    let i: u64 = 0
-    while left > 0 {
-        let word: u16 = if i + 2 <= src.len() { std.bytes.load_u16_le(src, i) } else { src[i].to_u16() }
-        let n: u64 = std.num.min(16, left)
-        let _ = std.slice.copy_from(mut block[at..at + 16], bools_of(word))
-        at += n
-        left -= n
-        i += 2
+    let words: u64 = std.num.min(count / 16, src.len() / 2)
+    for w in 0..words {
+        store_bools(bools_of(std.bytes.load_u16_le(src, w * 2)), mut block, at)
+        at += 16
         if at >= BITS_BLOCK { flush_bools(mut block, mut at, mut out) }
     }
+    let left: u64 = count - words * 16
+    if left == 0 { return }
+    let i: u64 = words * 2
+    let word: u16 = if i + 2 <= src.len() { std.bytes.load_u16_le(src, i) } else { src[i].to_u16() }
+    store_bools(bools_of(word), mut block, at)
+    at += left
+    if at >= BITS_BLOCK { flush_bools(mut block, mut at, mut out) }
 }
 
 /// Append `count` PLAIN booleans.
@@ -515,7 +572,7 @@ priv fn decode_hybrid_bools(src: [u8], count: u64, mut out: Vec<bool>) fails { E
                 left -= run
                 let v: [bool; 16] = [val == 1; 16]
                 while run > 0 {
-                    let _ = std.slice.copy_from(mut block[at..at + 16], v)
+                    store_bools(v, mut block, at)
                     let n: u64 = std.num.min(run, 16)
                     at += n
                     run -= n

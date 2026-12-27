@@ -71,9 +71,11 @@ test "the README's examples work" {
         assert "${r}".contains("40")
         // Each example in the README has to be the code above.
         let readme = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/README.md")?)?
-        let source = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/io/readme_tests.blood")?)?
+        let source: str = std.text.from_utf8(std.sys.Fs.read("pkg/parquet/io/readme_tests.blood")?)?
+        // The multi-core example needs Arrow, so its test is over there.
+        source.push(std.text.from_utf8(std.sys.Fs.read("pkg/parquet/arrow/arrow_tests.blood")?)?)
         let parts = readme.split("```blood\n")
-        assert parts.len() == 4
+        assert parts.len() == 5
         for i in 1..parts.len() {
             let code = parts[i].split("\n```")[0].clone()
             assert source.replace("priv fn ", "fn ").contains(code)

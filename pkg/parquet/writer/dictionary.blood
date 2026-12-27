@@ -52,13 +52,24 @@ priv fn first_slot(key: u64, mask: u64) -> u64 {
 
 @overflow(wrap)
 priv fn grow_table(mut d: Dictionary) {
-    let size: u64 = d.table.len() * 2
+    // Small tables fill up again soon, so take bigger steps with them.
+    let size: u64 = d.table.len() * if d.table.len() < 65536 { 4 } else { 2 }
     d.table = Vec.filled(size, Slot {})
     for i in 0..d.keys.len() {
         let at: u64 = first_slot(d.keys[i], size - 1)
         while d.table[at].entry != 0 { at = (at + 1) & (size - 1) }
         d.table[at] = Slot { key: d.keys[i], entry: i + 1 }
     }
+}
+
+/// Make room for `count` entries in an empty dictionary, so that its table doesn't have to grow for them.
+priv fn reserve_entries(mut d: Dictionary, count: u64) {
+    if !d.text_table.is_empty() && count * 2 >= d.text_table.len() {
+        d.text_table = Vec.filled(1u64 << (64 - (count * 2).leading_zeros()), TextSlot {})
+    } else if !d.table.is_empty() && count * LOAD >= d.table.len() {
+        d.table = Vec.filled(1u64 << (64 - (count * LOAD).leading_zeros()), Slot {})
+    }
+    d.keys.reserve(count)
 }
 
 @overflow(wrap)
@@ -185,39 +196,195 @@ priv fn text_slot(bytes: [u8], start: u64, len: u64) -> TextSlot {
     TextSlot { low, high, len }
 }
 
+/// Which of 16 bytes belong to a string of each length, as two words.
+priv const LOW_BYTES: [u64; 17] = [
+    0, 0xff, 0xffff, 0xffffff, 0xffffffff, 0xffffffffff, 0xffffffffffff, 0xffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff,
+]
+priv const HIGH_BYTES: [u64; 17] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0xff, 0xffff, 0xffffff, 0xffffffff, 0xffffffffff, 0xffffffffffff, 0xffffffffffffff, 0xffffffffffffffff,
+]
+
+/// Strings to look up together in a large table.
+priv const TEXT_BATCH: u64 = 64
+
+/// Table size from which slots are often missing from the processor's cache.
+priv const LARGE_TABLE: u64 = 16384
+
 @overflow(wrap)
 priv fn intern_bytes(mut d: Dictionary, v: Values, from: u64, to: u64, limit: u64, mut indices: [u32]) -> bool {
     let has_length: bool = v.phys_type == .ByteArray
-    let prefix: u64 = if has_length { 4 } else { 0 }
     let bytes: [u8] = v.bytes
-    for i in from..to {
-        let start: u64 = if has_length { v.offsets[i] } else { i * v.width }
-        let len: u64 = if has_length { v.offsets[i + 1] - start } else { v.width }
-        let wanted = text_slot(bytes, start, len)
-        let mask: u64 = d.text_table.len() - 1
-        let at: u64 = first_slot(mix_text(wanted.low, wanted.high, len), mask)
-        let entry: u64 = 0
-        loop {
-            let slot = d.text_table[at]
-            entry = slot.entry
-            if entry == 0 { break }
-            if slot.low == wanted.low && slot.high == wanted.high && slot.len == len
-                && (len <= 16 || std.bytes.eq(d.values.bytes_at(entry - 1), bytes[start..start + len])) { break }
-            at = (at + 1) & mask
+    let offsets: [u64] = v.offsets
+    let lows: [u64; 17] = LOW_BYTES
+    let highs: [u64; 17] = HIGH_BYTES
+    let i: u64 = from
+    while i < to {
+        if d.text_table.len() >= LARGE_TABLE { return intern_batches(mut d, v, from, i, to, limit, mut indices) }
+        // Where a new short string belongs, or `.None` for one that needs the slower search.
+        let place: Option<(u64, TextSlot)> = .None
+        {
+            // Short strings that are already known, for as long as they last.
+            let table: [TextSlot] = d.text_table
+            let mask: u64 = table.len() - 1
+            let end: u64 = if has_length { offsets[i] } else { i * v.width }
+            while i < to {
+                let start: u64 = end
+                end = if has_length { offsets[i + 1] } else { start + v.width }
+                let len: u64 = end - start
+                if len > 16 || start + 16 > bytes.len() { break }
+                let low: u64 = std.bytes.load_u64_le(bytes, start) & lows[len]
+                let high: u64 = std.bytes.load_u64_le(bytes, start + 8) & highs[len]
+                let at: u64 = first_slot(mix_text(low, high, len), mask)
+                let slot = table[at]
+                while slot.entry != 0 && (slot.low ^ low) | (slot.high ^ high) | (slot.len ^ len) != 0 {
+                    at = (at + 1) & mask
+                    slot = table[at]
+                }
+                if slot.entry == 0 {
+                    place = .Some((at, TextSlot { low, high, len }))
+                    break
+                }
+                indices[i - from] = (slot.entry - 1).to_u32()
+                i += 1
+            }
         }
-        if entry == 0 {
-            if d.size + len + prefix > limit { return false }
-            d.keys.push(wanted.low)
-            d.size += len + prefix
-            append_values(v, i, i + 1, mut d.values)
-            entry = d.keys.len()
-            wanted.entry = entry
-            d.text_table[at] = wanted
-            if entry * 2 > mask { grow_text_table(mut d) }
+        if i < to {
+            let entry: u64 = match place {
+                .Some((at, wanted)) => add_bytes(mut d, v, i, at, wanted, limit),
+                .None => find_or_add_bytes(mut d, v, i, limit),
+            }
+            if entry == 0 { return false }
+            indices[i - from] = (entry - 1).to_u32()
+            i += 1
         }
-        indices[i - from] = (entry - 1).to_u32()
     }
     true
+}
+
+/// What `intern_bytes` does from value `start_at` on, for a large table.
+@inline(never)
+@overflow(wrap)
+priv fn intern_batches(mut d: Dictionary, v: Values, from: u64, start_at: u64, to: u64, limit: u64, mut indices: [u32]) -> bool {
+    let has_length: bool = v.phys_type == .ByteArray
+    let bytes: [u8] = v.bytes
+    let offsets: [u64] = v.offsets
+    let low_bytes: [u64; 17] = LOW_BYTES
+    let high_bytes: [u64; 17] = HIGH_BYTES
+    let lows: [u64; 64] = [0; 64]
+    let highs: [u64; 64] = [0; 64]
+    let lens: [u64; 64] = [0; 64]
+    let hashes: [u64; 64] = [0; 64]
+    let first: u64 = start_at
+    let end: u64 = if has_length { offsets[first] } else { first * v.width }
+    while first < to {
+        let n: u64 = std.num.min(to - first, TEXT_BATCH)
+        for k in 0..n {
+            let start: u64 = end
+            end = if has_length { offsets[first + k + 1] } else { start + v.width }
+            let len: u64 = end - start
+            // Other strings need the slower search.
+            let is_short: bool = len <= 16 && start + 16 <= bytes.len()
+            lens[k] = if is_short { len } else { std.u64.MAX }
+            if !is_short { continue }
+            let low: u64 = std.bytes.load_u64_le(bytes, start) & low_bytes[len]
+            let high: u64 = std.bytes.load_u64_le(bytes, start + 8) & high_bytes[len]
+            lows[k] = low
+            highs[k] = high
+            let x: u64 = mix_text(low, high, len)
+            hashes[k] = (x ^ (x >> 32)) * 0x9e3779b97f4a7c15
+        }
+        touch_slots(d.text_table, hashes, n)
+        let k: u64 = 0
+        while k < n {
+            // Where a new short string belongs.
+            let place: u64 = std.u64.MAX
+            {
+                // Strings that are already known, for as long as they last.
+                let table: [TextSlot] = d.text_table
+                let mask: u64 = table.len() - 1
+                let shift: u64 = mask.leading_zeros()
+                while k < n {
+                    let len: u64 = lens[k]
+                    if len > 16 { break }
+                    let low: u64 = lows[k]
+                    let high: u64 = highs[k]
+                    let at: u64 = hashes[k] >> shift
+                    let slot = table[at]
+                    while slot.entry != 0 && (slot.low ^ low) | (slot.high ^ high) | (slot.len ^ len) != 0 {
+                        at = (at + 1) & mask
+                        slot = table[at]
+                    }
+                    if slot.entry == 0 {
+                        place = at
+                        break
+                    }
+                    indices[first - from + k] = (slot.entry - 1).to_u32()
+                    k += 1
+                }
+            }
+            if k < n {
+                let entry: u64 = if place != std.u64.MAX {
+                    add_bytes(mut d, v, first + k, place, TextSlot { low: lows[k], high: highs[k], len: lens[k] }, limit)
+                } else {
+                    find_or_add_bytes(mut d, v, first + k, limit)
+                }
+                if entry == 0 { return false }
+                indices[first - from + k] = (entry - 1).to_u32()
+                k += 1
+            }
+        }
+        first += n
+    }
+    true
+}
+
+/// Load the slots where searches will start, so that they come into the cache at the same time.
+@inline(never)
+@overflow(wrap)
+priv fn touch_slots(table: [TextSlot], hashes: [u64; 64], n: u64) {
+    let shift: u64 = (table.len() - 1).leading_zeros()
+    let seen: u64 = 0
+    for k in 0..n { seen |= table[hashes[k] >> shift].entry }
+    let _ = seen.black_box()
+}
+
+/// Entry number of byte string `i` plus one, adding it if it's new. Returns 0 when that would take the
+/// entries past `limit` bytes.
+@inline(never)
+@overflow(wrap)
+priv fn find_or_add_bytes(mut d: Dictionary, v: Values, i: u64, limit: u64) -> u64 {
+    let text: [u8] = v.bytes_at(i)
+    let len: u64 = text.len()
+    let start: u64 = if v.phys_type == .ByteArray { v.offsets[i] } else { i * v.width }
+    let wanted = text_slot(v.bytes, start, len)
+    let mask: u64 = d.text_table.len() - 1
+    let at: u64 = first_slot(mix_text(wanted.low, wanted.high, len), mask)
+    loop {
+        let slot = d.text_table[at]
+        if slot.entry == 0 { break }
+        if slot.low == wanted.low && slot.high == wanted.high && slot.len == len
+            && (len <= 16 || std.bytes.eq(d.values.bytes_at(slot.entry - 1), text)) { return slot.entry }
+        at = (at + 1) & mask
+    }
+    add_bytes(mut d, v, i, at, wanted, limit)
+}
+
+/// Add byte string `i` as an entry in the empty slot `at`, and return its number plus one, or 0 as above.
+@overflow(wrap)
+priv fn add_bytes(mut d: Dictionary, v: Values, i: u64, at: u64, wanted: TextSlot, limit: u64) -> u64 {
+    let len: u64 = wanted.len
+    let size: u64 = len + if v.phys_type == .ByteArray { 4 } else { 0 }
+    if d.size + size > limit { return 0 }
+    d.keys.push(wanted.low)
+    d.size += size
+    append_values(v, i, i + 1, mut d.values)
+    let entry: u64 = d.keys.len()
+    d.text_table[at] = TextSlot { low: wanted.low, high: wanted.high, len, entry }
+    if entry * 2 >= d.text_table.len() { grow_text_table(mut d) }
+    entry
 }
 
 /// Bounds of a page of byte strings, from the entries it uses.

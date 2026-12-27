@@ -127,3 +127,27 @@ test "encrypted files open with their keys" {
         assert r.read_table(0, [], .None)?.num_rows == 10
     }
 }
+
+test "chunks of a file can be written and read at the same time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("parquet-parallel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path: str = "${temp.path()}/a.parquet"
+        let _ = write_file(path, schema(), parquet.WriteOptions { max_page_rows: 1000 }) { mut w =>
+            w.write_row_groups([rows(0, 10), rows(10, 60000)])?
+        }?
+        let r = FileReader.open(path, parquet.ReadOptions {})?
+        defer FileReader.close(move r)
+        let chunks: Vec<parquet.ChunkRef> = [parquet.ChunkRef { row_group: 1, column: 1 }, parquet.ChunkRef { row_group: 0, column: 0 }]
+        let all = r.read_columns(chunks, .None)?
+        assert all[0].values.bytes.view_of().eq(r.read_column(1, 1, .None)?.values.bytes.view_of())
+        assert all[1].values.i64s == rows(0, 10)[0].values.i64s
+        let some = r.read_columns(chunks, .Some([parquet.RowRange { start: 3, end: 5 }]))?
+        assert some[1].values.i64s == [3i64, 4]
+        let tables = r.read_tables([1, 0], ["name"])?
+        assert [t.num_rows for t in tables] == [59990u64, 10]
+        assert tables[1] == r.read_table(0, ["name"], .None)?
+        let refused = try { r.read_columns([parquet.ChunkRef { row_group: 2, column: 0 }], .None)?; false } catch { parquet.Error.InvalidArgument(_) => true, _ => ? }
+        assert refused
+    }
+}

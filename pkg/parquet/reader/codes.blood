@@ -33,6 +33,7 @@ priv fn codes_column(leaf: LeafColumn) -> Column {
 /// Take over the entries of the file's dictionary.
 priv fn load_entries(mut k: Coder, dictionary: Values, max_bytes: u64) fails { Error } {
     let count: u64 = dictionary.len()
+    reserve_entries(mut k.entries, count)
     if !intern_values(mut k.entries, dictionary, 0, count, max_bytes, mut k.indices) { fail .SizeLimit }
     if k.entries.keys.len() != count { k.renumbered = k.indices.clone() }
 }
@@ -117,7 +118,7 @@ pub fn read_column_codes(
     require_local_chunk(meta, row_group, column)?
     let r = new_code_reader(meta, row_group, column, file.len(), move options)?
     let out = codes_column(meta.leaves[column])
-    read_pages(mut r, file, mut out)?
+    read_pages(mut r, file, 0, mut out)?
     finish_codes(move r, move out)
 }
 

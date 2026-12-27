@@ -16,6 +16,140 @@ pub fn read_batch(
     to_batch(meta, parquet.read_table(file, meta, row_group, fields, read)?, options)?
 }
 
+/// Top-level field `field` of table `table`.
+@derive(Copy)
+priv struct FieldOf {
+    priv table: u64,
+    priv field: u64,
+}
+
+/// Do what `read_batch` does for several row groups at the same time, using every thread `Tasks` offers. The
+/// batches come back in the order of `row_groups`.
+pub fn read_batches(
+    file: [u8],
+    meta: parquet.FileMetaData,
+    row_groups: [u64],
+    fields: [str],
+    read: parquet.ReadOptions,
+    options: ConvertOptions,
+) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { parquet.Error } {
+    let wanted = parquet.leaves_of(meta, fields)?
+    let tree = parquet.SchemaTree.from_metadata(meta)?
+    let roots: Vec<u64> = []
+    let leaves: Vec<Vec<u64>> = []
+    for root in tree.roots {
+        let under: Vec<u64> = []
+        // As in `read_table`, a field with a group that has no columns is left out.
+        if !leaves_under(tree, root, mut under) || !wanted.contains(under[0]) { continue }
+        roots.push(root)
+        leaves.push(move under)
+    }
+    if roots.is_empty() {
+        let out: Vec<arrow.RecordBatch> = []
+        for g in row_groups { out.push(read_batch(file, meta, g, fields, read, options)?) }
+        return out
+    }
+    tree.roots = move roots
+    let schema = arrow_schema(meta, tree, options)?
+    let jobs: Vec<FieldJob> = []
+    for row_group in row_groups {
+        for field in 0..leaves.len() {
+            let size: i64 = 0
+            for leaf in leaves[field] {
+                if row_group < meta.row_groups.len() && leaf < meta.row_groups[row_group].columns.len()
+                    && meta.row_groups[row_group].columns[leaf].meta_data is .Some(m) { size = size.saturating_add(m.total_uncompressed_size) }
+            }
+            jobs.push(FieldJob { row_group, field, size, place: jobs.len() })
+        }
+    }
+    // Start with the largest, so that none of them runs on alone at the end.
+    jobs.sort_by({ a, b => b.size.cmp(a.size) })
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j =>
+        (j.place, try read_field(file, meta, j.row_group, leaves[j.field], read, schema.fields[j.field]))
+    }
+    done.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<arrow.RecordBatch> = []
+    let columns: Vec<arrow.Array> = []
+    let rows: u64 = 0
+    for d in move done {
+        let (_, result) = move d
+        let (array, n) = (move result)?
+        rows = n
+        columns.push(move array)
+        if columns.len() == tree.roots.len() {
+            out.push(built(try arrow.RecordBatch.with_row_count(schema.clone(), std.mem.take(mut columns), rows))?)
+        }
+    }
+    out
+}
+
+/// Append the leaf columns under a node, and return whether every group there has some.
+priv fn leaves_under(tree: parquet.SchemaTree, node: u64, mut out: Vec<u64>) -> bool {
+    if tree.nodes[node].kind is .Leaf(leaf) {
+        out.push(leaf)
+        return true
+    }
+    let complete: bool = !tree.nodes[node].children.is_empty()
+    for k in tree.nodes[node].children {
+        if !leaves_under(tree, k, mut out) { complete = false }
+    }
+    complete
+}
+
+/// A field of a row group to read.
+@derive(Copy)
+priv struct FieldJob {
+    priv row_group: u64,
+    priv field: u64,
+    /// Bytes it goes through, roughly.
+    priv size: i64,
+    /// Position of its result.
+    priv place: u64,
+}
+
+/// Read one top-level field from start to end, and return its rows as well.
+priv fn read_field(
+    file: [u8],
+    meta: parquet.FileMetaData,
+    row_group: u64,
+    leaves: [u64],
+    read: parquet.ReadOptions,
+    field: arrow.Field,
+) -> (arrow.Array, u64) needs { std.tasks.Tasks } fails { parquet.Error } {
+    let groups: Vec<u64> = [row_group]
+    let columns = parquet.read_columns(file, meta, parquet.chunks_of(groups, leaves), read)?
+    let t = parquet.assemble_leaves(meta, leaves, move columns)?
+    if t.columns.len() != 1 { fail .InvalidLevels }
+    (to_array(t.columns[0], field)?, t.num_rows)
+}
+
+/// Convert several tables at the same time, using every thread `Tasks` offers.
+pub fn to_batches(
+    meta: parquet.FileMetaData,
+    tables: [parquet.Table],
+    options: ConvertOptions,
+) -> Vec<arrow.RecordBatch> needs { std.tasks.Tasks } fails { parquet.Error } {
+    let schemas: Vec<arrow.Schema> = []
+    let jobs: Vec<FieldOf> = []
+    for table in 0..tables.len() {
+        schemas.push(arrow_schema(meta, tables[table].tree, options)?)
+        for field in 0..tables[table].columns.len() { jobs.push(FieldOf { table, field }) }
+    }
+    let done = std.tasks.par_map_dynamic(jobs, 1) { j => try to_array(tables[j.table].columns[j.field], schemas[j.table].fields[j.field]) }
+    let columns: Vec<Vec<arrow.Array>> = [[] for _ in tables]
+    let at: u64 = 0
+    for array in move done {
+        columns[jobs[at].table].push(array?)
+        at += 1
+    }
+    let out: Vec<arrow.RecordBatch> = []
+    for some in move columns {
+        let k: u64 = out.len()
+        out.push(built(try arrow.RecordBatch.with_row_count(schemas[k].clone(), move some, tables[k].num_rows))?)
+    }
+    out
+}
+
 /// Convert columns that `parquet.read_table`, `parquet.assemble` or `parquet.io` returned.
 pub fn to_batch(meta: parquet.FileMetaData, t: parquet.Table, options: ConvertOptions) -> arrow.RecordBatch fails { parquet.Error } {
     let schema = arrow_schema(meta, t.tree, options)?
@@ -24,12 +158,11 @@ pub fn to_batch(meta: parquet.FileMetaData, t: parquet.Table, options: ConvertOp
     built(try arrow.RecordBatch.with_row_count(move schema, move columns, t.num_rows))?
 }
 
-priv fn null_buffer(a: parquet.Array, nullable: bool) -> arrow.NullBuffer {
+priv fn null_buffer(a: parquet.Array, nullable: bool) -> arrow.NullBuffer fails { parquet.Error } {
     // A required field is only absent where a struct around it is null, which Arrow doesn't record.
     if a.validity.is_empty() || !nullable { return arrow.NullBuffer.none(a.len) }
-    let b = arrow.BitmapBuilder.with_capacity(a.len)
-    for valid in a.validity { b.append(valid) }
-    b.finish_nulls()
+    let bits = arrow.Buffer.from_bytes(pack_flags(a.validity))
+    built(try arrow.NullBuffer.from_buffer(move bits, 0, a.len))?
 }
 
 priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { parquet.Error } {
@@ -37,7 +170,7 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
         .Struct { fields } => {
             let columns: Vec<arrow.Array> = []
             for k in 0..a.children.len() { columns.push(to_array(a.children[k], fields[k])?) }
-            .Struct(built(try arrow.StructArray.from_parts(fields.clone(), move columns, null_buffer(a, field.nullable), a.len))?)
+            .Struct(built(try arrow.StructArray.from_parts(fields.clone(), move columns, null_buffer(a, field.nullable)?, a.len))?)
         },
         .List { item } | .LargeList { item } => .List(list_array(a, field, item.view(), to_array(a.children[0], item.view())?)?),
         .Map { item, keys_sorted } => {
@@ -68,7 +201,7 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
             } else {
                 to_array(a.children[0], item.view())?
             }
-            .FixedSizeList(built(try arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move child, null_buffer(a, field.nullable), 0, a.len))?)
+            .FixedSizeList(built(try arrow.FixedSizeListArray.from_parts(item.view().to_owned(), list_size, move child, null_buffer(a, field.nullable)?, 0, a.len))?)
         },
         .Null => .Null(arrow.NullArray.new(a.len)),
         .Dictionary { value_type, ordered, .. } => {
@@ -77,7 +210,7 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
             let raw = std.bytes.Bytes.with_capacity(keys.len() * 4)
             for k in keys { raw.push_u32_le(k) }
             let indexes = built(try arrow.PrimitiveArray.from_parts(
-                .Int32, arrow.Buffer.from_bytes(spread_bytes(a, move raw, 4)), null_buffer(a, field.nullable), 0, a.len,
+                .Int32, arrow.Buffer.from_bytes(spread_bytes(a, move raw, 4)), null_buffer(a, field.nullable)?, 0, a.len,
             ))?
             let all = parquet.Array { node: a.node, len: distinct.len() }
             let values = leaf_array(all, distinct, value_type.view(), false)?
@@ -93,18 +226,14 @@ priv fn to_array(a: parquet.Array, field: arrow.Field) -> arrow.Array fails { pa
 priv fn list_array(a: parquet.Array, field: arrow.Field, item: arrow.Field, move child: arrow.Array) -> arrow.ListArray fails { parquet.Error } {
     let large: bool = field.data_type is .LargeList { .. }
     let offsets = offset_buffer(a.offsets, large, field.name)?
-    built(try arrow.ListArray.from_parts(item.clone(), large, move offsets, move child, null_buffer(a, field.nullable), 0, a.len))?
+    built(try arrow.ListArray.from_parts(item.clone(), large, move offsets, move child, null_buffer(a, field.nullable)?, 0, a.len))?
 }
 
 priv fn offset_buffer(offsets: Vec<u64>, large: bool, name: str) -> arrow.Buffer fails { parquet.Error } {
-    let out = std.bytes.Bytes.with_capacity(offsets.len() * (if large { 8 } else { 4 }))
-    if large {
-        for x in offsets { out.push_u64_le(x) }
-    } else {
-        if offsets[offsets.len() - 1] > 2147483647 { fail .InvalidArgument { msg: "${name} needs 64-bit offsets; read fewer rows at a time" } }
-        for x in offsets { out.push_u32_le(x.to_u32()) }
+    if !large && offsets[offsets.len() - 1] > 2147483647 {
+        fail .InvalidArgument { msg: "${name} needs 64-bit offsets; read fewer rows at a time" }
     }
-    arrow.Buffer.from_bytes(move out)
+    arrow.Buffer.from_bytes(offset_bytes(offsets, large))
 }
 
 /// Entries of `a` at the positions `from`, which rise and leave none out. `ABSENT` adds an absent entry.
@@ -127,6 +256,10 @@ priv fn spread_entries(a: parquet.Array, from: Vec<u64>) -> parquet.Array {
 /// Give each absent entry `width` zero bytes among the values.
 priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64) -> std.bytes.Bytes {
     if a.validity.is_empty() { return values }
+    if width == 4 || width == 8 {
+        for _ in 0..width { values.push_byte(0) }
+        return spread_present(values.view_of(), a.validity, width)
+    }
     let out = std.bytes.Bytes.zeroed(a.len * width)
     let at: u64 = 0
     // Copy runs of present entries at once.
@@ -148,6 +281,10 @@ priv fn spread_bytes(a: parquet.Array, move values: std.bytes.Bytes, width: u64)
 priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, nullable: bool) -> arrow.Array fails { parquet.Error } {
     match dt {
         .Boolean => {
+            if a.validity.is_empty() {
+                let bits = arrow.Buffer.from_bytes(pack_flags(v.bools))
+                return .Boolean(built(try arrow.BooleanArray.from_parts(move bits, null_buffer(a, nullable)?, 0, a.len))?)
+            }
             let bits = arrow.BitmapBuilder.with_capacity(a.len)
             let at: u64 = 0
             for i in 0..a.len {
@@ -155,7 +292,7 @@ priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, null
                 bits.append(valid && v.bools[at])
                 if valid { at += 1 }
             }
-            .Boolean(built(try arrow.BooleanArray.from_parts(bits.finish_buffer(), null_buffer(a, nullable), 0, a.len))?)
+            .Boolean(built(try arrow.BooleanArray.from_parts(bits.finish_buffer(), null_buffer(a, nullable)?, 0, a.len))?)
         },
         .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => {
             let kind: arrow.BinaryKind = match dt { .Utf8 => .Utf8, .LargeUtf8 => .LargeUtf8, .Binary => .Binary, _ => .LargeBinary }
@@ -164,25 +301,18 @@ priv fn leaf_array(a: parquet.Array, v: parquet.Values, dt: arrow.DataType, null
             let offsets = if a.validity.is_empty() {
                 offset_buffer(v.offsets, large, "a column")?
             } else {
-                let all: Vec<u64> = [0]
-                all.reserve(a.len)
-                let at: u64 = 0
-                for valid in a.validity {
-                    if valid { at += 1 }
-                    all.push(v.offsets[at])
-                }
-                offset_buffer(all, large, "a column")?
+                offset_buffer(spread_offsets(v.offsets, a.validity), large, "a column")?
             }
-            .Binary(built(try arrow.BinaryArray.from_parts(kind, move offsets, move data, null_buffer(a, nullable), 0, a.len))?)
+            .Binary(built(try arrow.BinaryArray.from_parts(kind, move offsets, move data, null_buffer(a, nullable)?, 0, a.len))?)
         },
         .FixedSizeBinary { byte_width } => {
             let data = spread_bytes(a, copied(v.bytes), v.width)
-            .FixedSizeBinary(built(try arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.from_bytes(move data), null_buffer(a, nullable), 0, a.len))?)
+            .FixedSizeBinary(built(try arrow.FixedSizeBinaryArray.from_parts(byte_width, arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
         },
         _ => {
             let .Some(width) = dt.primitive_byte_width() else { fail .Arrow { msg: "unsupported type" } }
             let data = spread_bytes(a, fixed_values(v, dt, width)?, width)
-            .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable), 0, a.len))?)
+            .Primitive(built(try arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_bytes(move data), null_buffer(a, nullable)?, 0, a.len))?)
         },
     }
 }
@@ -206,11 +336,9 @@ priv fn fixed_values(v: parquet.Values, dt: arrow.DataType, width: u64) -> std.b
             if dt is .Date64 { for x in v.i32s { out.push_u64_le((x.to_i64() * 86400000).to_u64()) } }
             else if width == 1 { for x in v.i32s { out.push_byte((x.to_u32() & 255).to_u8()) } }
             else if width == 2 { for x in v.i32s { out.push_u16_le((x.to_u32() & 65535).to_u16()) } }
-            else { for x in v.i32s { out.push_u32_le(x.to_u32()) } }
+            else { return plain_bytes(v) }
         },
-        .Int64 => for x in v.i64s { out.push_u64_le(x.to_u64()) },
-        .Float => for x in v.f32s { out.push_u32_le(x.to_bits()) },
-        .Double => for x in v.f64s { out.push_u64_le(x.to_bits()) },
+        .Int64 | .Float | .Double => return plain_bytes(v),
         .Int96 => {
             let .Timestamp { unit, .. } = dt else { fail .InvalidLevels }
             for i in 0..n { out.push_u64_le(int96_time(v.bytes_at(i), unit)?.to_u64()) }
@@ -231,6 +359,14 @@ priv fn fixed_values(v: parquet.Values, dt: arrow.DataType, width: u64) -> std.b
         .Boolean | .ByteArray => fail .InvalidLevels,
     }
     out
+}
+
+/// Numbers as Arrow stores them, which is how PLAIN does too. There's room for a few more bytes at the end.
+priv fn plain_bytes(v: parquet.Values) -> std.bytes.Bytes {
+    let out: Vec<u8> = []
+    out.reserve_u8(v.len() * 8 + 16)
+    v.push_plain(0, v.len(), mut out)
+    std.bytes.Bytes.from_vec(move out)
 }
 
 priv fn out_of_range() -> parquet.Error {

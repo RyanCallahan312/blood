@@ -222,14 +222,19 @@ priv fn byte_bounds(v: Values, from: u64, to: u64) -> (u64, u64) {
     // Most comparisons end within the first 8 bytes, so keep those of the current bounds at hand.
     let low_key: u64 = first_bytes(v.bytes_at(from))
     let high_key: u64 = low_key
-    for i in from + 1..to {
-        let x: [u8] = v.bytes_at(i)
-        let key: u64 = first_bytes(x)
-        if key <= low_key && (key < low_key || std.bytes.cmp(x, v.bytes_at(low)) == .Less) {
+    let bytes: [u8] = v.bytes
+    let has_length: bool = v.phys_type == .ByteArray
+    let offsets: [u64] = v.offsets
+    let end: u64 = if has_length { offsets[from] } else { from * v.width }
+    for i in from..to {
+        let start: u64 = end
+        end = if has_length { offsets[i + 1] } else { start + v.width }
+        let key: u64 = if end - start >= 8 && end <= bytes.len() { std.bytes.load_u64_le(bytes, start).swap_bytes() } else { first_bytes(bytes[start..end]) }
+        if key <= low_key && (key < low_key || std.bytes.cmp(bytes[start..end], v.bytes_at(low)) == .Less) {
             low = i
             low_key = key
         }
-        if key >= high_key && (key > high_key || std.bytes.cmp(x, v.bytes_at(high)) == .Greater) {
+        if key >= high_key && (key > high_key || std.bytes.cmp(bytes[start..end], v.bytes_at(high)) == .Greater) {
             high = i
             high_key = key
         }

@@ -3,15 +3,63 @@ namespace parquet.arrow
 
 /// Add a record batch to a file that `new_writer` started, or one with the same Parquet schema.
 pub fn write_batch(mut w: parquet.FileWriter, batch: arrow.RecordBatch) fails { parquet.Error } {
-    w.write_table(from_batch(w.tree()?, batch)?, batch.num_rows())?
+    let tree = w.tree()?
+    check_width(tree, batch)?
+    let columns: Vec<parquet.Column> = []
+    for k in 0..batch.num_columns() {
+        for c in move field_columns(w.leaves(), tree, k, batch)? { columns.push(move c) }
+    }
+    w.take_batch(move columns)?
+}
+
+/// A column of a batch.
+@derive(Copy)
+priv struct FieldRef {
+    priv batch: u64,
+    priv field: u64,
+}
+
+/// Write each batch as a row group of its own, using every thread `Tasks` offers. The file is the same as when
+/// `FileWriter.flush` follows each `write_batch`. If any batch fails, none are written.
+pub fn write_batches(mut w: parquet.FileWriter, batches: [arrow.RecordBatch]) needs { std.tasks.Tasks } fails { parquet.Error } {
+    let tree = w.tree()?
+    let jobs: Vec<FieldRef> = []
+    for batch in 0..batches.len() {
+        check_width(tree, batches[batch])?
+        // A batch without rows gets no row group.
+        if batches[batch].num_rows() == 0 { continue }
+        for field in 0..tree.roots.len() { jobs.push(FieldRef { batch, field }) }
+    }
+    let groups: Vec<Vec<parquet.Column>> = []
+    {
+        let leaves = w.leaves()
+        let done = std.tasks.par_map_dynamic(jobs, 1) { j => try field_columns(leaves, tree, j.field, batches[j.batch]) }
+        let at: u64 = 0
+        for columns in move done {
+            if jobs[at].field == 0 { groups.push([]) }
+            let some = columns?
+            for c in move some { groups[groups.len() - 1].push(move c) }
+            at += 1
+        }
+    }
+    w.write_row_groups(groups)?
+}
+
+priv fn field_columns(leaves: [parquet.LeafColumn], tree: parquet.SchemaTree, k: u64, batch: arrow.RecordBatch) -> Vec<parquet.Column> fails { parquet.Error } {
+    let rows: u64 = batch.num_rows()
+    parquet.shred_field(leaves, tree, k, from_array(tree, tree.roots[k], batch.column(k), Picks { count: rows })?, rows)?
+}
+
+priv fn check_width(tree: parquet.SchemaTree, batch: arrow.RecordBatch) fails { parquet.Error } {
+    if batch.num_columns() != tree.roots.len() {
+        fail .InvalidArgument { msg: "expected ${tree.roots.len()} columns but got ${batch.num_columns()}" }
+    }
 }
 
 /// Columns of a record batch as arrays for `FileWriter.write_table`. `tree` belongs to the file's schema.
 pub fn from_batch(tree: parquet.SchemaTree, batch: arrow.RecordBatch) -> Vec<parquet.Array> fails { parquet.Error } {
-    if batch.num_columns() != tree.roots.len() {
-        fail .InvalidArgument { msg: "expected ${tree.roots.len()} columns but got ${batch.num_columns()}" }
-    }
-    let rows: Vec<u64> = [i for i in 0..batch.num_rows()]
+    check_width(tree, batch)?
+    let rows = Picks { count: batch.num_rows() }
     let out: Vec<parquet.Array> = []
     for k in 0..batch.num_columns() { out.push(from_array(tree, tree.roots[k], batch.column(k), rows)?) }
     out
@@ -21,42 +69,78 @@ priv fn mismatch(tree: parquet.SchemaTree, node: u64) -> parquet.Error {
     .InvalidArgument { msg: "${tree.nodes[node].name} has an Arrow type that doesn't match the file's schema" }
 }
 
-/// Entries of `a` at the positions `from`, where `ABSENT` stands for an entry of a null struct.
-priv fn from_array(tree: parquet.SchemaTree, node: u64, a: arrow.Array, from: Vec<u64>) -> parquet.Array fails { parquet.Error } {
+/// Which entries of an Arrow array to take.
+priv struct Picks {
+    priv count: u64,
+    /// Position of the first one, when they follow each other.
+    priv first: u64 = 0,
+    /// Otherwise their positions, where `ABSENT` stands for an entry of a null struct.
+    priv at: Option<Vec<u64>> = .None,
+}
+
+priv fn Picks.get(p: Picks, k: u64) -> u64 {
+    match p.at {
+        .Some(at) => at[k],
+        .None => p.first + k,
+    }
+}
+
+priv fn flags_of(nulls: arrow.NullView, from: Picks) -> Vec<bool> {
+    if !nulls.has_bitmap() { return [] }
+    unpack_flags(nulls.raw_bytes(), nulls.bit_offset() + from.first, from.count)
+}
+
+/// Whether each picked entry is present, or an empty list when all are.
+priv fn validity_of(a: arrow.Array, from: Picks) -> Vec<bool> {
+    let all: bool = a.null_count() == 0
+    if from.at is .None {
+        if all { return [] }
+        match a {
+            .Boolean(x) => return flags_of(x.nulls_view(), from),
+            .Primitive(x) => return flags_of(x.nulls_view(), from),
+            .Binary(x) => return flags_of(x.nulls_view(), from),
+            .FixedSizeBinary(x) => return flags_of(x.nulls_view(), from),
+            .List(x) => return flags_of(x.nulls_view(), from),
+            .FixedSizeList(x) => return flags_of(x.nulls_view(), from),
+            .Struct(x) => return flags_of(x.nulls_view(), from),
+            .Null(_) | .Dictionary(_) => {},
+        }
+    }
+    let out: Vec<bool> = []
+    out.reserve(from.count)
+    for k in 0..from.count {
+        let i: u64 = from.get(k)
+        out.push(i != ABSENT && (all || a.is_valid(i)))
+    }
+    out
+}
+
+/// The picked entries of `a`.
+priv fn from_array(tree: parquet.SchemaTree, node: u64, a: arrow.Array, from: Picks) -> parquet.Array fails { parquet.Error } {
     let n = tree.nodes[node]
     if a is .Dictionary(d) {
-        let picked: Vec<u64> = [if i != ABSENT && d.is_valid(i) { d.key_index(i) } else { ABSENT } for i in from]
-        return from_array(tree, node, d.values(), picked)?
+        let picked: Vec<u64> = []
+        picked.reserve(from.count)
+        for k in 0..from.count {
+            let i: u64 = from.get(k)
+            picked.push(if i != ABSENT && d.is_valid(i) { d.key_index(i) } else { ABSENT })
+        }
+        return from_array(tree, node, d.values(), Picks { count: from.count, at: .Some(move picked) })?
     }
-    let out = parquet.Array { node, len: from.len() }
-    out.validity.reserve(from.len())
-    let all: bool = a.null_count() == 0
-    for i in from { out.validity.push(i != ABSENT && (all || a.is_valid(i))) }
+    let out = parquet.Array { node, len: from.count, validity: validity_of(a, from) }
     match n.kind {
         .Leaf(_) => out.values = .Some(leaf_values(tree, node, a, from, out.validity)?),
         .Struct => {
             let .Struct(s) = a else { fail mismatch(tree, node) }
             if s.num_fields() != n.children.len() { fail mismatch(tree, node) }
-            let inner: Vec<u64> = [if out.validity[k] { from[k] } else { ABSENT } for k in 0..from.len()]
+            let inner = Picks { count: from.count, first: from.first }
+            if from.at.is_some() || !out.validity.is_empty() {
+                inner.at = .Some([if out.is_valid(k) { from.get(k) } else { ABSENT } for k in 0..from.count])
+            }
             for k in 0..n.children.len() { out.children.push(from_array(tree, n.children[k], s.column(k), inner)?) }
         },
         .List | .Map => {
-            let items: Vec<u64> = []
-            out.offsets.push(0)
-            for k in 0..from.len() {
-                if out.validity[k] {
-                    let (start, end) = match a {
-                        .List(l) => l.value_range(from[k]),
-                        .FixedSizeList(l) => {
-                            let first: u64 = (l.offset() + from[k]) * l.list_size()
-                            (first, first + l.list_size())
-                        },
-                        _ => fail mismatch(tree, node),
-                    }
-                    for j in start..end { items.push(j) }
-                }
-                out.offsets.push(items.len())
-            }
+            let items = pick_items(tree, node, a, from, mut out)?
             match a {
                 .List(l) => {
                     if n.kind is .Map {
@@ -78,35 +162,82 @@ priv fn from_array(tree: parquet.SchemaTree, node: u64, a: arrow.Array, from: Ve
     out
 }
 
-/// The present values of a leaf.
+/// Items of the picked lists, whose offsets go into `out`.
+priv fn pick_items(tree: parquet.SchemaTree, node: u64, a: arrow.Array, from: Picks, mut out: parquet.Array) -> Picks fails { parquet.Error } {
+    if from.at is .None && out.validity.is_empty() && from.count > 0 {
+        if a is .List(l) {
+            // Lists without gaps keep their items together.
+            let (first, _) = l.value_range(from.first)
+            out.offsets = offsets_from(l.offsets_bytes(), l.offset() + from.first, from.count, l.is_large())
+            return Picks { count: out.offsets[from.count], first }
+        }
+    }
+    let items: Vec<u64> = []
+    out.offsets.reserve(from.count + 1)
+    out.offsets.push(0)
+    for k in 0..from.count {
+        if out.is_valid(k) {
+            let i: u64 = from.get(k)
+            let (start, end) = match a {
+                .List(l) => l.value_range(i),
+                .FixedSizeList(l) => {
+                    let first: u64 = (l.offset() + i) * l.list_size()
+                    (first, first + l.list_size())
+                },
+                _ => fail mismatch(tree, node),
+            }
+            for j in start..end { items.push(j) }
+        }
+        out.offsets.push(items.len())
+    }
+    Picks { count: items.len(), at: .Some(move items) }
+}
+
+/// The present values of a leaf. `valid` is empty when all are.
 priv fn leaf_values(
     tree: parquet.SchemaTree,
     node: u64,
     a: arrow.Array,
-    from: Vec<u64>,
-    valid: Vec<bool>,
+    from: Picks,
+    valid: [bool],
 ) -> parquet.Values fails { parquet.Error } {
     let .Some((pt, length)) = tree.leaf_shape(node) else { fail mismatch(tree, node) }
     let v = parquet.Values.new(pt, length)
+    let together: bool = from.at is .None
+    let all: bool = valid.is_empty()
     match a {
         .Null(_) => {},
         .Boolean(b) => {
             if pt != .Boolean { fail mismatch(tree, node) }
-            for k in 0..from.len() { if valid[k] { v.bools.push(b.value(from[k])) } }
+            if together && all {
+                v.bools = unpack_flags(b.values_bytes(), b.offset() + from.first, from.count)
+                return v
+            }
+            for k in 0..from.count { if all || valid[k] { v.bools.push(b.value(from.get(k))) } }
         },
         .Binary(b) => {
             if pt != .ByteArray { fail mismatch(tree, node) }
-            for k in 0..from.len() {
-                if !valid[k] { continue }
-                v.bytes.push_bytes(b.bytes_at(from[k]))
+            if together && from.count > 0 {
+                let large: bool = b.is_large()
+                let ends = offsets_from(b.offsets_bytes(), b.offset() + from.first, from.count, large)
+                if all || !has_hidden_bytes(ends, valid) {
+                    let start: u64 = offset_at(b.offsets_bytes(), b.offset() + from.first, large)
+                    v.bytes.push_bytes(b.data_bytes()[start..start + ends[from.count]])
+                    v.offsets = if all { move ends } else { keep_present_ends(ends, valid) }
+                    return v
+                }
+            }
+            for k in 0..from.count {
+                if !all && !valid[k] { continue }
+                v.bytes.push_bytes(b.bytes_at(from.get(k)))
                 v.offsets.push(v.bytes.len())
             }
         },
         .FixedSizeBinary(b) => {
             if pt != .FixedLenByteArray || b.byte_width() != v.width { fail mismatch(tree, node) }
-            for k in 0..from.len() {
-                if !valid[k] { continue }
-                v.bytes.push_bytes(b.bytes_at(from[k]))
+            for k in 0..from.count {
+                if !all && !valid[k] { continue }
+                v.bytes.push_bytes(b.bytes_at(from.get(k)))
                 v.fixed_count += 1
             }
         },
@@ -114,13 +245,34 @@ priv fn leaf_values(
             let raw = p.raw_values()
             let width: u64 = p.byte_width()
             if !same_kind(p.data_type(), pt, v.width) { fail mismatch(tree, node) }
-            for k in 0..from.len() {
-                if valid[k] { push_primitive_value(p.data_type(), raw[from[k] * width..(from[k] + 1) * width], mut v)? }
+            if together && is_stored_alike(p.data_type()) {
+                let some: [u8] = raw[from.first * width..(from.first + from.count) * width]
+                if all {
+                    v.append_plain(some, from.count)?
+                } else {
+                    let kept = keep_present(some, valid, width)
+                    v.append_plain(kept, kept.len() / width)?
+                }
+                return v
+            }
+            for k in 0..from.count {
+                let i: u64 = from.get(k)
+                if all || valid[k] { push_primitive_value(p.data_type(), raw[i * width..(i + 1) * width], mut v)? }
             }
         },
         .List(_) | .FixedSizeList(_) | .Struct(_) | .Dictionary(_) => fail mismatch(tree, node),
     }
     v
+}
+
+/// Whether Parquet stores this type as the same 4 or 8 bytes that Arrow does.
+priv fn is_stored_alike(dt: arrow.DataType) -> bool {
+    match dt {
+        .Time32 { unit } => unit is .Millisecond,
+        .Timestamp { unit, .. } => !(unit is .Second),
+        .Int32 | .UInt32 | .Date32 | .Float32 | .Int64 | .UInt64 | .Float64 | .Duration { .. } | .Time64 { .. } => true,
+        _ => false,
+    }
 }
 
 /// Whether `leaf_element` stores this Arrow type with this physical type.

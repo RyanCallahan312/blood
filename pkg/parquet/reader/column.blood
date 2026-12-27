@@ -59,6 +59,9 @@ pub struct ColumnReader {
     priv has_room: bool = false,
     /// Decrypted page body.
     priv plain: Vec<u8> = [],
+    /// Data pages decompressed ahead of time, in file order, or empty.
+    priv unpacked: Vec<UnpackedPage> = [],
+    priv next_unpacked: u64 = 0,
     /// Set when the column is read as codes.
     priv coder: Option<Coder> = .None,
 }
@@ -132,13 +135,20 @@ priv fn ColumnReader.make_room(mut r: ColumnReader, mut out: Column) {
         .Double => grow_for(mut out.values.f64s, slots),
         .ByteArray => {
             grow_for(mut out.values.offsets, slots)
-            grow_for(mut out.values.bytes, std.num.min(r.text_bytes, MAX_EARLY_ROOM) + WIDE)
+            grow_for(mut out.values.bytes, std.num.min(r.text_bytes, MAX_EARLY_ROOM) + TEXT_SLACK)
         },
         .Int96 | .FixedLenByteArray => {
             let size: u64 = std.u64.saturating_mul(slots, out.values.width)
             grow_for(mut out.values.bytes, std.num.min(size, MAX_EARLY_ROOM) + WIDE)
         },
     }
+}
+
+/// Make room for the text in the rest of the chunk, going by the first page's `slots`.
+priv fn ColumnReader.guess_text_room(mut r: ColumnReader, slots: u64, mut out: Vec<u8>) {
+    let each: u64 = out.len() / slots + 1
+    r.text_bytes = std.u64.saturating_mul(each, slots + r.slots_left)
+    if r.slots_left <= std.u64.saturating_mul(r.end - r.pos, 4096) { grow_for(mut out, std.num.min(std.u64.saturating_mul(each, r.slots_left), MAX_EARLY_ROOM) + TEXT_SLACK) }
 }
 
 /// Whether the file comes from parquet-mr before 1.2.9, which left the dictionary page header out of
@@ -327,6 +337,117 @@ priv fn ColumnReader.load_dictionary(mut r: ColumnReader, hdr: PageHeader, store
     r.has_dictionary = true
 }
 
+/// A data page decompressed ahead of time.
+priv struct UnpackedPage {
+    priv bytes: Vec<u8>,
+    /// Whether `bytes` holds anything. A V2 page may be stored as it is.
+    priv is_ready: bool,
+}
+
+/// Body of a compressed data page.
+@derive(Copy)
+priv struct PackedBody {
+    priv start: u64,
+    priv end: u64,
+    /// Where the compressed part starts. V2 pages keep their levels outside it.
+    priv from: u64,
+    /// Size of that part once decompressed.
+    priv size: u64,
+    priv is_compressed: bool,
+    priv crc: Option<i32>,
+}
+
+/// If the next data page was decompressed ahead of time, move it to `r.page`.
+priv fn ColumnReader.take_unpacked(mut r: ColumnReader) -> bool {
+    if r.next_unpacked >= r.unpacked.len() { return false }
+    let k: u64 = r.next_unpacked
+    r.next_unpacked += 1
+    if !r.unpacked[k].is_ready { return false }
+    r.page = std.mem.take(mut r.unpacked[k].bytes)
+    true
+}
+
+/// Bytes of pages, once decompressed, that one task takes.
+priv const UNPACK_TILE: u64 = 1048576
+
+/// Decompress a chunk's pages on every thread that has nothing else to do. Damaged pages are left alone, so
+/// that reading them reports the error. `window` holds the file bytes from offset `window_start` to the end of
+/// the chunk, at least.
+priv fn ColumnReader.unpack_ahead(mut r: ColumnReader, window: [u8], window_start: u64) needs { std.tasks.Tasks } {
+    if r.codec == .Uncompressed || r.cipher.is_some() || r.options.rows.is_some() || !r.pages.is_empty() { return }
+    let .Ok(bodies) = try packed_bodies(window, r.pos - window_start, r.end - window_start, r.slots_left, r.options.limits) else { return }
+    let tiles: Vec<RowRange> = []
+    let from: u64 = 0
+    let bytes: u64 = 0
+    for i in 0..bodies.len() {
+        bytes += bodies[i].size
+        if bytes >= UNPACK_TILE || i + 1 == bodies.len() {
+            tiles.push(RowRange { start: from, end: i + 1 })
+            from = i + 1
+            bytes = 0
+        }
+    }
+    if tiles.len() < 2 { return }
+    let codec = r.codec
+    let limit: u64 = r.options.limits.max_page_bytes
+    let verify: bool = r.options.verify_crc
+    let done = std.tasks.par_map_dynamic(tiles, 1) { t => try unpack_pages(window, bodies.view_of()[t.start..t.end], codec, limit, verify) }
+    let pages: Vec<UnpackedPage> = []
+    for tile in move done {
+        match move tile {
+            .Ok(some) => for p in move some { pages.push(move p) },
+            .Err(_) => return,
+        }
+    }
+    r.unpacked = move pages
+}
+
+priv fn unpack_pages(window: [u8], bodies: [PackedBody], codec: CompressionCodec, limit: u64, verify: bool) -> Vec<UnpackedPage> fails { Error } {
+    let zstd = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<UnpackedPage> = []
+    for b in bodies {
+        if verify && b.crc is .Some(crc) && std.hash.crc32(window[b.start..b.end]) != crc.to_u32() { fail .CrcMismatch }
+        let bytes: Vec<u8> = []
+        if b.is_compressed { decompress_page(codec, window[b.from..b.end], b.size, limit, mut zstd, mut bytes)? }
+        out.push(UnpackedPage { bytes: move bytes, is_ready: b.is_compressed })
+    }
+    out
+}
+
+/// Find the data pages of a chunk that holds `slots` slots at `bytes[start..end]`.
+priv fn packed_bodies(bytes: [u8], start: u64, end: u64, slots: u64, limits: Limits) -> Vec<PackedBody> fails { Error } {
+    let out: Vec<PackedBody> = []
+    if end > bytes.len() { fail .Truncated }
+    let window: [u8] = bytes[0..end]
+    let no_stats: Option<Statistics> = .None
+    let pos: u64 = start
+    let left: u64 = slots
+    let total: u64 = 0
+    while left > 0 {
+        let (hdr, at) = read_page_header(window, pos, limits, false, mut no_stats)?
+        let stored: u64 = hdr.compressed_page_size.to_u64()
+        if stored > end - at { fail .Truncated }
+        pos = at + stored
+        if hdr.page_type != .DataPage && hdr.page_type != .DataPageV2 { continue }
+        let (n, _) = data_page_shape(hdr, 0)?
+        if n > left { fail .InvalidPage }
+        left -= n
+        let size: u64 = hdr.uncompressed_page_size.to_u64()
+        // All of the pages are in memory together here.
+        total += size
+        if total > limits.max_column_bytes { fail .SizeLimit }
+        let levels: u64 = 0
+        let is_compressed: bool = true
+        if hdr.page_type == .DataPageV2 && hdr.data_v2 is .Some(h) {
+            levels = h.rep_levels_byte_length.to_u64() + h.def_levels_byte_length.to_u64()
+            if levels > stored || levels > size { fail .InvalidPage }
+            is_compressed = h.is_compressed
+        }
+        out.push(PackedBody { start: at, end: pos, from: at + levels, size: size - levels, is_compressed, crc: hdr.crc })
+    }
+    out
+}
+
 /// Slots in a data page, and its rows when the header alone tells.
 priv fn data_page_shape(hdr: PageHeader, max_rep: u64) -> (u64, Option<u64>) fails { Error } {
     if hdr.page_type == .DataPageV2 {
@@ -339,6 +460,7 @@ priv fn data_page_shape(hdr: PageHeader, max_rep: u64) -> (u64, Option<u64>) fai
 }
 
 priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8], ordinal: u64, mut out: Column) fails { Error } {
+    let ready: bool = r.take_unpacked()
     let (slots, known_rows) = data_page_shape(hdr, r.leaf.max_rep)?
     if slots > r.slots_left { fail .InvalidPage }
     let whole: bool = r.options.rows is .None
@@ -355,22 +477,23 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8
             return
         }
     }
-    r.check_crc(hdr, stored)?
+    if !ready { r.check_crc(hdr, stored)? }
     if slots == 0 { return }
     r.plain.clear()
     if r.cipher is .Some(c) { open_page(c, hdr, MODULE_DATA_PAGE, ordinal, stored, mut r.plain)? }
     let body: [u8] = if r.cipher.is_some() { r.plain.view_of() } else { stored }
     if whole {
         let rows: u64 = decode_data_page(
-            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
+            hdr, body, ready, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
             r.dictionary, r.has_dictionary, mut r.coder, mut r.scratch, mut r.page, mut out,
         )?
         out.num_rows += rows
         r.rows_done += rows
+        if r.text_bytes == 0 && r.leaf.phys_type == .ByteArray && r.slots_left > 0 { r.guess_text_room(slots, mut out.values.bytes) }
     } else {
         r.pending.clear()
         let rows: u64 = decode_data_page(
-            hdr, body, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
+            hdr, body, ready, slots, r.codec, r.options.limits, r.rows_done == 0 || !r.pages.is_empty(),
             r.dictionary, r.has_dictionary, mut r.coder, mut r.scratch, mut r.page, mut r.pending,
         )?
         // A V1 page can start in the middle of a row.
@@ -383,10 +506,12 @@ priv fn ColumnReader.data_page(mut r: ColumnReader, hdr: PageHeader, stored: [u8
     if r.rows_done > r.num_rows { fail .InvalidPage }
 }
 
-/// Decode a data page's levels and values onto the end of `out`, returning the rows that start in it.
+/// Decode a data page's levels and values onto the end of `out`, returning the rows that start in it. With
+/// `ready`, `page` already holds what it decompresses to.
 priv fn decode_data_page(
     hdr: PageHeader,
     body: [u8],
+    ready: bool,
     slots: u64,
     codec: CompressionCodec,
     limits: Limits,
@@ -403,7 +528,9 @@ priv fn decode_data_page(
     let present: u64 = slots
     if hdr.data_v1 is .Some(h) && hdr.page_type == .DataPage {
         let packed: bool = codec != .Uncompressed
-        if packed {
+        if ready {
+            if page.len() != size { fail .InvalidPage }
+        } else if packed {
             decompress_page(codec, body, size, limits.max_page_bytes, mut scratch.zstd, mut page)?
         } else if body.len() != size {
             fail .InvalidPage
@@ -440,7 +567,8 @@ priv fn decode_data_page(
     let values: [u8] = body[rep_len + def_len..body.len()]
     let values_size: u64 = size - rep_len - def_len
     if h.is_compressed && codec != .Uncompressed {
-        decompress_page(codec, values, values_size, limits.max_page_bytes, mut scratch.zstd, mut page)?
+        if !ready { decompress_page(codec, values, values_size, limits.max_page_bytes, mut scratch.zstd, mut page)? }
+        if page.len() != values_size { fail .InvalidPage }
         decode_present(h.encoding, page, present, limits, dictionary, has_dictionary, mut coder, mut scratch, mut out.values)?
     } else {
         if values.len() != values_size { fail .InvalidPage }
@@ -631,14 +759,55 @@ pub fn read_column(
     require_local_chunk(meta, row_group, column)?
     let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
     let out = Column.for_leaf(meta.leaves[column])
-    read_pages(mut r, file, mut out)?
+    read_pages(mut r, file, 0, mut out)?
     out
 }
 
-/// Read every page of a chunk whose file is in memory.
-priv fn read_pages(mut r: ColumnReader, file: [u8], mut out: Column) fails { Error } {
+/// Do what `read_column` does, decompressing pages on every thread that has nothing else to do.
+priv fn read_column_parallel(
+    file: [u8],
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+) -> Column needs { std.tasks.Tasks } fails { Error } {
+    require_local_chunk(meta, row_group, column)?
+    let r = ColumnReader.new(meta, row_group, column, file.len(), move options)?
+    let out = Column.for_leaf(meta.leaves[column])
+    r.unpack_ahead(file, 0)
+    read_pages(mut r, file, 0, mut out)?
+    out
+}
+
+/// Offset and length of a column chunk in a file of `file_len` bytes, for fetching it whole.
+pub fn chunk_span(file_len: u64, meta: FileMetaData, row_group: u64, column: u64) -> (u64, u64) fails { Error } {
+    let r = ColumnReader.new(meta, row_group, column, file_len, ReadOptions {})?
+    (r.pos, r.end - r.pos)
+}
+
+/// Read a leaf column whose chunk is in memory, decompressing its pages on every thread that has nothing else to
+/// do. `bytes` are what the file holds at `chunk_span`.
+pub fn read_chunk_parallel(
+    bytes: [u8],
+    file_len: u64,
+    meta: FileMetaData,
+    row_group: u64,
+    column: u64,
+    move options: ReadOptions,
+) -> Column needs { std.tasks.Tasks } fails { Error } {
+    let r = ColumnReader.new(meta, row_group, column, file_len, move options)?
+    let start: u64 = r.pos
+    if bytes.len() != r.end - start { fail .Truncated }
+    let out = Column.for_leaf(meta.leaves[column])
+    r.unpack_ahead(bytes, start)
+    read_pages(mut r, bytes, start, mut out)?
+    out
+}
+
+/// Read every page of a chunk that `window` holds whole.
+priv fn read_pages(mut r: ColumnReader, window: [u8], window_start: u64, mut out: Column) fails { Error } {
     loop {
-        match r.read_page(file, 0, mut out)? {
+        match r.read_page(window, window_start, mut out)? {
             .Page => {},
             .NeedBytes { .. } => fail .Truncated,
             .Done => return,

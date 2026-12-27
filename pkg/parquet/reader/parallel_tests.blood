@@ -1,0 +1,158 @@
+/// The parallel functions have to give what the serial ones do.
+namespace parquet
+
+/// `n` rows of an optional number and a required text, different for each `seed`.
+priv fn mixed_columns(n: u64, seed: u64) -> Vec<Column> {
+    let number = Column { values: Values.new(.Int64, 0), num_rows: n, max_def: 1 }
+    let text = Column { values: Values.new(.ByteArray, 0), num_rows: n }
+    for i in 0..n {
+        let x: u64 = (i + seed) * 2654435761 % 1000003
+        if x % 7 == 0 {
+            number.def_levels.push(0)
+        } else {
+            number.def_levels.push(1)
+            number.values.i64s.push(x.to_i64() * 1000003)
+        }
+        text.values.bytes.push_bytes("text ${x} of ${seed}")
+        text.values.offsets.push(text.values.bytes.len())
+    }
+    [move number, move text]
+}
+
+priv fn mixed_schema() -> Vec<SchemaElement> {
+    [
+        SchemaElement.group("schema", .Required, 2),
+        SchemaElement.column("number", .Optional, .Int64),
+        SchemaElement.column("text", .Required, .ByteArray),
+    ]
+}
+
+priv fn joined_text(columns: [Column]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in columns { c.push_text(mut out) }
+    out
+}
+
+/// Write `groups` one after the other and all at once, and return the file if both give the same bytes.
+priv fn write_both(groups: [Vec<Column>], options: WriteOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let serial = FileWriter.new(mixed_schema(), options.clone())?
+    for g in groups { serial.write_row_group(g)? }
+    let parallel = FileWriter.new(mixed_schema(), options.clone())?
+    parallel.write_row_groups(groups)?
+    let (want, _) = FileWriter.finish(move serial)?
+    let (got, _) = FileWriter.finish(move parallel)?
+    assert got == want
+    got
+}
+
+priv fn every_chunk(meta: FileMetaData) -> Vec<ChunkRef> {
+    let out: Vec<ChunkRef> = []
+    // Last first, so the order of the results is tested as well.
+    for k in 0..meta.row_groups.len() * meta.leaves.len() {
+        let i: u64 = meta.row_groups.len() * meta.leaves.len() - 1 - k
+        out.push(ChunkRef { row_group: i / meta.leaves.len(), column: i % meta.leaves.len() })
+    }
+    out
+}
+
+priv fn read_both(file: [u8], meta: FileMetaData, options: ReadOptions) needs { std.tasks.Tasks } fails { Error } {
+    let chunks = every_chunk(meta)
+    let want: Vec<Column> = []
+    for c in chunks { want.push(read_column(file, meta, c.row_group, c.column, options.clone())?) }
+    let got = read_columns(file, meta, chunks, options)?
+    assert got.len() == want.len()
+    assert joined_text(got).view_of().eq(joined_text(want).view_of())
+}
+
+test "row groups written and read at once match those written and read in turn" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The last group is large enough to split a chunk between threads.
+        let groups: Vec<Vec<Column>> = [mixed_columns(500, 1), mixed_columns(1, 2), mixed_columns(90000, 3)]
+        for codec in [CompressionCodec.Uncompressed, .Snappy, .Zstd, .Gzip, .Lz4Raw] {
+            for version in [PageVersion.V1, .V2] {
+                for dictionary in [true, false] {
+                    let options = WriteOptions { page_version: version, max_page_rows: 5000, column: ColumnOptions { codec, dictionary, bloom_filter_fpp: .Some(0.01) } }
+                    let file = write_both(groups, options)?
+                    let meta = read_metadata(file, Limits.default())?
+                    assert meta.row_groups.len() == 3
+                    read_both(file, meta, ReadOptions {})?
+                    read_both(file, meta, ReadOptions { rows: .Some([RowRange { start: 0, end: 1 }]) })?
+                }
+            }
+        }
+    }
+}
+
+test "no row groups, no chunks and rows still waiting are fine" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = FileWriter.new(mixed_schema(), WriteOptions {})?
+        w.write_row_groups([])?
+        w.write_batch(mixed_columns(10, 1))?
+        let groups: Vec<Vec<Column>> = [mixed_columns(20, 2)]
+        w.write_row_groups(groups)?
+        let (file, meta) = FileWriter.finish(move w)?
+        // The waiting rows come first, as with `write_row_group`.
+        assert [g.num_rows for g in meta.row_groups] == [10i64, 20]
+        assert read_columns(file, meta, [], ReadOptions {})?.is_empty()
+        read_both(file, meta, ReadOptions {})?
+    }
+}
+
+test "a group that can't be written leaves the others out too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w = FileWriter.new(mixed_schema(), WriteOptions {})?
+        w.write_row_group(mixed_columns(10, 1))?
+        let bad = mixed_columns(30, 3)
+        bad[0].def_levels[4] = 9
+        let groups: Vec<Vec<Column>> = [mixed_columns(20, 2), move bad]
+        let done = try w.write_row_groups(groups)
+        assert done.is_err()
+        w.write_row_group(mixed_columns(40, 4))?
+        let (file, _) = FileWriter.finish(move w)?
+        let meta = read_metadata(file, Limits.default())?
+        assert [g.num_rows for g in meta.row_groups] == [10i64, 40]
+        read_both(file, meta, ReadOptions {})?
+    }
+}
+
+test "damage gives the same error on many threads as on one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let groups: Vec<Vec<Column>> = [mixed_columns(90000, 3)]
+        let options = WriteOptions { max_page_rows: 5000, column: ColumnOptions { codec: .Snappy, dictionary: false } }
+        let file = write_both(groups, options)?
+        let meta = read_metadata(file, Limits.default())?
+        let failures: u64 = 0
+        for k in 1..40u64 {
+            let damaged = file.clone()
+            let at: u64 = damaged.len() * k / 45
+            damaged[at] = damaged[at] ^ 0x5a
+            for c in 0..2u64 {
+                let want = try read_column(damaged, meta, 0, c, ReadOptions {})
+                let got = try read_columns(damaged, meta, [ChunkRef { row_group: 0, column: c }], ReadOptions {})
+                match want {
+                    .Err(a) => {
+                        failures += 1
+                        assert got is .Err(b) && a == b
+                    },
+                    .Ok(_) => assert got.is_ok(),
+                }
+            }
+        }
+        assert failures > 20
+        assert (try read_columns(file, meta, [ChunkRef { row_group: 1, column: 0 }], ReadOptions {})).is_err()
+        assert (try read_columns(file, meta, [ChunkRef { row_group: 0, column: 2 }], ReadOptions {})).is_err()
+    }
+}
+
+test "encrypted files are written and read in parallel too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let secret = sample_encryption(16)?
+        let w = FileWriter.new(sample_schema(), WriteOptions { encryption: .Some(secret.clone()) })?
+        let groups: Vec<Vec<Column>> = [sample_columns(), sample_columns()]
+        w.write_row_groups(groups)?
+        let (file, _) = FileWriter.finish(move w)?
+        let meta = read_encrypted_metadata(file, sample_keys(secret), Limits.default())?
+        assert meta.row_groups.len() == 2
+        read_both(file, meta, ReadOptions {})?
+    }
+}

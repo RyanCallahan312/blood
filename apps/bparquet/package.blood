@@ -3,5 +3,5 @@ Package {
     name: "bparquet"
     src: "."
     entry: "bparquet.main"
-    deps: [Dep { name: "parquet" }, Dep { name: "parquet.arrow" }, Dep { name: "arrow" }]
+    deps: [Dep { name: "parquet", caps: [.Scheduler] }, Dep { name: "parquet.arrow", caps: [.Scheduler] }, Dep { name: "arrow" }]
 }

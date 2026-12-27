@@ -1,7 +1,7 @@
 /// `parquet.io`: Parquet files on disk, read by position and written one row group at a time.
 Package {
     name: "parquet.io"
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Env]
-    deps: [Dep { name: "parquet" }]
+    deps: [Dep { name: "parquet", caps: [.Scheduler] }]
 }

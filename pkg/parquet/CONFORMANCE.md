@@ -329,6 +329,14 @@ Compared with PyArrow 27.0.0 and DuckDB 2.0.1 on 2026-12-24. The scripts aren't 
 | parquet-testing files converted to Arrow | 75 with the same values as PyArrow |
 | 4,440 damaged copies of test files | no crash, no timeout, none over 600 MB of memory |
 
+Checked again on 2026-12-26, after the multi-core functions and faster loops were added:
+
+| Check | Result |
+|---|---|
+| 390 dumps and rewrites of test files, before and after | the same bytes |
+| A 4-million-row table and a million-row list table, rewritten in six codecs and both page versions | PyArrow read all 24 with the same values, and DuckDB the 8 it was given |
+| 709,600 damaged copies of 234 files, read on one thread and on many | no crash, and always the same outcome |
+
 What differed:
 
 - PyArrow returns no rows for `empty_data_pages_v1` and `empty_data_pages_v2`, which hold three. This is behind

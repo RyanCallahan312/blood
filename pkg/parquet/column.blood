@@ -48,6 +48,16 @@ pub fn Values.is_empty(v: Values) -> bool {
     v.len() == 0
 }
 
+/// Append values `from..to` as PLAIN bytes: little-endian numbers, or a 4-byte length before each byte array.
+pub fn Values.push_plain(v: Values, from: u64, to: u64, mut out: Vec<u8>) {
+    encode_plain(v, from, to, mut out)
+}
+
+/// Append `count` values given as PLAIN bytes.
+pub fn Values.append_plain(mut v: Values, src: [u8], count: u64) fails { Error } {
+    decode_plain(src, count, std.u64.MAX, mut v)?
+}
+
 /// Remove every value and keep the buffers for reuse.
 pub fn Values.clear(mut v: Values) {
     v.bools.clear()

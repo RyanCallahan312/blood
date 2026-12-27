@@ -1,0 +1,108 @@
+/// Reading several column chunks at the same time.
+namespace parquet
+
+/// A column chunk of a file.
+@derive(Copy, Eq, Show)
+pub struct ChunkRef {
+    pub row_group: u64,
+    /// Leaf column.
+    pub column: u64,
+}
+
+/// Work on one chunk.
+@derive(Copy)
+priv struct Job {
+    priv chunk: ChunkRef,
+    /// Bytes it goes through, roughly.
+    priv size: u64,
+    /// Position of its result.
+    priv place: u64,
+}
+
+/// Put the largest jobs first, so that none of them runs on alone at the end.
+priv fn largest_first(mut jobs: Vec<Job>) {
+    jobs.sort_by({ a, b => b.size.cmp(a.size) })
+}
+
+/// Results in order of `place`. If several jobs failed, the first of them decides the error.
+priv fn in_order<T>(move done: Vec<(u64, std.Result<T, Error>)>) -> Vec<T> fails { Error } {
+    done.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<T> = Vec.with_capacity(done.len())
+    for d in move done {
+        let (_, result) = move d
+        match move result {
+            .Ok(x) => out.push(move x),
+            .Err(e) => fail e,
+        }
+    }
+    out
+}
+
+/// Read any chunks of a file held in memory, using every thread `Tasks` offers. The columns come back in the
+/// order of `chunks`, and `options` applies to each of them.
+pub fn read_columns(
+    file: [u8],
+    meta: FileMetaData,
+    chunks: [ChunkRef],
+    options: ReadOptions,
+) -> Vec<Column> needs { std.tasks.Tasks } fails { Error } {
+    let jobs: Vec<Job> = []
+    for c in chunks {
+        let size: u64 = 0
+        if c.row_group < meta.row_groups.len() && c.column < meta.row_groups[c.row_group].columns.len()
+            && meta.row_groups[c.row_group].columns[c.column].meta_data is .Some(m) && m.total_uncompressed_size > 0 {
+            size = m.total_uncompressed_size.to_u64()
+        }
+        jobs.push(Job { chunk: c, size, place: jobs.len() })
+    }
+    largest_first(mut jobs)
+    let done = std.tasks.par_map_dynamic(jobs, 1) { job =>
+        (job.place, try read_column_parallel(file, meta, job.chunk.row_group, job.chunk.column, options.clone()))
+    }
+    in_order(move done)?
+}
+
+/// Do what `read_table` does for several row groups at the same time, using every thread `Tasks` offers. The
+/// tables come back in the order of `row_groups`.
+pub fn read_tables(
+    file: [u8],
+    meta: FileMetaData,
+    row_groups: [u64],
+    fields: [str],
+    options: ReadOptions,
+) -> Vec<Table> needs { std.tasks.Tasks } fails { Error } {
+    let leaves = leaves_of(meta, fields)?
+    assemble_tables(meta, leaves, read_columns(file, meta, chunks_of(row_groups, leaves), options)?)?
+}
+
+/// The chunks that hold `leaves` of each row group, one row group after the other.
+pub fn chunks_of(row_groups: [u64], leaves: [u64]) -> Vec<ChunkRef> {
+    let out: Vec<ChunkRef> = []
+    for row_group in row_groups { for column in leaves { out.push(ChunkRef { row_group, column }) } }
+    out
+}
+
+/// Assemble a table from every `leaves.len()` columns, using every thread `Tasks` offers. `columns` has the
+/// order of `chunks_of`.
+pub fn assemble_tables(meta: FileMetaData, leaves: [u64], move columns: Vec<Column>) -> Vec<Table> needs { std.tasks.Tasks } fails { Error } {
+    let jobs: Vec<TableJob> = []
+    for c in move columns {
+        if jobs.is_empty() || jobs[jobs.len() - 1].columns.len() == leaves.len() { jobs.push(TableJob {}) }
+        jobs[jobs.len() - 1].columns.push(move c)
+    }
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { _, mut part =>
+        part[0].done = .Some(try assemble_leaves(meta, leaves, std.mem.take(mut part[0].columns)))
+    }
+    let out: Vec<Table> = []
+    for job in move jobs {
+        let TableJob { done, .. } = move job
+        if move done is .Some(t) { out.push((move t)?) }
+    }
+    out
+}
+
+/// A table to assemble, and the outcome.
+priv struct TableJob {
+    priv columns: Vec<Column> = [],
+    priv done: Option<std.Result<Table, Error>> = .None,
+}

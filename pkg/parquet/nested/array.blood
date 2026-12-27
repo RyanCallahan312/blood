@@ -150,6 +150,35 @@ priv fn SchemaTree.has_all_leaves(t: SchemaTree, node: u64, present: Vec<bool>) 
     t.nodes[node].children.len() > 0
 }
 
+/// Leaf columns of the named top-level fields, or every leaf column when `fields` is empty.
+pub fn leaves_of(meta: FileMetaData, fields: [str]) -> Vec<u64> fails { Error } {
+    for name in fields {
+        if meta.leaves.find_index({ l => l.path[0] == name }) is .None { fail .ColumnNotFound { name: name.clone() } }
+    }
+    let out: Vec<u64> = []
+    for i in 0..meta.leaves.len() {
+        let wanted: bool = fields.is_empty()
+        for name in fields { wanted = wanted || meta.leaves[i].path[0] == name }
+        if wanted { out.push(i) }
+    }
+    out
+}
+
+/// Assemble the columns that belong to `leaves`, which are in ascending order.
+pub fn assemble_leaves(meta: FileMetaData, leaves: [u64], move columns: Vec<Column>) -> Table fails { Error } {
+    if columns.len() != leaves.len() { fail .InvalidArgument { msg: "expected ${leaves.len()} columns but got ${columns.len()}" } }
+    let all: Vec<Option<Column>> = []
+    let num_rows: u64 = if columns.is_empty() { 0 } else { columns[0].num_rows }
+    let k: u64 = 0
+    for c in move columns {
+        while all.len() < leaves[k] { all.push(.None) }
+        all.push(.Some(move c))
+        k += 1
+    }
+    while all.len() < meta.leaves.len() { all.push(.None) }
+    assemble(meta, move all, num_rows)?
+}
+
 /// Read top-level fields of a row group from a file held in memory. `fields` names them, or is empty
 /// for all.
 pub fn read_table(
@@ -159,25 +188,10 @@ pub fn read_table(
     fields: [str],
     options: ReadOptions,
 ) -> Table fails { Error } {
-    for name in fields {
-        let found: bool = false
-        for leaf in meta.leaves { found = found || leaf.path[0] == name }
-        if !found { fail .ColumnNotFound { name: name.clone() } }
-    }
-    let columns: Vec<Option<Column>> = []
-    let num_rows: u64 = 0
-    for i in 0..meta.leaves.len() {
-        let wanted: bool = fields.len() == 0
-        for name in fields { wanted = wanted || meta.leaves[i].path[0] == name }
-        if !wanted {
-            columns.push(.None)
-            continue
-        }
-        let c = read_column(file, meta, row_group, i, options.clone())?
-        num_rows = c.num_rows
-        columns.push(.Some(move c))
-    }
-    assemble(meta, move columns, num_rows)?
+    let leaves = leaves_of(meta, fields)?
+    let columns: Vec<Column> = []
+    for i in leaves { columns.push(read_column(file, meta, row_group, i, options.clone())?) }
+    assemble_leaves(meta, leaves, move columns)?
 }
 
 /// Append one entry. `ranks` holds, for each leaf node with nulls, the values before each entry.

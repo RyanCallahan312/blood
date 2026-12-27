@@ -19,6 +19,7 @@ priv struct Column {
     /// Fixed-width values, or 32-bit offsets for text and binary.
     priv fixed: std.bytes.Bytes
     priv data: std.bytes.Bytes
+    priv data_capacity: u64
     /// One bit per row, set when valid. Empty until the first NULL.
     priv validity: std.bytes.Bytes
     priv nulls: u64
@@ -86,21 +87,18 @@ pub fn schema_of(defs: [ColumnDef], decimals: Decimals) -> arrow.Schema fails { 
     arrow.Schema.new(move fields)
 }
 
-priv fn Column.new(d: ColumnDef, rows: u64, decimals: Decimals) -> Column fails { Error } {
+priv fn Column.new(d: ColumnDef, decimals: Decimals) -> Column fails { Error } {
     let op: Op = op_of(d, decimals)?
-    let c = Column {
+    Column {
         op, decimals: d.decimals, precision: precision_of(d), fixed: std.bytes.Bytes.new(), data: std.bytes.Bytes.new(),
-        validity: std.bytes.Bytes.new(), nulls: 0,
+        data_capacity: 0, validity: std.bytes.Bytes.new(), nulls: 0,
     }
-    c.reset(rows, 0)
-    c
 }
 
-priv fn Column.reset(mut c: Column, rows: u64, data_capacity: u64) {
+priv fn Column.start(mut c: Column, rows: u64) {
     let variable: bool = c.op is .Text | .Blob
     c.fixed = std.bytes.Bytes.zeroed(width(c.op) * (if variable { rows + 1 } else { rows }))
-    c.data = if variable { std.bytes.Bytes.with_capacity(data_capacity) } else { std.bytes.Bytes.new() }
-    c.validity = std.bytes.Bytes.new()
+    if variable && rows > 1 { c.data = std.bytes.Bytes.with_capacity(c.data_capacity) }
     c.nulls = 0
 }
 
@@ -111,19 +109,18 @@ priv struct Rows {
     /// The rows in a full batch, and how many the current one has.
     priv batch: u64
     priv filled: u64
-    priv done: bool
     priv dates: InvalidDates
 }
 
 priv fn rows_new(defs: [ColumnDef], batch: u64, dates: InvalidDates, decimals: Decimals) -> Rows fails { Error } {
     let columns: Vec<Column> = Vec.with_capacity(defs.len())
-    for i in 0..defs.len() { columns.push(Column.new(defs[i], batch, decimals)?) }
-    Rows { schema: schema_of(defs, decimals)?, columns, batch, filled: 0, done: false, dates }
+    for i in 0..defs.len() { columns.push(Column.new(defs[i], decimals)?) }
+    Rows { schema: schema_of(defs, decimals)?, columns, batch, filled: 0, dates }
 }
 
 /// The result of a statement that returns no rows.
 priv fn rows_none() -> Rows {
-    Rows { schema: arrow.Schema.new([]), columns: [], batch: 1, filled: 0, done: true, dates: .Error }
+    Rows { schema: arrow.Schema.new([]), columns: [], batch: 1, filled: 0, dates: .Error }
 }
 
 @derive(Copy, Eq, Show)
@@ -136,11 +133,16 @@ priv fn rows_pull(mut r: Rows, mut inbox: Inbox, expose: bool) -> Pull fails { E
         let b: [u8] = inbox_view(inbox, at)
         if b.len() == 0 { fail .Protocol("a row is empty") }
         if b[0] == 0 {
+            // Allocate only once there is a row. A point lookup often already has its
+            // end packet in hand, so one row of storage is enough even for a large batch.
+            if r.filled == 0 {
+                let rows: u64 = if inbox_next_is_end(inbox) { 1 } else { r.batch }
+                for i in 0..r.columns.len() { r.columns[i].start(rows) }
+            }
             decode_row(mut r.columns, r.filled, b, r.dates)?
             r.filled += 1
         } else {
             check_end(b, expose)?
-            r.done = true
             return .End
         }
     }
@@ -257,19 +259,25 @@ priv fn decimal_units(text: [u8], precision: u64, scale: u64) -> (u64, u64) fail
     let point: u64 = std.bytes.find_byte(text, from, text.len(), '.')
     let places: u64 = if point < text.len() { text.len() - point - 1 } else { 0 }
     if point == from || (point < text.len() && places == 0) || places > scale { fail .Protocol("a DECIMAL does not match its column") }
-    let digits: u64 = 0
+    // Discard only leading whole zeroes. The scale already accounts for all fractional
+    // digits, including any zero padding. Up to 19 digits fit in one unsigned word.
+    let start: u64 = from
+    while start < point && text[start] == '0' { start += 1 }
+    let digits: u64 = point - start + scale
+    if digits > precision { fail .Value("a DECIMAL has more digits than Arrow's decimal128 keeps; use float64, or cast it to CHAR") }
     let (low, high): (u64, u64) = (0, 0)
-    for i in from..text.len() + scale - places {
-        if i == point && i < text.len() { continue }
-        let c: u8 = if i < text.len() { text[i] } else { '0' }
-        if c < '0' || c > '9' { fail .Protocol("a DECIMAL is not a number") }
-        if digits > 0 || c != '0' { digits += 1 }
-        if digits > precision { fail .Value("a DECIMAL has more digits than Arrow's decimal128 keeps; use float64, or cast it to CHAR") }
-        // 38 digits stay under 2^127, so the high half can't overflow.
+    for i in start..text.len() {
+        if i == point { continue }
+        let digit: u8 = text[i].wrapping_sub('0')
+        if digit > 9 { fail .Protocol("a DECIMAL is not a number") }
         let units: u64 = low.wrapping_mul(10)
-        let sum: u64 = units.wrapping_add((c - '0').to_u64())
-        high = high * 10 + low.mul_hi(10) + (if sum < units { 1 } else { 0 })
+        let sum: u64 = units.wrapping_add(digit.to_u64())
+        if digits > 19 { high = high * 10 + low.mul_hi(10) + (if sum < units { 1 } else { 0 }) }
         low = sum
+    }
+    for _ in places..scale {
+        high = high * 10 + low.mul_hi(10)
+        low = low.wrapping_mul(10)
     }
     if from == 0 { return (low, high) }
     (0u64.wrapping_sub(low), (~high).wrapping_add(if low == 0 { 1 } else { 0 }))
@@ -334,19 +342,19 @@ priv fn read_time(b: [u8], at: u64) -> (i64, u64) fails { Error } {
 priv fn rows_take(mut r: Rows) -> arrow.RecordBatch fails { Error } {
     let rows: u64 = r.filled
     let arrays: Vec<arrow.Array> = Vec.with_capacity(r.columns.len())
-    for i in 0..r.columns.len() { arrays.push(r.columns[i].finish(rows, r.batch, r.done)?) }
+    for i in 0..r.columns.len() { arrays.push(r.columns[i].finish(rows)?) }
     r.filled = 0
     try { arrow.RecordBatch.with_row_count(r.schema.clone(), move arrays, rows)? } catch { e => fail .Value("a batch is not valid Arrow (${std.text.show(e)})") }
 }
 
-priv fn Column.finish(mut c: Column, rows: u64, batch: u64, last: bool) -> arrow.Array fails { Error } {
+priv fn Column.finish(mut c: Column, rows: u64) -> arrow.Array fails { Error } {
     let used: u64 = c.data.len()
     let fixed: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.fixed, std.bytes.Bytes.new())
     let data: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.data, std.bytes.Bytes.new())
     let validity: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut c.validity, std.bytes.Bytes.new())
     let nulls: u64 = c.nulls
     // Leave a little room over the last batch, so that text rarely regrows its buffer.
-    if !last { c.reset(batch, used + used / 8) }
+    c.data_capacity = used + used / 8
     if c.op is .AlwaysNull { return .Null(arrow.NullArray.new(rows)) }
     let variable: bool = c.op is .Text | .Blob
     fixed.truncate(width(c.op) * (if variable { rows + 1 } else { rows }))

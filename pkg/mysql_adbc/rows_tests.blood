@@ -114,6 +114,22 @@ test "a recorded result decodes the same however the network splits it" {
     }
 }
 
+test "a buffered end marker is only a size hint, not proof of success" {
+    let defs = recorded_defs()?
+    let bytes = hex(ROW1)?
+    let end = packet(14, b"\xfe\x00\x00\x02\x00\x00\x00")
+    bytes.push_bytes(end.view_range(0, 5))
+    let (batches, ended) = feed(defs, bytes.view_of(), bytes.len(), 10_000)?
+    assert !ended
+    assert batches.len() == 0
+    bytes.push_bytes(end.view_range(5, end.len()))
+    let (complete, done) = feed(defs, bytes.view_of(), bytes.len(), 10_000)?
+    assert done
+    assert as_i64(complete[0], 0, 0) == .Some(1)
+    bytes.set(bytes.len() - end.len() + 3, 15)
+    assert (try feed(defs, bytes.view_of(), bytes.len(), 10_000)) is .Err(.Protocol(_))
+}
+
 test "a result cut off anywhere never looks finished" {
     let defs = recorded_defs()?
     let bytes = hex("$ROW1$ROW2$ROW3$FINISH")?
@@ -211,6 +227,12 @@ test "an exact DECIMAL keeps every digit, and too many are an error" {
     assert exact("0.00", 5, 2)? == (0, 0) && exact("-0.01", 5, 2)? == (std.u64.MAX, -1)
     // Fewer places than the column has still count in its unit.
     assert exact("7", 10, 2)? == (700, 0) && exact("7.5", 10, 2)? == (750, 0)
+    // 19 digits use the whole low word, including the unsigned range. Padding can carry.
+    assert exact("9999999999999999999", 19, 0)? == (9_999_999_999_999_999_999, 0)
+    assert exact("000000.005", 3, 3)? == (5, 0)
+    assert exact("1844674407370955162", 20, 1)? == (4, 1)
+    assert exact("-1844674407370955162", 20, 1)? == (std.u64.MAX - 3, -2)
+    assert (try exact("1000000000000000000", 19, 1)) is .Err(.Value(_))
     // 2^64, and its negative, whose low half is 0.
     assert exact("18446744073709551616", 20, 0)? == (0, 1) && exact("-18446744073709551616", 20, 0)? == (0, -1)
     assert exact("99999999999999999999999999999999999999", 38, 0)? == (0x098a_223f_ffff_ffff, 0x4b3b_4ca8_5a86_c47a)

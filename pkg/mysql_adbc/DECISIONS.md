@@ -89,6 +89,67 @@ general client that returns rows of values and serves `sql.Db`.
 
 ## Speed
 
+### ADBC Driver Foundry MySQL go/v0.9.0
+
+The standalone driver on Blood 0.0.24 and the [Go driver](https://github.com/adbc-drivers/mysql/tree/daa1ac20d1708b24d892051a032671e3d379fb39/go)
+on Go 1.27.5, both loaded by ADBC driver manager 1.13.0 and PyArrow 27.0.0 on an 18-core arm64 Mac.
+MySQL 8.4.10 ran in Docker over plain TCP. The benchmark compared all 13 columns on all 2,000,000
+synthetic rows before timing. The SQL uses explicit widths for matching Arrow types, including
+decimal128(20,6). Fields can differ in nullability declarations and metadata.
+
+Medians of ten alternating trials in fresh client processes. **Blood / Go** in each pair.
+Streaming consumes one batch at a time; table mode keeps the results. Both use 10,000-row batches.
+CPU and peak RSS cover the client process. First batch includes connection setup and is the first
+worker to return rows. Wins count the pairs with lower Blood wall time.
+
+| Mode | Connections | M rows/s | Wall s | CPU s | Peak MiB | First batch ms | Wins / 10 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| stream | 1 | 1.65 / 0.96 | 1.212 / 2.080 | 0.330 / 2.506 | 78 / 105 | 8.0 / 20.8 | 10 |
+| stream | 8 | 2.00 / 1.75 | 1.000 / 1.140 | 0.328 / 2.827 | 113 / 163 | 43.0 / 51.9 | 9 |
+| stream | 32 | 2.10 / 1.79 | 0.954 / 1.118 | 0.366 / 3.144 | 204 / 346 | 117.5 / 154.2 | 10 |
+| table | 1 | 1.81 / 1.05 | 1.108 / 1.912 | 0.333 / 2.005 | 354 / 787 | 7.9 / 21.0 | 10 |
+| table | 8 | 2.14 / 1.88 | 0.934 / 1.063 | 0.327 / 2.684 | 357 / 757 | 36.1 / 48.2 | 10 |
+| table | 32 | 2.19 / 1.84 | 0.912 / 1.088 | 0.359 / 3.255 | 376 / 750 | 97.7 / 134.1 | 9 |
+
+On one connection the first open took 2.61 / 7.52 ms. After 20 warmups, 200 parameterized
+primary-key lookups per process took 273 / 651 µs at p50, 358 / 863 µs at p95 and 612 / 1,034 µs
+at p99. These are medians of the per-process percentiles. Client CPU for the 200 lookups was
+0.015 / 0.212 s and peak RSS was 72 / 91 MiB. The libraries were 1,895,879 / 32,719,106 bytes.
+
+Blood finished 58 of the 60 paired scans faster. At higher concurrency both clients share the
+server and the host, and some individual runs favored Go. These measurements describe this read
+workload on a shared machine. They do not establish how other queries, TLS or other hosts compare.
+
+Reproduce with `bench/run.sh adbc --runs 10 --output results.jsonl` in the
+[standalone checkout](https://github.com/RyanCallahan312/blood-adbc-mysql/tree/aed267c2b85e359cc964e9ce9c7a09e560612adb/bench). [Raw trials](https://github.com/RyanCallahan312/blood-adbc-mysql/blob/aed267c2b85e359cc964e9ce9c7a09e560612adb/bench/mysql-8.4.10-arm64.jsonl).
+
+### Reusing a prepared statement
+
+A typical ADBC client prepares a statement for its schema before binding it. The driver used to
+close it, then prepare the same SQL on every execute. On 20 indexed lookups the server counted 23
+prepares, including the status query. Now it counts two: the lookup and the status query.
+
+Keep at most one prepared statement per session after a tagged `describe`. Reuse it only for the
+same tag and SQL, and send the types and values on each execution. A change in parameter types
+requires a fresh prepare: after an integer, MySQL can read `"012"` as 12. Keep the type codes, not
+the values. Read result columns from each execution so a schema change is visible. Other commands
+(including `USE`) and execution errors discard the statement. A session ending with one still open
+releases it on disconnect.
+
+### Sizing batches and decoding decimals
+
+Wait for a row before allocating a batch. If the next packet already shows the end marker,
+allocate for just that row. The marker is a size hint only: the usual sequence, length, status
+and cancellation checks still decide whether the result succeeded. A full batch followed by the
+end needs no spare batch.
+
+For exact decimals the whole digits after leading zeroes, plus the scale, bound the magnitude.
+Up to 19 digits fit in an unsigned word. Only wider values need the high word during digit
+accumulation; padding and negation still use both. On the same two million rows, `blood profile`
+measured 4.36 billion instructions before this change and 3.96 billion after it.
+
+### Earlier comparisons
+
 Earlier baseline, before the v0.3.0 changes: 2,000,000 rows of 13 columns (integers, `FLOAT`, `DOUBLE`, `DECIMAL`, text, dates), read
 into Arrow over plain TCP. Medians of 15 runs, alternating clients, against MySQL in Docker on an
 18-core Mac that was busy with other work.

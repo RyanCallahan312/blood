@@ -81,6 +81,9 @@ beside the statement, never inside it, so no `sql_mode` can turn one into SQL.
   is still `Error.Cancelled`.
 - The system's name lookup can't be interrupted. One that outlasts `connect_timeout_ms` fails with
   `Error.Timeout`, but only once the system answers. Give an IP address where that matters.
+- `describe` with a nonzero `QueryOptions.tag` leaves one prepared statement on the connection.
+  Consecutive executions with the same tag, SQL and parameter types reuse it. A different command
+  closes it; ending the session releases it too. Result columns are read anew on every execution.
 - A statement the server asks to have prepared again (error 1615, after a table changed under it) is sent
   once more before any result. A `CALL` may have done part of its work, so the driver never retries one
   or a statement starting with a comment that could hide one.

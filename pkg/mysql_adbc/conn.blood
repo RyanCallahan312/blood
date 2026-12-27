@@ -18,6 +18,15 @@ pub struct QueryOptions {
 @derive(Copy, Eq, Show)
 priv enum State { Idle, Streaming, Broken }
 
+/// At most one server statement survives between operations. Its ID stays in `Conn.statement`.
+priv struct Description {
+    priv tag: u64
+    priv sql: str
+    priv params: u16
+    /// Empty until the first bind. MySQL can silently coerce later values to the first types.
+    priv types: Vec<u16>
+}
+
 /// One session. It never reconnects: a new session would have a new snapshot. After any failure
 /// partway through a result, or any I/O or protocol failure, it answers only `Error.Broken`.
 pub linear struct Conn {
@@ -33,6 +42,7 @@ pub linear struct Conn {
     priv state: State
     priv rows: Rows
     priv statement: u32
+    priv described: Option<Description>
     priv deadline: u64
     /// Handle of the `Operation` this session's cancellers share.
     priv operation: u64
@@ -80,7 +90,7 @@ priv fn connect_by(c: Config, peer: Option<std.sys.SocketAddr>, deadline: u64) -
     }
     let conn = Conn {
         link, inbox, out: std.bytes.Bytes.new(), squeeze: squeeze_new(c.compression), squeezing: false, config: c.clone(), id: greeting.connection_id, version: greeting.version.clone(),
-        state: .Idle, rows: rows_none(), statement: 0, deadline, operation,
+        state: .Idle, rows: rows_none(), statement: 0, described: .None, deadline, operation,
     }
     let entered: Result<(), Error> = try { authenticate(mut conn, capabilities, greeting)? }
     if entered is .Err(e) {
@@ -218,6 +228,7 @@ pub fn Conn.run(mut c: Conn, sql: str) -> u64 needs { mysql_adbc.Host } fails { 
 }
 
 priv fn run_simple(mut c: Conn, sql: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.described is .Some { close_statement(mut c)? }
     let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
     payload.push_byte(COM_QUERY)
     payload.push_str(sql)
@@ -364,20 +375,19 @@ priv fn runs_once(sql: str) -> bool {
 priv fn start_once(mut c: Conn, sql: str, params: [Param], options: QueryOptions) -> u64 needs { mysql_adbc.Host } fails { Error } {
     operation_answered(c.operation, false)
     check_cancelled(c)?
-    let prepared: Result<Prepared, Error> = try { prepare(mut c, sql)? }
-    let p: Prepared = match move prepared {
-        .Ok(p) => p
+    let prepared: Result<u16, Error> = try { for_execute(mut c, sql, options.tag, params)? }
+    let expected: u16 = match move prepared {
+        .Ok(n) => n
         .Err(e) => {
             if e is .Server(s) { if s.code == ER_UNSUPPORTED_PS && params.len() == 0 { check_cancelled(c)?; return run_simple(mut c, sql)? } }
             fail e
         }
     }
-    for _ in 0..p.columns { let _ = receive(mut c, QUERYING)? }
     let payload = std.bytes.Bytes.new()
     let filled: Result<(), Error> = try {
         check_cancelled(c)?
-        if params.len() != p.params.to_u64() { fail Error.Config("the statement and the call disagree on how many parameters there are") }
-        push_execute(mut payload, p.id, params)?
+        if params.len() != expected.to_u64() { fail Error.Config("the statement and the call disagree on how many parameters there are") }
+        push_execute(mut payload, c.statement, params)?
     }
     if filled is .Err(e) {
         close_statement(mut c)?
@@ -392,7 +402,9 @@ priv fn start_once(mut c: Conn, sql: str, params: [Param], options: QueryOptions
     }
     if head == HEAD_OK || head == HEAD_ERR || head == HEAD_LOCAL_INFILE {
         let changed: Result<u64, Error> = try { reply_without_rows(mut c, at)? }
-        if changed is .Ok(_) | .Err(.Server(_)) | .Err(.Cancelled) { close_statement(mut c)? }
+        if changed is .Err(.Server(_)) | .Err(.Cancelled) || (changed is .Ok && c.described is .None) {
+            close_statement(mut c)?
+        }
         return changed?
     }
     c.state = .Streaming
@@ -405,8 +417,41 @@ priv fn start_once(mut c: Conn, sql: str, params: [Param], options: QueryOptions
     0
 }
 
+/// An ADBC prepare already read the column definitions. Execution sends fresh definitions,
+/// including any changes since prepare. Never reuse a statement across a change of bind types:
+/// for example, after an integer, MySQL would read the text "012" as 12.
+priv fn for_execute(mut c: Conn, sql: str, tag: u64, params: [Param]) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let repeat: bool = false
+    if c.described is .Some(d) {
+        repeat = d.tag == tag && d.sql == sql
+        if repeat && (params.len() != d.params.to_u64() || same_types(d.types, params)) { return d.params }
+        if repeat && d.types.len() == 0 {
+            let n: u16 = d.params
+            remember(mut c, sql, tag, n, params)
+            return n
+        }
+    }
+    let p: Prepared = prepare(mut c, sql)?
+    for _ in 0..p.columns { let _ = receive(mut c, QUERYING)? }
+    if repeat { remember(mut c, sql, tag, p.params, params) }
+    p.params
+}
+
+priv fn same_types(types: [u16], params: [Param]) -> bool {
+    if types.len() != params.len() { return false }
+    for i in 0..types.len() { if types[i] != param_type(params[i]) { return false } }
+    true
+}
+
+priv fn remember(mut c: Conn, sql: str, tag: u64, count: u16, params: [Param]) {
+    let types: Vec<u16> = Vec.with_capacity(params.len())
+    for param in params { types.push(param_type(param)) }
+    c.described = .Some(Description { tag, sql: sql.clone(), params: count, types })
+}
+
 /// Prepares `sql` and reads past its parameters, leaving its columns to be read.
 priv fn prepare(mut c: Conn, sql: str) -> Prepared needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if c.described is .Some { close_statement(mut c)? }
     let payload = std.bytes.Bytes.with_capacity(sql.len() + 1)
     payload.push_byte(COM_STMT_PREPARE)
     payload.push_str(sql)
@@ -434,19 +479,25 @@ priv fn read_columns(mut c: Conn, count: u64) -> Vec<ColumnDef> needs { std.sys.
 
 /// `COM_STMT_CLOSE` has no reply.
 priv fn close_statement(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.described = .None
     let payload = std.bytes.Bytes.with_capacity(5)
     payload.push_byte(COM_STMT_CLOSE)
     payload.push_u32_le(c.statement)
     send_command(mut c, payload.view_of(), "closing a statement")?
 }
 
-/// The columns and parameter count of `sql`, without running it.
+/// The columns and parameter count of `sql`, without running it. With a nonzero tag, the
+/// connection keeps the prepared statement for consecutive executions with the same tag and SQL.
 pub fn Conn.describe(mut c: Conn, sql: str, options: QueryOptions) -> (arrow.Schema, u64) needs { mysql_adbc.Host } fails { Error } {
     open_operation(mut c, options)?
     let known: Result<(arrow.Schema, u64), Error> = try {
         let p: Prepared = prepare(mut c, sql)?
         let defs: Vec<ColumnDef> = read_columns(mut c, p.columns.to_u64())?
-        close_statement(mut c)?
+        if options.tag == 0 || operation_cancelled(c.operation) {
+            close_statement(mut c)?
+        } else {
+            remember(mut c, sql, options.tag, p.params, [])
+        }
         (schema_of(defs, options.decimals)?, p.params.to_u64())
     }
     match move known {
@@ -504,7 +555,7 @@ priv fn pull_batch(mut c: Conn) -> Option<arrow.RecordBatch> needs { std.sys.Net
 
 priv fn end_result(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if !inbox_is_drained(c.inbox) { fail .Protocol("unexpected data after a result") }
-    close_statement(mut c)?
+    if c.described is .None { close_statement(mut c)? }
     c.state = .Idle
 }
 

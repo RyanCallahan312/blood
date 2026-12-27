@@ -814,6 +814,66 @@ priv layer FullBacklog: std.sys.Unix {
     fn peer(_fd: std.os.Fd) -> std.os.UnixPeer fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "") }
 }
 
+test "a described statement is reused only for its tag and SQL until another command" {
+    provide { mysql_adbc.Host, std.tasks.PoolTasks } {
+        let (listener, config) = listening()?
+        let (used, served): (Result<(), Error>, bool) = scope {
+            let script = fork { (try reuse(listener)) is .Ok(true) }
+            let used: Result<(), Error> = try { reuse_client(config)? }
+            (used, passed(move script))
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert used is .Ok(_)
+        assert served
+    }
+}
+
+priv fn reuse_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
+    let c = Conn.connect(config)?
+    defer c.close()
+    let first = QueryOptions { tag: 1, timeout_ms: 5000 }
+    let _ = c.describe("SELECT n", first)?
+    for _ in 0..2 {
+        let _ = c.query("SELECT n", [], first)?
+        assert c.next_batch()? is .Some(_)
+        assert c.next_batch()? is .None
+    }
+    let _ = c.query("SELECT m", [], first)?
+    c.drain()?
+    let _ = c.describe("SELECT n", first)?
+    let _ = c.query("SELECT n", [], QueryOptions { tag: 2, ..first })?
+    c.drain()?
+    let _ = c.describe("SELECT n", first)?
+    let _ = c.run("USE other")?
+}
+
+priv fn reuse(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let p: Peer = peer_accept(listener)?
+    defer p.leave()
+    if !p.hears(COM_STMT_PREPARE, "SELECT n")? { return false }
+    p.say_prepared()?
+    for _ in 0..2 {
+        let run: Vec<u8> = p.hear()?
+        if run.len() < 5 || run[0] != COM_STMT_EXECUTE || std.bytes.load_u32_le(run, 1) != 1 { return false }
+        p.say_columns()?
+        p.say_row(3, 1)?
+        p.say_end(4)?
+    }
+    for sql in ["SELECT m", "SELECT n"] {
+        if !p.hears_close_statement()? || !p.hears(COM_STMT_PREPARE, sql)? { return false }
+        p.say_prepared()?
+        let run: Vec<u8> = p.hear()?
+        if run.len() < 5 || run[0] != COM_STMT_EXECUTE { return false }
+        p.say_columns()?
+        p.say_end(3)?
+        if !p.hears_close_statement()? || !p.hears(COM_STMT_PREPARE, "SELECT n")? { return false }
+        p.say_prepared()?
+    }
+    if !p.hears_close_statement()? || !p.hears(COM_QUERY, "USE other")? { return false }
+    p.say_ok(1)?
+    true
+}
+
 test "a statement the server wants prepared again runs, and only once" {
     provide { mysql_adbc.Host, std.tasks.PoolTasks } {
         let (listener, config) = listening()?
@@ -831,7 +891,9 @@ test "a statement the server wants prepared again runs, and only once" {
 priv fn reprepare_client(config: Config) needs { mysql_adbc.Host } fails { Error } {
     let c = Conn.connect(config)?
     defer c.close()
-    let _ = c.query("SELECT n", [], QueryOptions {})?
+    let options = QueryOptions { tag: 1 }
+    let _ = c.describe("SELECT n", options)?
+    let _ = c.query("SELECT n", [], options)?
     assert c.next_batch()? is .Some(_)
     assert c.next_batch()? is .None
     // Twice in a row is the server's last word, and a procedure may already have begun.

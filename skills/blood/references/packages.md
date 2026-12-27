@@ -57,7 +57,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `brotli` | Brotli codec | pure |
-| `lz4` (early) | LZ4 blocks and frames | pure |
+| `lz4` (early) | LZ4 blocks and frames, LZO1X | pure |
+| `lzo` (early) | LZ4 blocks and frames, LZO1X | pure |
 | `snappy` (early) | Snappy blocks and frames | pure |
 | `tar` | tar archives (USTAR, PAX and GNU) | pure |
 | `xz` (early) | XZ and LZMA2 | pure |

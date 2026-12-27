@@ -1,0 +1,87 @@
+namespace lzo
+
+/// Decoded size, CRC-32 and block in hex, made by liblzo2 2.10 at levels 1 (LZO1X-1) and 9 (LZO1X-999).
+priv const VECTORS: [(u64, u32, str); 8] = [
+    (295, 2161659722, "002054686520717569636b2062726f776e20666f78206a756d7073206f76657220746865206c617a7920646f672e2054686520712034b000073031323334353637383920252400001e000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f28d40100043a3b54686520717569636b2062726f776e20666f7821110000"),
+    (295, 2161659722, "3154686520717569636b2062726f776e20666f78206a756d7073206f76657220745803076c617a7920646f672e202039b000073031323334353637383920252400001e000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f28e6003a3b31e10221110000"),
+    (1000, 101390208, "02000000000020000000b610000c000000000000000000000000000000110000"),
+    (1000, 101390208, "120020000000c90000110000"),
+    (3, 891568578, "14616263110000"),
+    (3, 891568578, "14616263110000"),
+    (1403, 3903915788, "036162616261622000000000004814000e616261626162616261626162616278797a110000"),
+    (1403, 3903915788, "1361622000000000005a070078797a110000"),
+]
+
+priv fn from_hex(text: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(text)?
+    out
+}
+
+test "decodes blocks made by liblzo2" {
+    for v in VECTORS {
+        let block = from_hex(v.2)?
+        let out = decompress_block(block, v.0)?
+        assert out.len() == v.0
+        assert std.hash.crc32(out) == v.1
+        assert (try decompress_block(block, v.0 - 1)) is .Err(.OutputTooLarge)
+    }
+}
+
+test "every shortened or altered block fails or stays in bounds" {
+    for v in VECTORS {
+        let bad = from_hex(v.2)?
+        for n in 0..bad.len() { assert (try decompress_block(bad.view_of()[0..n], v.0)) is .Err(_) }
+        for i in 0..bad.len() {
+            for flip in [1u8, 0x10, 0x40, 0xff] {
+                bad[i] ^= flip
+                if (try decompress_block(bad, 5000)) is .Ok(out) { assert out.len() <= 5000 }
+                bad[i] ^= flip
+            }
+        }
+    }
+    assert (try decompress_block(b"\x12a\x40\x01\x11\x00\x00", 100)) is .Err(.InvalidDistance)
+    assert (try decompress_block(b"\x12a\x11\x00\x00z", 100)) is .Err(.TrailingGarbage)
+}
+
+/// Data with runs of noise, near and far repeats.
+priv fn sample(n: u64, seed_from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seed: u64 = seed_from
+    while out.len() < n {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        let count: u64 = (seed >> 8) % 300
+        let back: u64 = (seed >> 20) % 60000 + 1
+        if seed & 3 == 0 || out.len() < back {
+            for k in 0..count { out.push_byte((seed >> (k % 50).to_u32()).to_u8()) }
+        } else {
+            for _ in 0..count { out.push_byte(out[out.len() - back]) }
+        }
+    }
+    out.truncate(n)
+    out
+}
+
+test "blocks round-trip at every small size and at large ones" {
+    let scratch = CompressScratch.new()
+    let packed: Vec<u8> = []
+    for n in 0..300u64 {
+        let raw = sample(n, n + 1)
+        packed.clear()
+        let size: u64 = compress_block_into(raw, mut scratch, mut packed)
+        assert size == packed.len()
+        assert decompress_block(packed, n)? == raw
+        // Runs give long matches with short tails.
+        let runs: Vec<u8> = Vec.filled(n, 7)
+        runs.push(1)
+        assert decompress_block(compress_block(runs), n + 1)? == runs
+    }
+    for seed in 1..12u64 {
+        let raw = sample(200000, seed)
+        let block = compress_block(raw)
+        assert block.len() < raw.len()
+        assert decompress_block(block, raw.len())? == raw
+    }
+}

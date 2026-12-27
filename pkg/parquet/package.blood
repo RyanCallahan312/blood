@@ -1,9 +1,9 @@
-/// `parquet`: Apache Parquet reader in pure Blood, over byte slices the caller supplies. No
+/// `parquet`: Apache Parquet reader and writer in pure Blood, over byte slices the caller supplies. No
 /// capabilities, no FFI. Only its tests read files.
 Package {
     name: "parquet"
     src: "."
     caps: []
     test_caps: [.Fs]
-    deps: [Dep { name: "snappy" }, Dep { name: "lz4" }, Dep { name: "brotli" }]
+    deps: [Dep { name: "snappy" }, Dep { name: "lz4" }, Dep { name: "brotli" }, Dep { name: "lzo" }]
 }

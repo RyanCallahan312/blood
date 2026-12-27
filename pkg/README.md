@@ -26,7 +26,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 ## Compression and archives
 
 - `brotli`: Brotli codec
-- `lz4` (early): LZ4 blocks and frames
+- `lz4`, `lzo` (early): LZ4 blocks and frames, LZO1X
 - `snappy` (early): Snappy blocks and frames
 - `tar`: tar archives (USTAR, PAX and GNU)
 - `xz` (early): XZ and LZMA2

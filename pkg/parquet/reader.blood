@@ -20,6 +20,7 @@ pub enum PredValue {
     Int { v: i64 },
     Float { v: f64 },
     Bytes { v: Vec<u8> },
+    Bool { v: bool },
 }
 
 /// Resolved predicate bound to a leaf column index.
@@ -84,6 +85,9 @@ pub struct ColStatsResult {
     pub has_uint: bool,
     pub min_uint: u64,
     pub max_uint: u64,
+    pub has_bool: bool,
+    pub min_bool: bool,
+    pub max_bool: bool,
     pub has_bytes: bool,
     pub min_bytes: Vec<u8>,
     pub max_bytes: Vec<u8>,
@@ -150,7 +154,7 @@ pub fn sum_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> SumResu
     if pt != .Int32 && pt != .Int64 {
         fail .UnsupportedType { code: physical_type_code(pt) }
     }
-    let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
+    let is_opt: bool = meta.leaves[col_idx].max_def > 0
     let sc = QueryScratch.new()
     let res = SumResult { count: 0, nulls: 0, sum: I128.zero() }
     for rg_i in 0..meta.row_groups.len() {
@@ -172,7 +176,7 @@ pub fn sum_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> SumResu
 pub fn stats_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> ColStatsResult fails { Error } {
     check_col_index(meta, col_idx)?
     let pt: PhysicalType = meta.leaves[col_idx].phys_type
-    let is_opt: bool = meta.leaves[col_idx].repetition == .Optional
+    let is_opt: bool = meta.leaves[col_idx].max_def > 0
     let sc = QueryScratch.new()
     let st = ColStatsResult {
         count: 0,
@@ -183,6 +187,9 @@ pub fn stats_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> ColSt
         has_uint: false,
         min_uint: 0,
         max_uint: 0,
+        has_bool: false,
+        min_bool: false,
+        max_bool: false,
         has_bytes: false,
         min_bytes: Vec.new(),
         max_bytes: Vec.new(),
@@ -204,6 +211,15 @@ pub fn stats_column_slice(file: [u8], meta: FileMetaData, col_idx: u64) -> ColSt
         } else {
             stats_column_chunk(chunk, codec, pt, is_opt, nvals, mut sc, mut st)?
         }
+    }
+    if pt == .Boolean {
+        // Booleans are scanned as integers.
+        st.has_bool = st.has_int
+        st.min_bool = st.min_int != 0
+        st.max_bool = st.max_int != 0
+        st.has_int = false
+        st.min_int = 0
+        st.max_int = 0
     }
     if st.has_uint && st.max_uint <= std.i64.MAX.to_u64() {
         st.has_int = true
@@ -256,7 +272,7 @@ pub fn filter_sum_slice(
         let alive: bool = for pi in 0..n_preds {
             let ci: u64 = preds[pi].col_index
             let pt: PhysicalType = meta.leaves[ci].phys_type
-            let is_opt: bool = meta.leaves[ci].repetition == .Optional
+            let is_opt: bool = meta.leaves[ci].max_def > 0
             let (codec, _, start, clen) = resolve_chunk_loc(meta, rg_i, ci, file.len())?
             let chunk = file[start..start + clen]
             if meta.leaves[ci].is_unsigned {
@@ -277,7 +293,7 @@ pub fn filter_sum_slice(
         for si in 0..sum_cols.len() {
             let ci: u64 = sum_cols[si]
             let pt: PhysicalType = meta.leaves[ci].phys_type
-            let is_opt: bool = meta.leaves[ci].repetition == .Optional
+            let is_opt: bool = meta.leaves[ci].max_def > 0
             let (codec, _, start, clen) = resolve_chunk_loc(meta, rg_i, ci, file.len())?
             if meta.leaves[ci].is_unsigned {
                 let u = scan_unsigned_chunk(file[start..start + clen], codec, meta.leaves[ci], rg_rows, .SelectedSum, mut sc)?

@@ -825,18 +825,17 @@ priv fn decode_row_group(data: [u8], mut cur: ThriftCursor, depth: u64) -> RowGr
     }
 }
 
-/// Decode the footer of a file with a flat schema, the only kind the query functions accept.
+/// Decode the footer of a file that isn't encrypted.
 priv fn parse_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } {
-    let meta = decode_file_metadata(footer_bytes, true)?
+    let meta = decode_file_metadata(footer_bytes)?
     if meta.encryption_algorithm is .Some(_) {
         fail .UnsupportedSchema { msg: "encrypted Parquet files are not supported" }
     }
     meta
 }
 
-/// Decode a `FileMetaData` Thrift struct from `footer_bytes`. `flat_only` refuses nested and repeated
-/// columns.
-priv fn decode_file_metadata(footer_bytes: [u8], flat_only: bool) -> FileMetaData fails { Error } {
+/// Decode a `FileMetaData` Thrift struct from `footer_bytes`.
+priv fn decode_file_metadata(footer_bytes: [u8]) -> FileMetaData fails { Error } {
     let cur = ThriftCursor.new(0, footer_bytes.len())
     let version: i32 = 0
     let has_version: bool = false
@@ -948,9 +947,6 @@ priv fn decode_file_metadata(footer_bytes: [u8], flat_only: bool) -> FileMetaDat
     if !has_version || !has_num_rows || num_rows < 0 {
         fail .InvalidThrift
     }
-    if flat_only {
-        require_flat_schema(schema)?
-    }
     let leaves = build_leaves(schema, col_orders)?
     for i in 0..row_groups.len() {
         if row_groups[i].columns.len() != leaves.len() {
@@ -972,10 +968,10 @@ priv fn decode_file_metadata(footer_bytes: [u8], flat_only: bool) -> FileMetaDat
     }
 }
 
-/// Find a leaf column index by exact column name.
+/// Find a leaf column by its exact name, or by its dotted path, such as `address.city`, inside a group.
 pub fn find_column(meta: FileMetaData, name: str) -> u64 fails { Error } {
     for i in 0..meta.leaves.len() {
-        if meta.leaves[i].name == name {
+        if meta.leaves[i].dotted_path() == name {
             return i
         }
     }

@@ -64,7 +64,7 @@ priv fn scan_unsigned_chunk(
             base += n
             continue
         }
-        let page = prepare_data_page(hdr, body, codec, leaf.repetition == .Optional, mut sc)?
+        let page = prepare_scan_page(hdr, body, codec, pt, leaf.max_def > 0, mut sc)?
         let pay = page_payload(page, body, sc.page_buf.view_of())
         let dict = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
         let delta = page.encoding == .DeltaBinaryPacked

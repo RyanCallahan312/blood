@@ -193,9 +193,9 @@ whole table goes to or from Arrow. PyArrow only writes on one thread.
 
 | Codec | One thread: read | PyArrow | Write | PyArrow | All cores: read | PyArrow | Write | PyArrow |
 |---|---|---|---|---|---|---|---|---|
-| none | 18 | 61 | 56 | 360 | 9 | 13 | 20 | 369 |
-| Snappy | 78 | 114 | 175 | 485 | 12 | 23 | 28 | 498 |
-| Zstandard | 92 | 145 | 325 | 551 | 13 | 26 | 41 | 566 |
+| none | 18 | 61 | 50 | 364 | 8 | 13 | 20 | 370 |
+| Snappy | 79 | 116 | 174 | 493 | 12 | 23 | 28 | 497 |
+| Zstandard | 94 | 147 | 325 | 559 | 14 | 26 | 41 | 565 |
 
 Totals hide differences between columns. Plain numbers without compression read about as fast as in PyArrow,
 and Zstandard writes of long unique strings take 15% longer. `bparquet --time` in

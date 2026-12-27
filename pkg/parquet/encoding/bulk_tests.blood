@@ -260,17 +260,22 @@ test "a code past the end of a small dictionary fails" {
 
 test "float bounds match a one-at-a-time search" {
     let seed: u64 = 6
-    for n in 1..40u64 {
+    for n in 1..400u64 {
         for total in [false, true] {
             let v = Values.new(.Double, 0)
             let w = Values.new(.Float, 0)
+            // Some runs have no NaN, or only one sign.
+            let kinds: u64 = 1 + next_random(mut seed) % 6
+            let clear: u64 = [0u64, 0x8000000000000000, 0x4000000000000000, 0xc000000000000000][n % 4]
+            let set: u64 = if n % 8 >= 4 { 0x8000000000000000 } else { 0 }
             for _ in 0..n {
-                let bits: u64 = match next_random(mut seed) % 6 {
+                let bits: u64 = match next_random(mut seed) % 6 % kinds {
                     0 => 0,
                     1 => 0x8000000000000000,
                     2 => 0x7ff8000000000000 | (next_random(mut seed) & 0x80000000000000ff),
                     _ => next_random(mut seed),
                 }
+                bits = bits & (std.u64.MAX ^ clear) | set
                 v.f64s.push(std.f64.from_bits(bits))
                 w.f32s.push(std.f32.from_bits((bits >> 32).to_u32()))
             }
@@ -281,6 +286,120 @@ test "float bounds match a one-at-a-time search" {
             float_bounds(0, n, 4, total, mut slow32) { i => w.f32s[i].to_bits().to_u64() }
             assert w.bounds(0, n, .Float, total) == slow32
         }
+    }
+}
+
+/// The first and last value in an order, found by comparing encoded values one at a time.
+priv fn slow_bounds(encoded: [Vec<u8>], order: SortOrder) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    let low: u64 = 0
+    let high: u64 = 0
+    for i in 0..encoded.len() {
+        if order.compare(encoded[i], encoded[low]) == .Less { low = i }
+        if order.compare(encoded[i], encoded[high]) == .Greater { high = i }
+    }
+    (.Some(encoded[low].clone()), .Some(encoded[high].clone()))
+}
+
+test "integer and text bounds match a one-at-a-time search" {
+    let seed: u64 = 8
+    for n in [1u64, 2, 31, 32, 33, 64, 65, 200, 1000] {
+        for order in [SortOrder.Signed, .Unsigned] {
+            let v = Values.new(.Int64, 0)
+            let w = Values.new(.Int32, 0)
+            for _ in 0..n {
+                v.i64s.push(next_random(mut seed).to_i64())
+                w.i32s.push((next_random(mut seed) >> 32).to_u32().to_i32())
+            }
+            let b = v.bounds(0, n, order, false)
+            assert (b.min, b.max) == slow_bounds([[(x >> (k * 8)).to_u8() for k in 0..8i64] for x in v.i64s], order)
+            let c = w.bounds(0, n, order, false)
+            assert (c.min, c.max) == slow_bounds([[(x >> (k * 8)).to_u8() for k in 0..4i32] for x in w.i32s], order)
+        }
+        // All the same, or with one that differs.
+        for odd in 0..n + 1 {
+            for most in [false, true] {
+                let flags = Values.new(.Boolean, 0)
+                for i in 0..n { flags.bools.push(if i == odd { !most } else { most }) }
+                let b = flags.bounds(0, n, .Unsigned, false)
+                assert (b.min, b.max) == slow_bounds([[if x { 1u8 } else { 0 }] for x in flags.bools], .Bytes)
+            }
+        }
+        // Short strings, long ones with a common beginning, and many that are the same.
+        for shape in [(1000u64, 6u64), (1000, 40), (5, 20)] {
+            let v = some_texts(n, shape.0, shape.1, mut seed)
+            let same = Values.new(.ByteArray, 0)
+            for i in 0..n {
+                same.bytes.push_bytes(b"prefix-8")
+                same.bytes.push_bytes(v.bytes_at(i))
+                same.offsets.push(same.bytes.len())
+            }
+            for x in [move v, move same] {
+                let from: u64 = n / 3
+                let b = x.bounds(from, n, .Bytes, false)
+                assert (b.min, b.max) == slow_bounds([std.slice.to_vec(x.bytes_at(i)) for i in from..n], .Bytes)
+            }
+        }
+    }
+}
+
+test "text bounds look past equal beginnings and short strings" {
+    let v = Values.new(.ByteArray, 0)
+    for i in 0..200u64 {
+        let text: str = match i {
+            0 => "aaaaaaaa5",
+            1 => "zzzzzzzz0",
+            40 => "aaaaaaaa3",
+            80 => "zzzzzzzz5",
+            120 => "zzzzzzzz7",
+            // The bytes after this one would make it seem larger.
+            150 => "aa",
+            _ => "mmmmmmmm${i}",
+        }
+        v.bytes.push_bytes(text)
+        v.offsets.push(v.bytes.len())
+    }
+    assert byte_bounds(v, 0, 80) == (40, 1)
+    assert byte_bounds(v, 0, 140) == (40, 120)
+    assert byte_bounds(v, 80, 150) == (100, 120)
+    assert byte_bounds(v, 0, 200) == (150, 120)
+}
+
+test "a large dictionary numbers its entries in the order they come" {
+    let seed: u64 = 9
+    let n: u64 = 300000
+    let v = Values.new(.Int64, 0)
+    let w = Values.new(.Float, 0)
+    for _ in 0..n {
+        let x: u64 = next_random(mut seed) % 90000
+        v.i64s.push(x.to_i64() * 1000003)
+        w.f32s.push(x.to_f32() / 8.0)
+    }
+    for x in [move v, move w] {
+        let d = new_dictionary(x.phys_type, 0)
+        let codes: Vec<u32> = []
+        // In pages, so that some end between blocks.
+        let all: Vec<u32> = []
+        for page in 0..7u64 {
+            assert intern_values(mut d, x, n * page / 7, n * (page + 1) / 7, std.u64.MAX, mut codes)
+            all.append_copy(codes)
+        }
+        assert all.len() == n && d.table.len() >= NUMBER_TABLE
+        let seen: u64 = 0
+        for i in 0..n {
+            let code: u64 = all[i].to_u64()
+            let key: u64 = if x.phys_type == .Int64 { x.i64s[i].to_u64() } else { x.f32s[i].to_bits().to_u64() }
+            assert code <= seen && d.keys[code] == key
+            if code == seen { seen += 1 }
+        }
+        assert seen == d.keys.len()
+        // No entry comes twice.
+        let sorted: Vec<u64> = d.keys.clone()
+        sorted.sort()
+        for i in 1..sorted.len() { assert sorted[i - 1] < sorted[i] }
+        // One byte too few for all entries.
+        let small = new_dictionary(x.phys_type, 0)
+        assert !intern_values(mut small, x, 0, n, d.size - 1, mut codes)
+        assert small.keys.len() == d.keys.len() - 1
     }
 }
 

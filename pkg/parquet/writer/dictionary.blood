@@ -128,6 +128,10 @@ priv fn find_or_add(mut d: Dictionary, key: u64, from: u64, width: u64, limit: u
     entry
 }
 
+/// Table size from which numbers are looked up in batches. Smaller tables soon have every value, and
+/// then one at a time is faster.
+priv const NUMBER_TABLE: u64 = 262144
+
 /// Slots for each entry, at least.
 priv const LOAD: u64 = 4
 
@@ -136,6 +140,7 @@ priv const LOAD: u64 = 4
 priv fn intern_numbers<T: std.Copy>(mut d: Dictionary, values: [T], width: u64, limit: u64, mut indices: [u32], key_of: T -> u64) -> bool {
     let i: u64 = 0
     while i < values.len() {
+        if d.table.len() >= NUMBER_TABLE { return intern_number_batches(mut d, values, i, width, limit, mut indices, key_of) }
         let miss: u64 = 0
         let new_key: u64 = 0
         {
@@ -164,6 +169,48 @@ priv fn intern_numbers<T: std.Copy>(mut d: Dictionary, values: [T], width: u64, 
             indices[i] = (entry - 1).to_u32()
             i += 1
         }
+    }
+    true
+}
+
+/// Numbers to look up together.
+priv const NUMBER_BATCH: u64 = 64
+
+/// Do what `intern_numbers` does for the values after `from`, with a large table.
+@inline(always)
+@overflow(wrap)
+priv fn intern_number_batches<T: std.Copy>(mut d: Dictionary, values: [T], from: u64, width: u64, limit: u64, mut indices: [u32], key_of: T -> u64) -> bool {
+    let missed: [u32; 64] = [0u32; 64]
+    let keys: [u64; 64] = [0u64; 64]
+    let i: u64 = from
+    while i < values.len() {
+        let n: u64 = std.num.min(NUMBER_BATCH, values.len() - i)
+        let some: [T] = values[i..i + n]
+        for k in 0..n { keys[k] = key_of(some[k]) }
+        let misses: u64 = 0
+        {
+            let table: [Slot] = d.table
+            let mask: u64 = table.len() - 1
+            for k in 0..n {
+                let key: u64 = keys[k]
+                let at: u64 = first_slot(key, mask)
+                // Look at two slots at once, because guessing which one matches often goes wrong.
+                let a = table[at]
+                let b = table[(at + 1) & mask]
+                let entry: u64 = (if a.key == key { a.entry } else { 0 }) | (if b.key == key { b.entry } else { 0 })
+                indices[i + k] = (entry - 1 & 0xffff_ffff).to_u32()
+                // New entries come at random, so note them without branching and add them afterwards.
+                missed[misses & (NUMBER_BATCH - 1)] = k.to_u32()
+                misses += if entry == 0 { 1 } else { 0 }
+            }
+        }
+        for m in 0..misses {
+            let k: u64 = missed[m].to_u64()
+            let entry: u64 = find_or_add(mut d, keys[k], first_slot(keys[k], d.table.len() - 1), width, limit)
+            if entry == 0 { return false }
+            indices[i + k] = (entry - 1).to_u32()
+        }
+        i += n
     }
     true
 }
